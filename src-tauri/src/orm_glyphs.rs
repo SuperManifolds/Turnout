@@ -1,170 +1,141 @@
-//! Self-hosted SDF glyphs for the online ORM styles.
+//! SDF glyphs for the ORM styles.
 //!
-//! `OpenRailwayMap` moved from serving SDF glyph PBFs (`/font/{fontstack}/{range}.pbf`)
-//! to client-side TTF `font-faces`, so that endpoint now 404s. maplibre-native needs
-//! SDF glyph PBFs, so we bundle them and serve the online styles a `file://` glyphs
-//! URL pointing at a copy materialized next to the render cache. Mirrors how the
-//! offline styles already reference local fonts.
+//! `OpenRailwayMap` moved from serving SDF glyph PBFs to client-side TTF `font-faces`,
+//! and maplibre-native needs SDF glyph PBFs, so the online and offline styles load
+//! glyphs from [`GLYPHS_URL`] on orm.sorlie.io and `orm_net` answers those requests:
 //!
-//! Coverage is U+0020-052F (ranges 0 through 1280-1535), matching the unicode-range
-//! upstream's `font-faces` declare. The glyphs are generated from the same Noto Sans
-//! and Fira Code faces upstream ships; regenerate with the scripted fontnik step.
+//! - a range bundled here (Noto Sans and the Noto script fonts: Latin, Greek,
+//!   Cyrillic, Armenian, Hebrew, Arabic, the Indic scripts, Thai, Khmer, Myanmar,
+//!   Georgian, Ethiopic, Mongolian and more) is served from the app;
+//! - any other range (CJK, Hangul) is fetched from orm.sorlie.io and kept in
+//!   maplibre-native's disk cache;
+//! - a fetch that fails (offline, a range no font covers) gets an empty glyph PBF,
+//!   because maplibre-native fails a whole tile on a glyph range it can't load.
+//!   Those characters don't draw and the rest of the tile does.
+//!
+//! `scripts/build_orm_glyphs.mjs` generates both the bundled tree
+//! (`resources/orm/glyphs`, embedded by `build.rs`) and the orm.sorlie.io tree.
 
-use std::path::{Path, PathBuf};
+use turnout_core::orm_glyphs::empty_glyph_range_pbf;
 
-/// `(fontstack, range, bytes)`. The fontstack names match the styles' `text-font`.
-const BUNDLED: &[(&str, &str, &[u8])] = &[
-    (
-        "OpenRailwayMap-Regular",
-        "0-255",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Regular/0-255.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Regular",
-        "256-511",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Regular/256-511.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Regular",
-        "512-767",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Regular/512-767.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Regular",
-        "768-1023",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Regular/768-1023.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Regular",
-        "1024-1279",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Regular/1024-1279.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Regular",
-        "1280-1535",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Regular/1280-1535.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Bold",
-        "0-255",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Bold/0-255.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Bold",
-        "256-511",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Bold/256-511.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Bold",
-        "512-767",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Bold/512-767.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Bold",
-        "768-1023",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Bold/768-1023.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Bold",
-        "1024-1279",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Bold/1024-1279.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Bold",
-        "1280-1535",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Bold/1280-1535.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Italic",
-        "0-255",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Italic/0-255.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Italic",
-        "256-511",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Italic/256-511.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Italic",
-        "512-767",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Italic/512-767.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Italic",
-        "768-1023",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Italic/768-1023.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Italic",
-        "1024-1279",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Italic/1024-1279.pbf"),
-    ),
-    (
-        "OpenRailwayMap-Italic",
-        "1280-1535",
-        include_bytes!("../resources/orm/glyphs/OpenRailwayMap-Italic/1280-1535.pbf"),
-    ),
-    (
-        "FiraCode-Bold",
-        "0-255",
-        include_bytes!("../resources/orm/glyphs/FiraCode-Bold/0-255.pbf"),
-    ),
-    (
-        "FiraCode-Bold",
-        "256-511",
-        include_bytes!("../resources/orm/glyphs/FiraCode-Bold/256-511.pbf"),
-    ),
-    (
-        "FiraCode-Bold",
-        "512-767",
-        include_bytes!("../resources/orm/glyphs/FiraCode-Bold/512-767.pbf"),
-    ),
-    (
-        "FiraCode-Bold",
-        "768-1023",
-        include_bytes!("../resources/orm/glyphs/FiraCode-Bold/768-1023.pbf"),
-    ),
-    (
-        "FiraCode-Bold",
-        "1024-1279",
-        include_bytes!("../resources/orm/glyphs/FiraCode-Bold/1024-1279.pbf"),
-    ),
-    (
-        "FiraCode-Bold",
-        "1280-1535",
-        include_bytes!("../resources/orm/glyphs/FiraCode-Bold/1280-1535.pbf"),
-    ),
-];
+include!(concat!(env!("OUT_DIR"), "/orm_glyphs.rs"));
 
-/// Writes the bundled glyphs under `<cache_dir>/glyphs/<fontstack>/<range>.pbf` and
-/// returns that `glyphs` directory, for the online styles' `file://` glyphs URL.
-/// Overwrites each file so an app update ships fresh glyphs.
-pub fn materialize(cache_dir: &Path) -> std::io::Result<PathBuf> {
-    let root = cache_dir.join("glyphs");
-    for (stack, range, bytes) in BUNDLED {
-        let dir = root.join(stack);
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join(format!("{range}.pbf")), bytes)?;
+/// The glyphs URL template the ORM styles load. The host stays orm.sorlie.io whatever
+/// ORM base is configured, since other ORM hosts serve no glyph PBFs.
+pub const GLYPHS_URL: &str = "https://orm.sorlie.io/glyphs/{fontstack}/{range}.pbf";
+
+/// The bundled PBF for `fontstack` and `range` (e.g. `"0-255"`), if the app ships it.
+pub fn bundled(fontstack: &str, range: &str) -> Option<&'static [u8]> {
+    BUNDLED
+        .iter()
+        .find(|(stack, r, _)| *stack == fontstack && *r == range)
+        .map(|(_, _, bytes)| *bytes)
+}
+
+/// A glyph range PBF holding no glyphs, for a range nothing can supply.
+pub fn empty(fontstack: &str, range: &str) -> Vec<u8> {
+    empty_glyph_range_pbf(fontstack, range)
+}
+
+/// The fontstack and range of a glyph request URL (`.../{fontstack}/{range}.pbf`),
+/// with the fontstack percent-decoded.
+pub fn parse_glyph_url(url: &str) -> Option<(String, String)> {
+    let path = url.split(['?', '#']).next()?;
+    let mut segments = path.rsplit('/');
+    let range = segments.next()?.strip_suffix(".pbf")?;
+    let stack = percent_decode(segments.next()?)?;
+    (!stack.is_empty() && !range.is_empty()).then(|| (stack, range.to_owned()))
+}
+
+/// Decodes `%XX` escapes; `None` for a malformed escape or invalid UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = text.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
     }
-    Ok(root)
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A `text-font` with no bundled glyphs leaves maplibre-native waiting forever on
-    /// the missing glyph file, so every tile with that label hangs.
+    #[test]
+    fn parses_fontstack_and_range_from_a_glyph_url() {
+        assert_eq!(
+            parse_glyph_url("https://orm.sorlie.io/glyphs/OpenRailwayMap-Bold/3584-3839.pbf"),
+            Some(("OpenRailwayMap-Bold".to_owned(), "3584-3839".to_owned()))
+        );
+        assert_eq!(
+            parse_glyph_url("https://example.org/font/Noto%20Sans%20Bold,Fallback/0-255.pbf?v=2"),
+            Some(("Noto Sans Bold,Fallback".to_owned(), "0-255".to_owned()))
+        );
+        assert_eq!(
+            parse_glyph_url("https://orm.sorlie.io/sprite/symbols.json"),
+            None
+        );
+        assert_eq!(
+            parse_glyph_url("https://orm.sorlie.io/glyphs/Bad%2/0-255.pbf"),
+            None
+        );
+    }
+
+    /// The scripts the first reports and the city survey (`orm-bench glyphs`) found
+    /// in rail labels ship with the app for both label fontstacks: Thai (Bangkok),
+    /// Arabic (Cairo), Devanagari/Bengali, Tamil, Myanmar, Khmer, Mongolian, Hebrew.
+    #[test]
+    fn label_fontstacks_bundle_the_surveyed_scripts() {
+        let ranges = [
+            "0-255",
+            "1280-1535",
+            "1536-1791",
+            "2304-2559",
+            "2816-3071",
+            "3584-3839",
+            "4096-4351",
+            "5888-6143",
+            "6144-6399",
+        ];
+        for stack in ["OpenRailwayMap-Regular", "OpenRailwayMap-Bold"] {
+            for range in ranges {
+                assert!(
+                    bundled(stack, range).is_some(),
+                    "{stack} {range} is bundled"
+                );
+            }
+        }
+    }
+
+    /// CJK stays on orm.sorlie.io: ~32 MB per fontstack would double the app.
+    #[test]
+    fn cjk_is_not_bundled() {
+        assert!(bundled("OpenRailwayMap-Bold", "19968-20223").is_none());
+        assert!(bundled("OpenRailwayMap-Bold", "44032-44287").is_none());
+    }
+
+    /// Every fontstack a style uses has bundled Latin glyphs.
     #[test]
     fn every_style_font_has_bundled_glyphs() {
         for (name, json) in crate::orm_tiles::STYLES {
-            let style: serde_json::Value = serde_json::from_str(json).expect("embedded style parses");
+            let style: serde_json::Value =
+                serde_json::from_str(json).expect("embedded style parses");
             for layer in style["layers"].as_array().expect("layers") {
-                let Some(fonts) = layer["layout"]["text-font"].as_array() else { continue };
+                let Some(fonts) = layer["layout"]["text-font"].as_array() else {
+                    continue;
+                };
                 for font in fonts {
                     let font = font.as_str().expect("text-font is a literal list");
                     assert!(
-                        BUNDLED.iter().any(|(stack, _, _)| *stack == font),
+                        bundled(font, "0-255").is_some(),
                         "{name} layer {} uses unbundled font {font}",
                         layer["id"]
                     );

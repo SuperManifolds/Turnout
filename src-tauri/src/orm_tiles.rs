@@ -230,10 +230,6 @@ struct OrmShared {
     /// embedded styles at load, so the default host or a self-hosted
     /// `OpenRailwayMap` serves them.
     base_url: RwLock<String>,
-    /// Directory holding the self-hosted SDF glyphs (`<dir>/<fontstack>/<range>.pbf`).
-    /// The online styles' `glyphs` is rewritten to a `file://` URL under here because
-    /// upstream stopped serving SDF glyph PBFs. `None` in tests, which skips the rewrite.
-    glyphs_dir: Option<PathBuf>,
     /// Current ORM option state (the new `OpenRailwayMap` UI's `state` block), substituted
     /// into the embedded styles' `global-state` expressions at load. Changing an option
     /// updates this and bumps `generation` so workers rebuild their renderers.
@@ -425,21 +421,9 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
         .join("orm_cache");
     let _ = std::fs::create_dir_all(&cache_dir);
 
-    // Materialize the bundled SDF glyphs so the online styles can reference them via
-    // a local file:// URL (upstream no longer serves glyph PBFs). A failure here only
-    // costs text labels, so warn and carry on rather than failing the whole renderer.
-    let glyphs_dir = match crate::orm_glyphs::materialize(&cache_dir) {
-        Ok(dir) => Some(dir),
-        Err(e) => {
-            tracing::warn!("could not materialize ORM glyphs ({e}); map labels may not render");
-            None
-        }
-    };
-
     let shared = Arc::new(OrmShared {
         offline_dir: RwLock::new(None),
         base_url: RwLock::new(crate::settings::DEFAULT_ORM_BASE.to_string()),
-        glyphs_dir,
         orm_state: RwLock::new(crate::orm_state::default_state(STYLES[0].1)),
         generation: AtomicU64::new(0),
         bound_port: AtomicU16::new(0),
@@ -713,7 +697,7 @@ fn resolve_style_source(style: &str, shared: &OrmShared) -> String {
         let base = shared.base_url.read().unpoison();
         // Keep the style's `global-state` expressions intact; they are applied to the
         // renderer natively via `apply_global_state` rather than rewritten here.
-        rebase_style(style_json(style), &base, shared.glyphs_dir.as_deref())
+        rebase_style(style_json(style), &base)
     };
     let dir = shared.offline_dir.read().unpoison().clone();
     let Some(dir) = dir else {
@@ -728,34 +712,24 @@ fn resolve_style_source(style: &str, shared: &OrmShared) -> String {
     }
 }
 
-/// Rewrites an embedded style for runtime use: glyphs always point at the local
-/// self-hosted SDF directory (upstream dropped the glyph-PBF endpoint), while tiles
-/// and sprites move from the style's baked-in [`STYLE_SOURCE_BASE`] host to the
-/// configured `base`. The glyph rewrite runs first so the host swap never touches
-/// the now-`file://` glyphs URL.
+/// Rewrites an embedded style for runtime use: glyphs move to
+/// [`GLYPHS_URL`](crate::orm_glyphs::GLYPHS_URL) on orm.sorlie.io (upstream dropped the
+/// glyph-PBF endpoint, and `orm_net` serves the bundled ranges from the app), while
+/// tiles and sprites move from the style's baked-in [`STYLE_SOURCE_BASE`] host to the
+/// configured `base`. The glyph rewrite runs first so the host swap never touches it.
 ///
 /// [`STYLE_SOURCE_BASE`]: crate::settings::STYLE_SOURCE_BASE
-fn rebase_style(json: &str, base: &str, glyphs_dir: Option<&std::path::Path>) -> String {
+fn rebase_style(json: &str, base: &str) -> String {
     let source = crate::settings::STYLE_SOURCE_BASE;
-    let glyph_rewritten = match glyphs_dir {
-        Some(dir) => json.replace(
-            &format!("{source}/font/"),
-            &json_string_body(&format!("file://{}/", dir.display())),
-        ),
-        None => json.to_string(),
-    };
+    let glyph_rewritten = json.replace(
+        &format!("{source}/font/{{fontstack}}/{{range}}.pbf"),
+        crate::orm_glyphs::GLYPHS_URL,
+    );
     if base == source {
         glyph_rewritten
     } else {
         glyph_rewritten.replace(source, base)
     }
-}
-
-/// `text` escaped for use inside a JSON string literal, without the surrounding
-/// quotes. Windows paths carry backslashes, which are escapes in JSON.
-fn json_string_body(text: &str) -> String {
-    let quoted = serde_json::Value::String(text.to_owned()).to_string();
-    quoted[1..quoted.len() - 1].to_owned()
 }
 
 /// Reads `<dir>/styles/{source}_offline.json`, where `source` is `style`'s
@@ -1245,7 +1219,6 @@ mod tests {
         OrmShared {
             offline_dir: RwLock::new(None),
             base_url: RwLock::new(crate::settings::DEFAULT_ORM_BASE.to_string()),
-            glyphs_dir: None,
             orm_state: RwLock::new(crate::orm_state::default_state(STYLES[0].1)),
             generation: AtomicU64::new(0),
             bound_port: AtomicU16::new(0),
@@ -1257,11 +1230,10 @@ mod tests {
     }
 
     #[test]
-    fn rebase_style_points_glyphs_at_local_dir() {
+    fn rebase_style_points_glyphs_at_orm_sorlie_io() {
         let json = r#"{"glyphs":"https://openrailwaymap.app/font/{fontstack}/{range}.pbf","sprite":"https://openrailwaymap.app/sprite/symbols","sources":{"high":{"tiles":["https://openrailwaymap.app/railway_line_high,railway_text_km/{z}/{x}/{y}"]}}}"#;
-        let out = rebase_style(json, crate::settings::STYLE_SOURCE_BASE, Some(std::path::Path::new("/cache/glyphs")));
-        // Glyphs go local, with the fontstack/range placeholders preserved.
-        assert!(out.contains("\"glyphs\":\"file:///cache/glyphs/{fontstack}/{range}.pbf\""), "{out}");
+        let out = rebase_style(json, crate::settings::STYLE_SOURCE_BASE);
+        assert!(out.contains("\"glyphs\":\"https://orm.sorlie.io/glyphs/{fontstack}/{range}.pbf\""), "{out}");
         // Tiles and sprite stay on the style's own host when that is the base.
         assert!(out.contains("https://openrailwaymap.app/railway_line_high"));
         assert!(out.contains("https://openrailwaymap.app/sprite/symbols"));
@@ -1404,20 +1376,20 @@ mod tests {
     }
 
     #[test]
-    fn rebase_style_swaps_host_but_keeps_glyphs_local() {
+    fn rebase_style_swaps_host_but_keeps_glyphs_on_orm_sorlie_io() {
         let json = r#"{"glyphs":"https://openrailwaymap.app/font/{fontstack}/{range}.pbf","sources":{"high":{"tiles":["https://openrailwaymap.app/railway_line_high/{z}/{x}/{y}"]}}}"#;
-        let out = rebase_style(json, "http://localhost:8000", Some(std::path::Path::new("/c/glyphs")));
-        // A self-hosted base moves tiles, but glyphs still come from the local dir.
-        assert!(out.contains("\"glyphs\":\"file:///c/glyphs/{fontstack}/{range}.pbf\""), "{out}");
+        let out = rebase_style(json, "http://localhost:8000");
+        // A self-hosted base moves tiles; glyphs stay on orm.sorlie.io.
+        assert!(out.contains("\"glyphs\":\"https://orm.sorlie.io/glyphs/{fontstack}/{range}.pbf\""), "{out}");
         assert!(out.contains("http://localhost:8000/railway_line_high"));
         assert!(!out.contains("openrailwaymap.app"));
     }
 
     #[test]
     fn rebase_style_moves_bundled_style_to_default_base() {
-        let out = rebase_style(STYLES[0].1, crate::settings::DEFAULT_ORM_BASE, Some(std::path::Path::new("/c/glyphs")));
+        let out = rebase_style(STYLES[0].1, crate::settings::DEFAULT_ORM_BASE);
         let style: serde_json::Value = serde_json::from_str(&out).expect("rebased style parses");
-        assert_eq!(style["glyphs"], "file:///c/glyphs/{fontstack}/{range}.pbf");
+        assert_eq!(style["glyphs"], crate::orm_glyphs::GLYPHS_URL);
         let tiles: Vec<&str> = style["sources"]
             .as_object()
             .expect("sources")
@@ -1512,17 +1484,6 @@ mod tests {
         assert!(reason.contains("ORM style 'orm' failed to load: bad escape"));
         assert!(!reason.contains("graphics drivers"));
         assert!(!reason.contains("Vulkan"));
-    }
-
-    #[test]
-    fn rebase_style_escapes_a_windows_glyph_dir() {
-        let dir = std::path::Path::new(r"C:\Users\Ari\AppData\Local\turnout\orm_cache\glyphs");
-        let out = rebase_style(style_json("orm"), crate::settings::DEFAULT_ORM_BASE, Some(dir));
-        let style: serde_json::Value = serde_json::from_str(&out).expect("rebased style is valid JSON");
-        assert_eq!(
-            style["glyphs"],
-            r"file://C:\Users\Ari\AppData\Local\turnout\orm_cache\glyphs/{fontstack}/{range}.pbf"
-        );
     }
 
     #[test]

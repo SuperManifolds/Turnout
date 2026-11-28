@@ -14,8 +14,16 @@
 //! and exits non-zero unless each render draws more than the one before. It also
 //! renders the tile with only level -1 and with only level -2, and exits non-zero
 //! unless each draws more than no level at all and the two renders differ.
+//!
+//! `orm-bench glyphs` checks labels in scripts Turnout ships no glyphs for: it
+//! renders a sample of Kanto and Bangkok tiles at z10-z14 with only the bundled
+//! glyph ranges (the control) and with every other range filled by an empty glyph
+//! PBF, as the app materializes them, and exits non-zero unless every filled
+//! render succeeds.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use maplibre_native::{
@@ -50,6 +58,43 @@ const FIRST_BELOW: &str = "-1";
 const SECOND_BELOW: &str = "-2";
 /// Central London at z14, where Underground lines run in tunnels.
 const LEVELS_TILE: (u8, u32, u32) = (14, 8186, 5448);
+
+/// Cities whose rail labels use scripts across the world, as
+/// `(name, south, west, north, east)`. Kanto is the view from the first report.
+/// Paris, Athens, Moscow, Yerevan and Jaffa use scripts inside the bundled
+/// U+0000-05FF and act as controls.
+const GLYPHS_AREAS: &[(&str, f64, f64, f64, f64)] = &[
+    ("Kanto", 35.50, 139.40, 35.95, 140.15),
+    ("Osaka", 34.62, 135.40, 34.78, 135.60),
+    ("Seoul", 37.48, 126.88, 37.62, 127.10),
+    ("Beijing", 39.85, 116.30, 39.98, 116.50),
+    ("Shanghai", 31.15, 121.38, 31.30, 121.55),
+    ("Hong Kong", 22.27, 114.12, 22.34, 114.22),
+    ("Taipei", 25.00, 121.48, 25.10, 121.60),
+    ("Bangkok", 13.70, 100.48, 13.78, 100.58),
+    ("Phnom Penh", 11.53, 104.88, 11.60, 104.95),
+    ("Yangon", 16.76, 96.12, 16.84, 96.20),
+    ("Delhi", 28.58, 77.15, 28.70, 77.28),
+    ("Kolkata", 22.52, 88.30, 22.62, 88.40),
+    ("Chennai", 13.02, 80.20, 13.12, 80.30),
+    ("Colombo", 6.88, 79.84, 6.96, 79.90),
+    ("Dhaka", 23.70, 90.38, 23.78, 90.44),
+    ("Cairo", 30.02, 31.20, 30.10, 31.28),
+    ("Tehran", 35.66, 51.36, 35.74, 51.46),
+    ("Riyadh", 24.62, 46.66, 24.74, 46.76),
+    ("Addis Ababa", 8.97, 38.72, 9.05, 38.80),
+    ("Tbilisi", 41.68, 44.76, 41.76, 44.84),
+    ("Ulaanbaatar", 47.88, 106.86, 47.94, 106.96),
+    ("Paris", 48.83, 2.30, 48.89, 2.40),
+    ("Athens", 37.95, 23.70, 38.01, 23.76),
+    ("Moscow", 55.72, 37.56, 55.79, 37.68),
+    ("Yerevan", 40.15, 44.48, 40.21, 44.54),
+    ("Jaffa", 32.03, 34.74, 32.10, 34.80),
+];
+/// Zooms the glyphs check renders each area at.
+const GLYPHS_ZOOMS: &[u8] = &[12, 13, 14];
+/// Tiles per area and zoom, at most: an evenly spaced sample of the area's grid.
+const GLYPHS_TILES_PER_ZOOM: usize = 6;
 
 const POINTS: &[(f64, f64, u8)] = &[
     (51.512, 7.463, 13),
@@ -254,7 +299,216 @@ fn levels_check() -> bool {
     ok
 }
 
+/// An evenly spaced sample of each `GLYPHS_AREAS` tile grid at every
+/// `GLYPHS_ZOOMS`, each tile with its area name.
+fn glyph_tiles() -> Vec<(&'static str, (u8, u32, u32))> {
+    let mut tiles = Vec::new();
+    for &(name, south, west, north, east) in GLYPHS_AREAS {
+        for &z in GLYPHS_ZOOMS {
+            let (x0, y0) = tile_xy(north, west, z);
+            let (x1, y1) = tile_xy(south, east, z);
+            let grid: Vec<(u8, u32, u32)> =
+                (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (z, x, y))).collect();
+            let step = grid.len().div_ceil(GLYPHS_TILES_PER_ZOOM).max(1);
+            tiles.extend(grid.into_iter().step_by(step).map(|tile| (name, tile)));
+        }
+    }
+    tiles
+}
+
+/// Copies the bundled glyphs into a fresh directory named `name` under the temp
+/// dir and, when `fill` is set, writes an empty glyph PBF for every other range.
+fn glyphs_dir(name: &str, fill: bool) -> std::io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("orm-bench-{name}-{}", std::process::id()));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)?;
+    }
+    for stack in std::fs::read_dir(GLYPHS_DIR)? {
+        let stack = stack?;
+        if !stack.file_type()?.is_dir() {
+            continue;
+        }
+        let target = dir.join(stack.file_name());
+        std::fs::create_dir_all(&target)?;
+        for file in std::fs::read_dir(stack.path())? {
+            let file = file?;
+            std::fs::copy(file.path(), target.join(file.file_name()))?;
+        }
+        if fill {
+            fill_ranges(&target, &stack.file_name().to_string_lossy())?;
+        }
+    }
+    Ok(dir)
+}
+
+fn fill_ranges(dir: &Path, stack: &str) -> std::io::Result<()> {
+    for range in turnout_core::orm_glyphs::glyph_ranges() {
+        let path = dir.join(format!("{range}.pbf"));
+        if !path.exists() {
+            std::fs::write(path, turnout_core::orm_glyphs::empty_glyph_range_pbf(stack, &range))?;
+        }
+    }
+    Ok(())
+}
+
+/// A tile renderer with `style` loaded, or why the style failed to load.
+fn styled_renderer(style: &str) -> Result<ImageRenderer<Tile>, String> {
+    let mut renderer = tile_renderer();
+    renderer
+        .load_style_from_json_str(style)
+        .wait()
+        .map_err(|e| e.to_string())?;
+    Ok(renderer)
+}
+
+/// Most retries for one tile in a discovery run, each filling one missing range.
+const GLYPHS_DISCOVERY_RETRIES: usize = 64;
+/// The maplibre-native error for a glyph range file that isn't there.
+const MISSING_FILE_ERROR: &str = "Cannot find file ";
+
+/// Tiles rendered, tiles whose first render failed, tiles that drew no pixel (sea,
+/// empty land), and in a discovery run each missing `stack/range` with the areas
+/// that needed it.
+#[derive(Default)]
+struct GlyphRun {
+    rendered: usize,
+    failed: usize,
+    blank: Vec<String>,
+    missing: BTreeMap<String, BTreeSet<&'static str>>,
+}
+
+impl GlyphRun {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rendered": self.rendered,
+            "failed": self.failed,
+            "blank": self.blank,
+            "missing": self.missing,
+        })
+    }
+}
+
+/// The glyph range file a render error says is missing, if that's the error.
+fn missing_glyph_file(error: &RenderingError) -> Option<PathBuf> {
+    let text = format!("{error:?}");
+    let start = text.find(MISSING_FILE_ERROR)? + MISSING_FILE_ERROR.len();
+    let end = text[start..].find(".pbf")? + start + ".pbf".len();
+    Some(PathBuf::from(&text[start..end]))
+}
+
+/// `stack/range` of a glyph range file path.
+fn stack_range(path: &Path) -> String {
+    let range = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let stack = path
+        .parent()
+        .and_then(Path::file_name)
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!("{stack}/{range}")
+}
+
+/// Renders one tile, rebuilding the renderer after a failure as the app's workers
+/// do. With `discover`, each missing glyph range is recorded in `run`, filled with
+/// an empty glyph PBF and the tile retried. Returns whether the first render worked.
+fn render_glyph_tile(
+    renderer: &mut Option<ImageRenderer<Tile>>,
+    style: &str,
+    area: &'static str,
+    (z, x, y): (u8, u32, u32),
+    discover: bool,
+    run: &mut GlyphRun,
+) -> Result<bool, String> {
+    for attempt in 0..=GLYPHS_DISCOVERY_RETRIES {
+        let mut r = match renderer.take() {
+            Some(r) => r,
+            None => styled_renderer(style)?,
+        };
+        match r.render_tile(z, x, y) {
+            Ok(img) => {
+                if Drawn::of(&img).pixels == 0 {
+                    run.blank.push(format!("{area} {z}/{x}/{y}"));
+                }
+                *renderer = Some(r);
+                return Ok(attempt == 0);
+            }
+            Err(e) => {
+                let missing = missing_glyph_file(&e);
+                let Some(path) = missing.filter(|_| discover) else {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "area": area, "tile": format!("{z}/{x}/{y}"), "error": format!("{e:?}") })
+                    );
+                    return Ok(false);
+                };
+                run.missing.entry(stack_range(&path)).or_default().insert(area);
+                let stack = path.parent().and_then(Path::file_name).map(|s| s.to_string_lossy().into_owned());
+                let range = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+                let (Some(stack), Some(range)) = (stack, range) else { return Ok(false) };
+                std::fs::write(&path, turnout_core::orm_glyphs::empty_glyph_range_pbf(&stack, &range))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Renders every `glyph_tiles()` tile with glyphs from `dir`. With `discover`,
+/// fills each missing glyph range as it's found and records it.
+fn render_glyph_tiles(label: &str, dir: &Path, discover: bool) -> GlyphRun {
+    let style = STYLE
+        .replace(
+            &format!("{STYLE_SOURCE_BASE}/font/"),
+            &format!("file://{}/", dir.display()),
+        )
+        .replace(STYLE_SOURCE_BASE, ORM_BASE);
+    let tiles = glyph_tiles();
+    let mut run = GlyphRun { rendered: tiles.len(), ..GlyphRun::default() };
+    let mut renderer = None;
+    for &(area, tile) in &tiles {
+        match render_glyph_tile(&mut renderer, &style, area, tile, discover, &mut run) {
+            Ok(true) => {}
+            Ok(false) => run.failed += 1,
+            Err(e) => {
+                eprintln!("{label}: {e}");
+                run.failed += 1;
+            }
+        }
+    }
+    run
+}
+
+/// Whether every `glyph_tiles()` tile renders once the missing ranges are filled.
+/// The bundled-only control is reported, not gated, so the check keeps passing
+/// if Turnout later bundles these scripts; it discovers every range each area's
+/// labels need beyond the bundled ones.
+fn glyphs_check() -> bool {
+    let run = |label: &str, fill: bool| -> Option<GlyphRun> {
+        let dir = glyphs_dir(label, fill).map_err(|e| eprintln!("{label}: {e}")).ok()?;
+        let counts = render_glyph_tiles(label, &dir, !fill);
+        let _ = std::fs::remove_dir_all(&dir);
+        Some(counts)
+    };
+    let control = run("bundled", false);
+    let filled = run("filled", true);
+    let ok = filled.as_ref().is_some_and(|run| run.failed == 0);
+    println!(
+        "{}",
+        serde_json::json!({
+            "bundled": control.as_ref().map(GlyphRun::json),
+            "filled": filled.as_ref().map(GlyphRun::json),
+            "ok": ok,
+        })
+    );
+    ok
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("glyphs") {
+        if !glyphs_check() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("levels") {
         if !levels_check() {
             std::process::exit(1);

@@ -4626,6 +4626,7 @@ version = "0.0.0"
 dependencies = [
  "maplibre_native",
  "serde_json",
+ "turnout-core",
 ]
 
 [[package]]
