@@ -109,7 +109,7 @@ pub async fn download_orm_offline(
 
     // Every fetch targets `orm_base`, whose tile endpoints 403 requests without a
     // `Referer` header (see `orm_net::referer_for`). Set it once as a default so
-    // tiles, sprites and fonts all carry it.
+    // tiles and sprites both carry it.
     let mut default_headers = reqwest::header::HeaderMap::new();
     if let Some(referer) = crate::orm_net::referer_for(&orm_base).and_then(|r| r.parse().ok()) {
         default_headers.insert(reqwest::header::REFERER, referer);
@@ -145,14 +145,13 @@ pub async fn download_orm_offline(
         }
     }
 
-    // Resources (sprites + glyph ranges) are counted into the same progress total
-    // so the bar advances from the first file rather than sitting at 0/0 while
-    // ~1000 glyph requests run.
+    // Sprites are counted into the same progress total so the bar advances from
+    // the first file rather than sitting at 0/0.
     let resources = resource_list(&dir, &orm_base).map_err(|e| CommandError::Io(format!("Failed to prepare resources: {e}")))?;
     progress.total.store((tiles.len() + resources.len()) as u64, Ordering::Relaxed);
     emit_progress(&app, &progress);
 
-    // Phase 1: sprites + fonts (concurrent, reports progress)
+    // Phase 1: sprites (concurrent, reports progress)
     download_resources(&app, &client, &resources, &progress).await?;
 
     // Phase 2: Download MVT tiles to MBTiles
@@ -356,13 +355,10 @@ fn run_writer(
     conn
 }
 
-const FONTS: &[&str] =
-    &["OpenRailwayMap-Bold", "OpenRailwayMap-Regular", "OpenRailwayMap-Italic", "FiraCode-Bold"];
-
-/// Builds the (url, destination) list of sprite and glyph resources to download,
-/// creating the target directories. Glyph ranges that the server lacks return 404
-/// and are skipped at fetch time; the whole 0..65535 space is attempted because
-/// coverage varies per font.
+/// Builds the (url, destination) list of sprite resources to download, creating
+/// the target directory. Glyphs aren't downloaded: the offline styles load them
+/// from [`GLYPHS_URL`](crate::orm_glyphs::GLYPHS_URL) like the online ones, which
+/// `orm_net` answers from the bundled ranges (and the disk cache) without a network.
 fn resource_list(dir: &Path, orm_base: &str) -> std::io::Result<Vec<(String, PathBuf)>> {
     let mut items = Vec::new();
 
@@ -379,25 +375,11 @@ fn resource_list(dir: &Path, orm_base: &str) -> std::io::Result<Vec<(String, Pat
         }
     }
 
-    let fonts_dir = dir.join("fonts");
-    for font in FONTS {
-        let font_dir = fonts_dir.join(font);
-        std::fs::create_dir_all(&font_dir)?;
-        for range_start in (0u32..65536).step_by(256) {
-            let range = format!("{range_start}-{}", range_start + 255);
-            items.push((
-                format!("{orm_base}/font/{font}/{range}.pbf"),
-                font_dir.join(format!("{range}.pbf")),
-            ));
-        }
-    }
-
     Ok(items)
 }
 
-/// Downloads sprite and glyph resources concurrently, writing each to its
-/// destination and advancing `progress` (missing glyph ranges count as completed,
-/// not failed — their absence is expected).
+/// Downloads sprite resources concurrently, writing each to its destination and
+/// advancing `progress` (a missing one counts as completed, not failed).
 async fn download_resources(
     app: &tauri::AppHandle,
     client: &reqwest::Client,
@@ -428,7 +410,7 @@ async fn download_resources(
 }
 
 /// Rewrites the bundled styles into fully self-contained offline styles that
-/// reference the local `MBTiles`, sprites and fonts, and writes them to
+/// reference the local `MBTiles` and sprites, and the shared glyphs, and writes them to
 /// `<dir>/styles/{name}_offline.json`.
 fn generate_offline_styles(dir: &Path) -> CommandResult<()> {
     let styles_dir = dir.join("styles");
@@ -443,7 +425,7 @@ fn generate_offline_styles(dir: &Path) -> CommandResult<()> {
         { "id": "default", "url": format!("file://{dir_str}/sprites/default") },
         { "id": "sdf", "url": format!("file://{dir_str}/sprites/sdf") },
     ]);
-    let glyphs = Value::String(format!("file://{dir_str}/fonts/{{fontstack}}/{{range}}.pbf"));
+    let glyphs = Value::String(crate::orm_glyphs::GLYPHS_URL.to_owned());
 
     for (name, raw) in crate::orm_tiles::STYLES {
         let mut style: Value = serde_json::from_str(raw).map_err(|e| CommandError::Parse(format!("{name}: {e}")))?;

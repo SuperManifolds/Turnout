@@ -1,26 +1,46 @@
 # Bundled ORM SDF glyphs
 
-These are SDF glyph PBFs for the online OpenRailwayMap styles. OpenRailwayMap
-stopped serving glyph PBFs (it moved to client-side TTF `font-faces`), and
-maplibre-native needs SDF glyphs, so Turnout self-hosts them: `orm_glyphs.rs`
-materializes these next to the render cache at startup and the styles' `glyphs`
-is rewritten to a local `file://` URL.
+SDF glyph PBFs for the ORM styles. OpenRailwayMap stopped serving glyph PBFs (it
+moved to client-side TTF `font-faces`), and maplibre-native needs SDF glyphs, so
+the styles load glyphs from `https://orm.sorlie.io/glyphs/{fontstack}/{range}.pbf`
+and `orm_net` answers each request (`src-tauri/src/orm_glyphs.rs`):
+
+- a range in this directory is served from the app (`build.rs` embeds every file);
+- any other range (CJK ideographs, Hangul) is fetched from orm.sorlie.io and kept
+  in maplibre-native's disk cache;
+- a range that can't be fetched gets an empty glyph PBF, so the tile still renders
+  without those characters.
+
+## Coverage
+
+- `OpenRailwayMap-Regular` / `-Bold`: Noto Sans plus the Noto script fonts
+  (Armenian, Hebrew, Arabic, Syriac, Thaana, NKo, the Indic scripts, Sinhala,
+  Thai, Lao, Myanmar, Georgian, Ethiopic, Cherokee, Canadian Aboriginal, Khmer,
+  Mongolian, Tifinagh, Javanese, Balinese, Sundanese), merged per range. Ranges
+  they share with Noto Sans CJK (kana, fullwidth forms, CJK punctuation) include
+  the CJK glyphs too.
+- `OpenRailwayMap-Italic`: Noto Sans Italic only; no style label that carries
+  names uses it.
+- `FiraCode-Bold`: Fira Code Bold, for the km labels.
 
 ## Provenance and license
 
-Generated from the same open fonts OpenRailwayMap ships, both under the SIL Open
-Font License 1.1 (see `OFL.txt`):
-
-- `OpenRailwayMap-Regular` / `-Bold` / `-Italic` from Noto Sans Regular / Bold / Italic.
-- `FiraCode-Bold` from Fira Code Bold.
-
-The directory names are the fontstack names the styles reference; the glyph
-content is the fonts above. Coverage is U+0020-052F (ranges `0-255` through
-`1280-1535`), matching the `unicode-range` upstream's `font-faces` declare.
+Generated from Noto Sans, the Noto script fonts, Noto Sans CJK and Fira Code, all
+under the SIL Open Font License 1.1 (see `OFL.txt`). The directory names are the
+fontstack names the styles reference.
 
 ## Regenerating
 
-With Node available, generate SDF glyph PBFs with `fontnik` (a dev-time step, not
-a project dependency). For each fontstack, run its source TTF through fontnik's
-`range()` over the 256-wide buckets and write `<fontstack>/<start>-<end>.pbf`.
-Widen coverage by generating more ranges. Keep `OFL.txt` alongside.
+`scripts/build_orm_glyphs.mjs` downloads the pinned Noto fonts and writes both this
+directory and the full orm.sorlie.io tree (every range of every fontstack, CJK
+included). fontnik is a dev-time tool, installed outside the repo:
+
+```
+npm install --prefix /tmp/fontnik fontnik@0.7.7
+NODE_PATH=/tmp/fontnik/node_modules node scripts/build_orm_glyphs.mjs \
+  --bundled src-tauri/resources/orm/glyphs --server /tmp/orm-glyphs
+```
+
+Copy the server tree to `/opt/openrailwaymap/glyphs` on the orm.sorlie.io host,
+which the ORM proxy serves at `/glyphs`. `orm-bench glyphs` renders rail labels in
+26 cities across the world's scripts and lists any range the bundle still lacks.

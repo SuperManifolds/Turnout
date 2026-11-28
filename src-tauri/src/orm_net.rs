@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use maplibre_native::file_source::{
-    ErrorReason, FileSourceType, ResourceRequest, Response as MlnResponse, TokioFileSource,
-    register_tokio_file_source_with_handle,
+    ErrorReason, FileSourceType, ResourceKind, ResourceRequest, Response as MlnResponse,
+    TokioFileSource, register_tokio_file_source_with_handle,
 };
 use tokio::sync::{OnceCell, Semaphore};
 
@@ -44,6 +44,13 @@ const H2_STALL_TIMEOUT_SECS: u64 = 10;
 /// Consecutive HTTP/2 stalls before the source downgrades to HTTP/1.1 for the
 /// rest of the session (one-way — no flapping back to HTTP/2).
 const H2_STALL_DOWNGRADE: u32 = 3;
+
+/// How long maplibre-native's disk cache keeps a bundled glyph range before asking
+/// again. Serving one is free, so a short window lets an app update's glyphs land.
+const BUNDLED_GLYPH_EXPIRES: Duration = Duration::from_hours(24);
+/// How long an empty stand-in for an unavailable glyph range is kept, so a range
+/// that failed while offline is fetched again later.
+const EMPTY_GLYPH_EXPIRES: Duration = Duration::from_hours(1);
 
 /// A fetch (retries included) slower than this counts as slow in [`FetchStats`].
 const SLOW_FETCH: Duration = Duration::from_secs(1);
@@ -123,6 +130,35 @@ impl TokioFileSource for OrmNetworkSource {
     }
 
     async fn request(&self, request: ResourceRequest) -> MlnResponse {
+        if request.kind == ResourceKind::Glyphs {
+            return self.glyphs(request).await;
+        }
+        self.coalesced(request).await
+    }
+}
+
+impl OrmNetworkSource {
+    /// Answers a glyph range request: from the bundled ranges, else from the network,
+    /// else with an empty range. maplibre-native fails a whole tile on a glyph range
+    /// it can't load, so this never returns an error.
+    async fn glyphs(&self, request: ResourceRequest) -> MlnResponse {
+        let Some((stack, range)) = crate::orm_glyphs::parse_glyph_url(&request.url) else {
+            return self.coalesced(request).await;
+        };
+        if let Some(bytes) = crate::orm_glyphs::bundled(&stack, &range) {
+            return MlnResponse::data(bytes.to_vec()).with_expires(SystemTime::now() + BUNDLED_GLYPH_EXPIRES);
+        }
+        let response = self.coalesced(request).await;
+        if response.error.is_none() && (response.data.is_some() || response.not_modified) {
+            return response;
+        }
+        MlnResponse::data(crate::orm_glyphs::empty(&stack, &range))
+            .with_expires(SystemTime::now() + EMPTY_GLYPH_EXPIRES)
+    }
+
+    /// Fetches `request`, sharing one upstream fetch among identical in-flight
+    /// requests; conditional re-validations are fetched on their own.
+    async fn coalesced(&self, request: ResourceRequest) -> MlnResponse {
         if request.prior_etag.is_some() || request.prior_modified.is_some() {
             return self.fetch(&request).await;
         }
@@ -137,9 +173,7 @@ impl TokioFileSource for OrmNetworkSource {
         }
         response
     }
-}
 
-impl OrmNetworkSource {
     fn new() -> Result<Self, reqwest::Error> {
         let base = || {
             reqwest::Client::builder()
