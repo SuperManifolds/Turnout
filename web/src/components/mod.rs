@@ -7,6 +7,7 @@ mod settings;
 pub mod app_settings;
 mod blueprint_drawer;
 mod overlay;
+mod population;
 mod tile_download;
 mod tutorial;
 
@@ -19,4 +20,5 @@ pub use settings::Settings;
 pub use app_settings::AppSettings;
 pub use blueprint_drawer::BlueprintDrawer;
 pub use overlay::OverlayDrawer;
+pub use population::{PopTool, Population};
 pub use tutorial::Tutorial;
