@@ -298,15 +298,14 @@ fn apply(options: RwSignal<Options>, changes: Vec<(&'static str, Value)>) {
             current.insert((*key).to_owned(), value.clone());
         }
     });
+    let changed: Options = changed.into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
     spawn_local(async move {
-        for (key, value) in changed {
-            let result = match value.serialize(&serde_wasm_bindgen::Serializer::json_compatible()) {
-                Ok(js) => crate::tauri::set_orm_option(key, js).await,
-                Err(e) => Err(e.to_string()),
-            };
-            if let Err(e) = result {
-                web_sys::console::warn_1(&format!("could not set ORM option {key}: {e}").into());
-            }
+        let result = match changed.serialize(&serde_wasm_bindgen::Serializer::json_compatible()) {
+            Ok(js) => crate::tauri::set_orm_options(js).await,
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = result {
+            web_sys::console::warn_1(&format!("could not set ORM options: {e}").into());
         }
         map_refresh_orm();
     });

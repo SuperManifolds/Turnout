@@ -339,17 +339,25 @@ impl OrmHandle {
         self.cache.clear();
     }
 
-    /// Sets one ORM display option (a `state` key the new `OpenRailwayMap` UI exposes:
+    /// Sets ORM display options (`state` keys the new `OpenRailwayMap` UI exposes:
     /// `signals`, `pois`, `platforms`, lifecycle filters, ...). Like `set_base_url`,
     /// bumps the render generation and clears the tile cache so tiles rendered with
-    /// the previous value are dropped. A no-op when the value is unchanged.
-    pub fn set_orm_option(&self, key: String, value: serde_json::Value) {
+    /// the previous values are dropped, once for all of `options`: a preset sets up
+    /// to 9 options, and each bump rebuilds every renderer. A no-op when no value
+    /// changes.
+    pub fn set_orm_options(&self, options: serde_json::Map<String, serde_json::Value>) {
         {
             let mut state = self.shared.orm_state.write().unpoison();
-            if state.get(&key) == Some(&value) {
+            let mut changed = false;
+            for (key, value) in options {
+                if state.get(&key) != Some(&value) {
+                    state.insert(key, value);
+                    changed = true;
+                }
+            }
+            if !changed {
                 return;
             }
-            state.insert(key, value);
         }
         self.shared.generation.fetch_add(1, Ordering::SeqCst);
         self.cache.clear();
@@ -1162,16 +1170,15 @@ pub async fn set_orm_offline(
 /// Returns the port the ORM tile server actually bound to. The server binds on a
 /// background runtime, so this polls the shared value (published at bind time)
 /// until it is set rather than assuming `PREFERRED_PORT`.
-/// Sets one ORM display option and persists it. The renderer rebuilds against the
-/// new value; the frontend reloads the ORM layer afterwards to pull fresh tiles.
+/// Sets ORM display options and persists them. The renderers rebuild once against
+/// the new values; the frontend reloads the ORM layer afterwards to pull fresh tiles.
 #[tauri::command]
-pub async fn set_orm_option(
+pub async fn set_orm_options(
     app: tauri::AppHandle,
     handle: tauri::State<'_, OrmHandle>,
-    key: String,
-    value: serde_json::Value,
+    options: serde_json::Map<String, serde_json::Value>,
 ) -> CommandResult<()> {
-    handle.set_orm_option(key, value);
+    handle.set_orm_options(options);
     crate::settings::save_orm_options(&app, &handle.orm_options());
     Ok(())
 }
@@ -1237,6 +1244,27 @@ mod tests {
             slow_render_count: AtomicU64::new(0),
             slow_render_reported: AtomicBool::new(false),
         }
+    }
+
+    #[test]
+    fn set_orm_options_bumps_the_generation_once_per_change() {
+        use serde_json::json;
+        let handle = OrmHandle {
+            _shutdown_tx: watch::channel(false).0,
+            shared: Arc::new(test_shared()),
+            cache: Arc::new(TileCache::new(TILE_CACHE_CAPACITY, CACHE_STRIPES)),
+        };
+        let generation = || handle.shared.generation.load(Ordering::SeqCst);
+        let preset = json!({"tracks": "speed", "signals": ["main"], "platforms": "none"});
+        let preset = preset.as_object().cloned().unwrap_or_default();
+
+        handle.set_orm_options(preset.clone());
+        assert_eq!(generation(), 1);
+        assert_eq!(handle.orm_options().get("tracks"), Some(&json!("speed")));
+        handle.set_orm_options(preset);
+        assert_eq!(generation(), 1, "unchanged values cause no rebuild");
+        handle.set_orm_options(json!({"tracks": "gauge"}).as_object().cloned().unwrap_or_default());
+        assert_eq!(generation(), 2);
     }
 
     #[test]
