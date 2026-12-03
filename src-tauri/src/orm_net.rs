@@ -130,11 +130,37 @@ impl TokioFileSource for OrmNetworkSource {
     }
 
     async fn request(&self, request: ResourceRequest) -> MlnResponse {
+        // maplibre-native follows a fresh cache hit with a revalidation carrying the
+        // cached expiry, and leaves it to the network source to hold that request
+        // until then, as its own online source does. Revalidating at once costs an
+        // upstream round trip and a cache write per resource. mbgl aborts the wait
+        // when it drops the resource.
+        if let Some(delay) = revalidation_delay(request.prior_expires, SystemTime::now()) {
+            tokio::time::sleep(delay).await;
+        }
         if request.kind == ResourceKind::Glyphs {
             return self.glyphs(request).await;
         }
         self.coalesced(request).await
     }
+}
+
+/// How long a revalidation must wait for its cached copy to expire, or `None` when
+/// there is no cached copy or it has already expired.
+fn revalidation_delay(prior_expires: Option<SystemTime>, now: SystemTime) -> Option<Duration> {
+    prior_expires?.duration_since(now).ok().filter(|delay| !delay.is_zero())
+}
+
+/// A bundled glyph range: the range itself, or for a revalidation (the cache holds
+/// it, `prior_expires` is set) not-modified, since bundled ranges never change.
+/// Sending the body again makes maplibre-native parse and store it again.
+fn bundled_glyphs(bytes: &[u8], prior_expires: Option<SystemTime>) -> MlnResponse {
+    let response = if prior_expires.is_some() {
+        MlnResponse::not_modified()
+    } else {
+        MlnResponse::data(bytes.to_vec())
+    };
+    response.with_expires(SystemTime::now() + BUNDLED_GLYPH_EXPIRES)
 }
 
 impl OrmNetworkSource {
@@ -146,7 +172,7 @@ impl OrmNetworkSource {
             return self.coalesced(request).await;
         };
         if let Some(bytes) = crate::orm_glyphs::bundled(&stack, &range) {
-            return MlnResponse::data(bytes.to_vec()).with_expires(SystemTime::now() + BUNDLED_GLYPH_EXPIRES);
+            return bundled_glyphs(bytes, request.prior_expires);
         }
         let response = self.coalesced(request).await;
         if response.error.is_none() && (response.data.is_some() || response.not_modified) {
@@ -496,6 +522,27 @@ pub(crate) fn register(handle: tokio::runtime::Handle) -> Result<(), reqwest::Er
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revalidation_waits_only_for_a_fresh_cached_copy() {
+        let now = SystemTime::now();
+        let minute = Duration::from_mins(1);
+        assert_eq!(revalidation_delay(Some(now + minute), now), Some(minute));
+        assert_eq!(revalidation_delay(Some(now - minute), now), None);
+        assert_eq!(revalidation_delay(Some(now), now), None);
+        assert_eq!(revalidation_delay(None, now), None);
+    }
+
+    #[test]
+    fn bundled_glyphs_revalidate_as_not_modified() {
+        let fresh = bundled_glyphs(b"pbf", None);
+        assert_eq!(fresh.data.as_deref(), Some(&b"pbf"[..]));
+        assert!(!fresh.not_modified);
+        let revalidated = bundled_glyphs(b"pbf", Some(SystemTime::now()));
+        assert!(revalidated.not_modified);
+        assert!(revalidated.data.is_none());
+        assert!(revalidated.expires.is_some_and(|expires| expires > SystemTime::now()));
+    }
 
     #[test]
     fn missing_tiles_are_not_failures() {
