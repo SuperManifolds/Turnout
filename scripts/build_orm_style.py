@@ -113,6 +113,95 @@ def with_level_filter(layer):
     layer["filter"] = clause if existing is None else ["all", existing, clause]
     return layer
 
+# OSM layer bands that tunnels, bridges and platforms are drawn in, one band after
+# another, so a higher one is drawn whole (casing, fill, railing, outline) over a
+# lower one where they cross. Upstream draws each section type by type, so a lower
+# bridge's fill covers a higher bridge's railing. A tunnel without a layer counts as
+# -1, a bridge as 1, a platform as 0. The band with an empty suffix keeps the
+# upstream layer ids. Keep in sync with the orm.sorlie.io style (styles.mjs).
+# Up to this zoom tracks are too thin for their order to show, so layers ending by
+# it are drawn once.
+LAYER_BAND_MAX_ZOOM = 8
+TUNNEL_LAYER = ["coalesce", ["get", "layer"], -1]
+BRIDGE_LAYER = ["coalesce", ["get", "layer"], 1]
+PLATFORM_LAYER = ["coalesce", ["get", "layer"], 0]
+LAYER_BANDS = {
+    "tunnel": [
+        ("_layer_below_2", ["<=", TUNNEL_LAYER, -3]),
+        ("_layer_2", ["==", TUNNEL_LAYER, -2]),
+        ("", [">=", TUNNEL_LAYER, -1]),
+    ],
+    "bridge": [
+        ("", ["<=", BRIDGE_LAYER, 1]),
+        ("_layer_2", ["==", BRIDGE_LAYER, 2]),
+        ("_layer_above_2", [">=", BRIDGE_LAYER, 3]),
+    ],
+    "platform": [
+        ("" if layer == 0 else f"_layer_{'minus_' if layer < 0 else ''}{abs(layer)}",
+         ["==", PLATFORM_LAYER, layer])
+        for layer in range(LEVEL_MIN, LEVEL_MAX + 1)
+    ],
+}
+
+
+# Upstream outlines platforms in their fill colour, which hides which of two
+# overlapping platforms is on top. Matches platformOutline in the orm.sorlie.io style.
+PLATFORM_OUTLINE_LAYER = "railway_platforms_polygon_outline"
+PLATFORM_OUTLINE_COLOR = ["case", ["==", ["global-state", "theme"], "light"], "#666", "#ddd"]
+
+
+def with_platform_outline(layer):
+    """Draw the platform outline in PLATFORM_OUTLINE_COLOR."""
+    if layer["id"] == PLATFORM_OUTLINE_LAYER:
+        layer.setdefault("paint", {})["line-color"] = copy.deepcopy(PLATFORM_OUTLINE_COLOR)
+    return layer
+
+
+def layer_band_kind(layer):
+    """Which LAYER_BANDS section a style layer belongs to, or None."""
+    if layer.get("source-layer") in PLATFORM_LEVEL_SOURCE_LAYERS and layer.get("type") in ("fill", "line"):
+        return "platform"
+    if "_tunnel_" in layer["id"]:
+        return "tunnel"
+    if "_bridge_" in layer["id"]:
+        return "bridge"
+    return None
+
+
+def by_layer_band(layers):
+    """Repeat each contiguous run of tunnel, bridge or platform layers once per
+    LAYER_BANDS band, in band order, each copy filtered to its band's features.
+    A style that already has the band layers (built from orm.sorlie.io) is left as is."""
+    suffixes = {suffix for bands in LAYER_BANDS.values() for suffix, _ in bands if suffix}
+    if any(layer["id"].endswith(suffix) for layer in layers for suffix in suffixes):
+        return layers
+    result, run, run_kind = [], [], None
+
+    def flush():
+        for suffix, clause in LAYER_BANDS.get(run_kind, [("", None)]):
+            for layer in run:
+                if layer.get("maxzoom", math.inf) <= LAYER_BAND_MAX_ZOOM:
+                    if not suffix:
+                        result.append(layer)
+                    continue
+                band = copy.deepcopy(layer)
+                if clause is not None:
+                    band["id"] += suffix
+                    existing = band.get("filter")
+                    band["filter"] = clause if existing is None else ["all", existing, clause]
+                result.append(band)
+
+    for layer in layers:
+        kind = layer_band_kind(layer)
+        if kind != run_kind and run:
+            flush()
+            run = []
+        run_kind = kind
+        run.append(layer)
+    if run:
+        flush()
+    return result
+
 _tilejson_cache: dict = {}
 
 
@@ -647,8 +736,8 @@ def main():
             state[key]["default"] = value
     state[LEVELS_KEY] = {"default": LEVELS}
     layers = (resolve_layer(layer) for layer in style["layers"])
-    style["layers"] = [with_level_filter(layer) for layer in layers
-                       if is_overlay_layer(layer, style["sources"])]
+    style["layers"] = by_layer_band([with_platform_outline(with_level_filter(layer)) for layer in layers
+                                     if is_overlay_layer(layer, style["sources"])])
     apply_native_compat(style)
 
     s = json.dumps(style, separators=(",", ":"))
