@@ -667,7 +667,9 @@ def resolve_sources(style):
                 if key in tj:
                     src[key] = tj[key]
         src["tiles"] = [BASE_URL + t if t.startswith("/") else t for t in src.get("tiles", [])]
-        # Upstream tags some sources `encoding: mlt`, but the endpoints serve MVT.
+        # Upstream tags its sources `encoding: mlt`, but a server or CDN may send
+        # either MVT or MLT for the same URL. The patched core decodes each tile in
+        # the encoding its bytes use, so sources keep the default MVT declaration.
         src.pop("encoding", None)
 
 
