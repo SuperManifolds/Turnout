@@ -16,7 +16,6 @@ use wasm_bindgen::JsCast;
 #[wasm_bindgen]
 extern "C" {
     fn map_refresh_orm();
-    fn map_on_theme_change(callback: &Closure<dyn Fn(bool)>);
 }
 
 /// Poll `orm_disabled_reason` a few times after mount. The preflight reason is set
@@ -220,6 +219,15 @@ const DISPLAY_SETTINGS: &[(&str, &[Preset])] = &[
             ("Name", &[("stationLowZoomLabel", Literal::Str("name"))]),
         ],
     ),
+    // The overlay is drawn over the game's map, so it matches the game's theme
+    // rather than Turnout's.
+    (
+        "NIMBY Rails theme",
+        &[
+            ("Light", &[("theme", Literal::Str("light"))]),
+            ("Dark", &[("theme", Literal::Str("dark"))]),
+        ],
+    ),
 ];
 
 fn is_selected(options: &Options, key: &str, value: &str) -> bool {
@@ -304,7 +312,7 @@ fn apply(options: RwSignal<Options>, changes: Vec<(&'static str, Value)>) {
     });
 }
 
-/// Loads the saved option values, then keeps the overlay theme on the map's theme.
+/// Loads the saved option values.
 fn load_options(options: RwSignal<Options>) {
     spawn_local(async move {
         let saved = crate::tauri::get_orm_options()
@@ -314,12 +322,6 @@ fn load_options(options: RwSignal<Options>) {
             Ok(saved) => options.set(with_expanded_levels(saved)),
             Err(e) => web_sys::console::warn_1(&format!("could not load ORM options: {e}").into()),
         }
-        // Registered after the load so the saved theme cannot overwrite the map's.
-        let follow_theme = Closure::<dyn Fn(bool)>::new(move |dark: bool| {
-            apply(options, vec![("theme", Value::from(if dark { "dark" } else { "light" }))]);
-        });
-        map_on_theme_change(&follow_theme);
-        follow_theme.forget();
     });
 }
 

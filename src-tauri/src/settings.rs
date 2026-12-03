@@ -15,6 +15,12 @@ const TUTORIAL_COMPLETED_KEY: &str = "tutorial_completed_v2";
 /// is the move of the default to [`DEFAULT_ORM_BASE`].
 const ORM_BASE_MIGRATED_KEY: &str = "orm_base_default_v2";
 const ORM_CONTROLS_KEY: &str = "orm_controls";
+/// Store key marking the one-time drop of the saved overlay [`ORM_THEME_OPTION`].
+/// Up to v0.6.3 the overlay theme followed Turnout's map theme and was saved
+/// with the other options, so a saved theme there was never the user's choice.
+const ORM_THEME_MIGRATED_KEY: &str = "orm_theme_chosen_v1";
+/// The ORM option (the style's `global-state` key) for the overlay theme.
+const ORM_THEME_OPTION: &str = "theme";
 
 /// Bundle identifier (from `tauri.conf.json`). Locates the on-disk settings store
 /// before the Tauri store plugin is initialised.
@@ -68,13 +74,37 @@ pub fn resolve_orm_base(base: Option<&str>) -> String {
 const ORM_OPTIONS_KEY: &str = "orm_options";
 
 /// Reads the persisted ORM display options (the new UI's `state` overrides). Empty
-/// means every option is at its upstream default.
+/// means every option is at its upstream default. The first read without
+/// [`ORM_THEME_MIGRATED_KEY`] applies [`migrate_orm_theme`], persists the result,
+/// then sets the marker.
 pub fn load_orm_options(app: &tauri::AppHandle) -> serde_json::Map<String, serde_json::Value> {
-    app.store(SETTINGS_STORE)
-        .ok()
-        .and_then(|store| store.get(ORM_OPTIONS_KEY))
+    let Ok(store) = app.store(SETTINGS_STORE) else {
+        return serde_json::Map::new();
+    };
+    let saved = store
+        .get(ORM_OPTIONS_KEY)
         .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let migrated = store.get(ORM_THEME_MIGRATED_KEY).and_then(|v| v.as_bool()).unwrap_or(false);
+    if migrated {
+        return saved;
+    }
+    let options = migrate_orm_theme(saved);
+    store.set(ORM_OPTIONS_KEY, serde_json::Value::Object(options.clone()));
+    store.set(ORM_THEME_MIGRATED_KEY, serde_json::json!(true));
+    if let Err(e) = store.save() {
+        tracing::warn!("could not persist the ORM theme migration ({e})");
+    }
+    options
+}
+
+/// The one-time theme migration: drops the saved [`ORM_THEME_OPTION`], so the
+/// overlay starts on the style's light default until the user picks a theme.
+fn migrate_orm_theme(
+    mut options: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    options.remove(ORM_THEME_OPTION);
+    options
 }
 
 /// Persists the ORM display options so the user's toggles survive a restart.
@@ -369,6 +399,13 @@ mod tests {
             Some("http://localhost:8000")
         );
         assert_eq!(migrate_orm_base(None, false), None);
+    }
+
+    #[test]
+    fn migrate_orm_theme_drops_only_the_theme() {
+        let saved = serde_json::json!({"theme": "dark", "tracks": "speed", "platforms": false});
+        let options = migrate_orm_theme(saved.as_object().cloned().unwrap_or_default());
+        assert_eq!(serde_json::Value::Object(options), serde_json::json!({"tracks": "speed", "platforms": false}));
     }
 
     #[test]
