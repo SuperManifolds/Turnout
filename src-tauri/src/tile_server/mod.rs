@@ -52,6 +52,8 @@ pub(crate) struct DecodedImage {
     east: f64,
     west: f64,
     rotation: f64,
+    /// `(west, south, east, north)` of the image as drawn, rotation included.
+    footprint: (f64, f64, f64, f64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -445,6 +447,7 @@ fn decode_images(data: &OverlayData) -> Vec<DecodedImage> {
                 east: go.east,
                 west: go.west,
                 rotation: go.rotation,
+                footprint: go.footprint(),
             })
         })
         .collect()

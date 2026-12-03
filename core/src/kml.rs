@@ -41,6 +41,25 @@ pub struct GroundOverlay {
     pub rotation: f64,
 }
 
+impl GroundOverlay {
+    /// The `(west, south, east, north)` bounds of the overlay as drawn. KML rotates
+    /// the image about the centre of its `LatLonBox`, so a rotated image reaches
+    /// outside that box; the renderer rotates in Web Mercator, so the bounds do too.
+    #[must_use]
+    pub fn footprint(&self) -> (f64, f64, f64, f64) {
+        let (x0, y0) = crate::geo::latlon_to_mercator(self.south, self.west);
+        let (x1, y1) = crate::geo::latlon_to_mercator(self.north, self.east);
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        let (half_w, half_h) = ((x1 - x0).abs() / 2.0, (y1 - y0).abs() / 2.0);
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        let reach_x = half_w * cos.abs() + half_h * sin.abs();
+        let reach_y = half_w * sin.abs() + half_h * cos.abs();
+        let (south, west) = crate::geo::mercator_to_latlon(cx - reach_x, cy - reach_y);
+        let (north, east) = crate::geo::mercator_to_latlon(cx + reach_x, cy + reach_y);
+        (west, south, east, north)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Style {
     pub line_color: Option<[u8; 4]>,
@@ -69,10 +88,11 @@ impl OverlayData {
             });
         }
         for go in &self.ground_overlays {
-            min_lon = min_lon.min(go.west);
-            min_lat = min_lat.min(go.south);
-            max_lon = max_lon.max(go.east);
-            max_lat = max_lat.max(go.north);
+            let (west, south, east, north) = go.footprint();
+            min_lon = min_lon.min(west);
+            min_lat = min_lat.min(south);
+            max_lon = max_lon.max(east);
+            max_lat = max_lat.max(north);
             any = true;
         }
 
@@ -607,6 +627,44 @@ mod tests {
         assert!((s - 49.0).abs() < 1e-10);
         assert!((e - 12.0).abs() < 1e-10);
         assert!((n - 51.0).abs() < 1e-10);
+    }
+
+    fn overlay(rotation: f64) -> GroundOverlay {
+        GroundOverlay {
+            name: None,
+            href: String::new(),
+            north: 51.633_150_5,
+            south: 51.631_078_7,
+            east: -0.174_794_3,
+            west: -0.182_574_8,
+            rotation,
+        }
+    }
+
+    #[test]
+    fn unrotated_footprint_is_the_latlonbox() {
+        let (w, s, e, n) = overlay(0.0).footprint();
+        assert!((w + 0.182_574_8).abs() < 1e-9 && (e + 0.174_794_3).abs() < 1e-9);
+        assert!((s - 51.631_078_7).abs() < 1e-9 && (n - 51.633_150_5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn quarter_turn_footprint_swaps_the_extents() {
+        let (bw, bs, be, bn) = overlay(0.0).footprint();
+        let (w, s, e, n) = overlay(-90.0).footprint();
+        let (box_x, box_y) = (crate::geo::merc_x(be) - crate::geo::merc_x(bw), crate::geo::merc_y(bn) - crate::geo::merc_y(bs));
+        let (x, y) = (crate::geo::merc_x(e) - crate::geo::merc_x(w), crate::geo::merc_y(n) - crate::geo::merc_y(s));
+        assert!((x - box_y).abs() < 1e-6, "width {x} should be the box height {box_y}");
+        assert!((y - box_x).abs() < 1e-6, "height {y} should be the box width {box_x}");
+        assert!(n > bn && s < bs, "a quarter turn reaches past the box to the north and south");
+    }
+
+    #[test]
+    fn bbox_covers_a_rotated_overlay() {
+        let data = OverlayData { ground_overlays: vec![overlay(-91.38)], ..OverlayData::default() };
+        let (_, s, _, n) = data.bbox().unwrap_or_default();
+        let (_, fs, _, fn_) = overlay(-91.38).footprint();
+        assert!((s - fs).abs() < 1e-12 && (n - fn_).abs() < 1e-12);
     }
 
     #[test]

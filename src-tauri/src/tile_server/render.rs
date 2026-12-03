@@ -86,7 +86,8 @@ fn render_ground_overlays(
     let paint = PixmapPaint { opacity, ..PixmapPaint::default() };
 
     for ov in images {
-        if ov.east < ctx.w || ov.west > ctx.e || ov.north < ctx.s || ov.south > ctx.n {
+        let (west, south, east, north) = ov.footprint;
+        if east < ctx.w || west > ctx.e || north < ctx.s || south > ctx.n {
             continue;
         }
 
@@ -304,5 +305,52 @@ fn render_polygon(
             ..Stroke::default()
         };
         pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use turnout_core::kml::{GroundOverlay, OverlayData};
+
+    const DEPOT_NORTH: f64 = 51.633_150_5;
+    /// A point past the north edge of the depot plan's `LatLonBox` that the plan,
+    /// turned a quarter turn, still covers.
+    const NORTH_OF_BOX: (f64, f64) = (51.634_2, -0.178_7);
+    const TILE_ZOOM: u8 = 18;
+
+    /// The Totteridge depot plan: an 1800x767 image turned -91.38 degrees, so it
+    /// runs north to south across a box that is wider than it is tall.
+    fn depot_plan() -> OverlayData {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(1800, 767, image::Rgba([40, 40, 40, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode test PNG");
+        OverlayData {
+            ground_overlays: vec![GroundOverlay {
+                name: None,
+                href: "plan.png".to_owned(),
+                north: DEPOT_NORTH,
+                south: 51.631_078_7,
+                east: -0.174_794_3,
+                west: -0.182_574_8,
+                rotation: -91.38,
+            }],
+            images: HashMap::from([("plan.png".to_owned(), png)]),
+            ..OverlayData::default()
+        }
+    }
+
+    #[test]
+    fn rotated_overlay_draws_past_its_latlonbox() {
+        let (x, y) = turnout_core::geo::latlon_to_tile_xy(NORTH_OF_BOX.0, NORTH_OF_BOX.1, TILE_ZOOM);
+        let ctx = TileCtx::new(TILE_ZOOM.into(), x, y);
+        assert!(ctx.s > DEPOT_NORTH, "the tile must lie wholly north of the LatLonBox");
+
+        let mut pixmap = Pixmap::new(TILE_SIZE, TILE_SIZE).expect("tile pixmap");
+        render_ground_overlays(&mut pixmap, &super::super::decode_images(&depot_plan()), 1.0, &ctx);
+
+        let drawn = pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
+        assert!(drawn > 0, "the rotated plan covers this tile but nothing was drawn");
     }
 }
