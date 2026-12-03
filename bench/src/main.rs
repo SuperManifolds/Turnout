@@ -119,10 +119,16 @@ fn tile_xy(lat: f64, lon: f64, z: u8) -> (u32, u32) {
     (x.floor() as u32, y.floor() as u32)
 }
 
-/// `STYLE` as the app loads it by default: glyphs from the bundled directory,
-/// tiles and sprites from `ORM_BASE`.
+/// `STYLE` specialized to its default options, as the app's renderers load it.
+fn specialized_style() -> String {
+    let defaults = turnout_core::orm_style::default_state(STYLE).expect("valid style json");
+    turnout_core::orm_style::specialize(STYLE, &defaults)
+}
+
+/// `STYLE` as the app loads it by default: specialized to the default options,
+/// glyphs from the bundled directory, tiles and sprites from `ORM_BASE`.
 fn runtime_style() -> String {
-    STYLE
+    specialized_style()
         .replace(
             &format!("{STYLE_SOURCE_BASE}/font/"),
             &format!("file://{GLYPHS_DIR}/"),
@@ -455,7 +461,7 @@ fn render_glyph_tile(
 /// Renders every `glyph_tiles()` tile with glyphs from `dir`. With `discover`,
 /// fills each missing glyph range as it's found and records it.
 fn render_glyph_tiles(label: &str, dir: &Path, discover: bool) -> GlyphRun {
-    let style = STYLE
+    let style = specialized_style()
         .replace(
             &format!("{STYLE_SOURCE_BASE}/font/"),
             &format!("file://{}/", dir.display()),

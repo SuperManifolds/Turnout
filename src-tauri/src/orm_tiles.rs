@@ -424,7 +424,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
     let shared = Arc::new(OrmShared {
         offline_dir: RwLock::new(None),
         base_url: RwLock::new(crate::settings::DEFAULT_ORM_BASE.to_string()),
-        orm_state: RwLock::new(crate::orm_state::default_state(STYLES[0].1)),
+        orm_state: RwLock::new(embedded_default_state()),
         generation: AtomicU64::new(0),
         bound_port: AtomicU16::new(0),
         render_failure: Mutex::new(None),
@@ -649,28 +649,38 @@ fn build_renderer(cache_path: &std::path::Path, style: &str, shared: &OrmShared)
         .with_size(tile_size, tile_size)
         .with_resource_options(resource_opts)
         .build_tile_renderer()?;
+    // The style is specialized to the renderer's option values, dropping the layers
+    // they hide: an option change bumps the generation, which rebuilds renderers.
+    let state = view_state(&shared.orm_state.read().unpoison(), style);
+    let source = turnout_core::orm_style::specialize(&resolve_style_source(style, shared), &state);
     // global-state can only be set once the style has finished loading (mbgl throws
     // otherwise), so wait for the load before pushing the ORM options in.
-    r.load_style_from_json_str(resolve_style_source(style, shared))
+    r.load_style_from_json_str(source)
         .wait()
         .map_err(|e| StyleLoadError(format!("ORM style '{style}' failed to load: {e}")))?;
-    apply_global_state(&mut r, shared, style);
+    apply_global_state(&mut r, &state);
     Ok(r)
 }
 
-/// Pushes `name`'s ORM option values ([`view_state`]) into the renderer's style as
-/// native `global-state`, so the style's `global-state` expressions evaluate against
-/// the user's selections. maplibre-native evaluates these directly (core #4516), so
-/// no expression rewriting is needed.
+/// The option defaults the embedded `orm` style declares, where the UI starts.
+fn embedded_default_state() -> serde_json::Map<String, serde_json::Value> {
+    turnout_core::orm_style::default_state(STYLES[0].1).unwrap_or_else(|e| {
+        tracing::error!("could not read the ORM style's option defaults: {e}");
+        serde_json::Map::new()
+    })
+}
+
+/// Pushes a renderer's ORM option values ([`view_state`]) into its style as native
+/// `global-state`, for the expressions that remain after specializing (paint
+/// properties, the Levels filter). maplibre-native evaluates these directly (core
+/// #4516), so no expression rewriting is needed.
 fn apply_global_state(
     renderer: &mut maplibre_native::ImageRenderer<maplibre_native::Tile>,
-    shared: &OrmShared,
-    name: &str,
+    state: &serde_json::Map<String, serde_json::Value>,
 ) {
     use maplibre_native::GlobalStateValue;
-    let state = view_state(&shared.orm_state.read().unpoison(), name);
     let mut style = renderer.style();
-    for (key, value) in &state {
+    for (key, value) in state {
         let resolved = match value {
             serde_json::Value::String(s) => GlobalStateValue::String(s.clone()),
             serde_json::Value::Bool(b) => GlobalStateValue::Bool(*b),
@@ -1219,7 +1229,7 @@ mod tests {
         OrmShared {
             offline_dir: RwLock::new(None),
             base_url: RwLock::new(crate::settings::DEFAULT_ORM_BASE.to_string()),
-            orm_state: RwLock::new(crate::orm_state::default_state(STYLES[0].1)),
+            orm_state: RwLock::new(embedded_default_state()),
             generation: AtomicU64::new(0),
             bound_port: AtomicU16::new(0),
             render_failure: Mutex::new(None),
@@ -1428,7 +1438,7 @@ mod tests {
     fn view_state_sets_preset_keys_and_keeps_the_rest_shared() {
         use serde_json::json;
         use turnout_core::orm_levels::LEVELS_KEY;
-        let mut shared = crate::orm_state::default_state(STYLES[0].1);
+        let mut shared = embedded_default_state();
         shared.insert(LEVELS_KEY.to_owned(), json!(["underground"]));
         shared.insert("theme".to_owned(), json!("dark"));
         shared.insert("platforms".to_owned(), json!("height"));
@@ -1443,8 +1453,60 @@ mod tests {
     }
 
     #[test]
+    fn embedded_style_declares_the_option_defaults() {
+        use serde_json::json;
+        let state = embedded_default_state();
+        assert_eq!(state.get("tracks"), Some(&json!("usage")));
+        assert_eq!(state.get("platforms"), Some(&json!("plain")));
+        assert_eq!(state.get("boxes"), Some(&json!("none")));
+        assert_eq!(state.get("signals"), Some(&json!([])));
+        // Turnout serves no OpenHistoricalMap source.
+        assert_eq!(state.get("openHistoricalMap"), Some(&json!(false)));
+    }
+
+    #[test]
+    fn embedded_style_draws_every_level_by_default() {
+        use turnout_core::orm_levels::{LEVELS, LEVELS_KEY};
+        let state = embedded_default_state();
+        assert_eq!(state.get(LEVELS_KEY), Some(&serde_json::json!(LEVELS)));
+    }
+
+    #[test]
+    fn every_embedded_gate_evaluates_for_each_view() {
+        // A gate the evaluator can't read would fall back to a per-feature filter.
+        let shared = embedded_default_state();
+        let style: serde_json::Value = serde_json::from_str(STYLES[0].1).expect("embedded style");
+        let gates: Vec<&serde_json::Value> = style["layers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|layer| layer["metadata"].get(turnout_core::orm_style::VISIBLE_KEY))
+            .collect();
+        assert!(!gates.is_empty());
+        for (view, _) in STYLES.iter().chain(VIEWS) {
+            let state = view_state(&shared, view);
+            for gate in &gates {
+                let shown = turnout_core::orm_style::evaluate(gate, &state);
+                assert!(matches!(shown, Some(serde_json::Value::Bool(_))), "{view}: {gate}");
+            }
+        }
+    }
+
+    #[test]
+    fn specializing_drops_the_layers_the_defaults_hide() {
+        let source = turnout_core::orm_style::specialize(STYLES[0].1, &embedded_default_state());
+        let count = |json: &str| {
+            serde_json::from_str::<serde_json::Value>(json).expect("style")["layers"]
+                .as_array()
+                .map_or(0, Vec::len)
+        };
+        assert!(count(&source) < count(STYLES[0].1) / 2);
+        assert!(!source.contains(turnout_core::orm_style::VISIBLE_KEY));
+    }
+
+    #[test]
     fn view_state_of_a_style_is_the_shared_state() {
-        let mut shared = crate::orm_state::default_state(STYLES[0].1);
+        let mut shared = embedded_default_state();
         shared.insert("tracks".to_owned(), serde_json::json!("gauge"));
         assert_eq!(view_state(&shared, "orm"), shared);
     }
