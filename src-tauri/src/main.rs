@@ -367,9 +367,7 @@ fn main() {
                     if base != settings::DEFAULT_ORM_BASE {
                         h.set_base_url(base);
                     }
-                    for (key, value) in settings::load_orm_options(app.handle()) {
-                        h.set_orm_option(key, value);
-                    }
+                    h.set_orm_options(settings::load_orm_options(app.handle()));
                     app.manage(h);
                 }
                 Err(e) => {
@@ -454,7 +452,7 @@ fn main() {
             mbtiles::set_tile_download_paused,
             orm_offline::download_orm_tiles,
             orm_tiles::set_orm_offline,
-            orm_tiles::set_orm_option,
+            orm_tiles::set_orm_options,
             orm_tiles::get_orm_options,
             orm_tiles::get_orm_port,
             orm_tiles::orm_disabled_reason,

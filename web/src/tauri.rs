@@ -169,13 +169,13 @@ pub async fn get_settings() -> Result<JsValue, String> {
     invoke("get_settings", &JsValue::NULL).await
 }
 
-/// Sets one ORM display option (e.g. `platforms` = "plain"/"none", `pois` = a list).
-/// The backend re-renders against it; the caller reloads the ORM layer afterwards.
-pub async fn set_orm_option(key: &str, value: JsValue) -> Result<(), String> {
+/// Sets ORM display options, an object of option values (e.g. `platforms` =
+/// "plain"/"none", `pois` = a list). The backend re-renders once against them; the
+/// caller reloads the ORM layer afterwards.
+pub async fn set_orm_options(options: JsValue) -> Result<(), String> {
     let args = js_sys::Object::new();
-    set(&args, "key", key);
-    let _ = js_sys::Reflect::set(&args, &JsValue::from_str("value"), &value);
-    invoke_obj("set_orm_option", args).await?;
+    set(&args, "options", options);
+    invoke_obj("set_orm_options", args).await?;
     Ok(())
 }
 
