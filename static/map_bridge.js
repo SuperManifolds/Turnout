@@ -132,12 +132,6 @@ window.map_add_raster_source = function(id, url, attribution) {
     });
 };
 
-function is_dark() {
-    if (_theme_override === "dark") return true;
-    if (_theme_override === "light") return false;
-    return window.matchMedia("(prefers-color-scheme: dark)").matches;
-}
-
 // Applies the theme-appropriate base-map style, but only when it differs from
 // what's already applied. setStyle reloads the whole base map (refetching tiles
 // and re-adding every overlay), so routing every caller through this no-op guard
@@ -151,16 +145,7 @@ function apply_preferred_style() {
     _applied_style = target;
     _map.setStyle(target, { transformStyle: preserve_custom_layers });
     _map.once("styledata", update_orm_paint);
-    _theme_listeners.forEach(function(cb) { cb(is_dark()); });
 }
-
-// Callbacks told whether the base map is dark, now and on every theme change, so
-// the ORM overlay can render its matching theme.
-let _theme_listeners = [];
-window.map_on_theme_change = function(callback) {
-    _theme_listeners.push(callback);
-    callback(is_dark());
-};
 
 window.map_set_theme = function(theme) {
     _theme_override = theme;
