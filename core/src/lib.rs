@@ -12,6 +12,7 @@ pub mod kml;
 pub mod orm_glyphs;
 pub mod orm_levels;
 pub mod orm_presets;
+pub mod orm_style;
 pub mod overlay_style;
 pub mod shapefile_reader;
 

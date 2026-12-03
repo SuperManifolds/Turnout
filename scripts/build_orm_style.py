@@ -322,13 +322,20 @@ def visibility_as_bool(expr):
     raise SystemExit(f"unsupported visibility expression: {expr}")
 
 
-def visibility_to_filter(layer):
-    """Move a visibility expression into the layer filter.
+# Layer metadata key holding a layer's option gate. Keep in sync with VISIBLE_KEY in
+# core/src/orm_style.rs.
+VISIBLE_METADATA_KEY = "turnout:visible"
 
-    maplibre-native requires layout.visibility to be a literal "visible"/"none",
-    but evaluates global-state in filters. Upstream gates most layers on options
-    (tracks, stations, lifecycle, date, ...) through visibility, so moving the gate
-    keeps those options live: switching one needs no style reload.
+
+def visibility_to_metadata(layer):
+    """Move a visibility expression out of the layout into the layer's metadata.
+
+    maplibre-native requires layout.visibility to be a literal "visible"/"none".
+    Upstream gates most layers on options (tracks, stations, lifecycle, date, ...)
+    through visibility, so the gate goes under VISIBLE_METADATA_KEY, where
+    turnout_core::orm_style::specialize evaluates it against the current options
+    when a renderer loads the style, dropping hidden layers. Left in the filter,
+    a hidden layer would still evaluate its filter for every feature.
     """
     layout = layer.get("layout")
     if not isinstance(layout, dict) or not isinstance(layout.get("visibility"), list):
@@ -337,8 +344,7 @@ def visibility_to_filter(layer):
     layout["visibility"] = "none" if show is False else "visible"
     if isinstance(show, bool):
         return
-    existing = layer.get("filter")
-    layer["filter"] = show if existing is None else ["all", existing, show]
+    layer.setdefault("metadata", {})[VISIBLE_METADATA_KEY] = show
 
 
 def split_data_dasharray(layers):
@@ -607,7 +613,7 @@ def resolve_layer(layer):
             layer[section] = resolve_dict(layer[section])
     if "filter" in layer:
         layer["filter"] = resolve_expr(layer["filter"])
-    visibility_to_filter(layer)
+    visibility_to_metadata(layer)
     layout = layer.get("layout", {})
     if "text-font" in layout:
         layout["text-font"] = bundled_fontstack(layout["text-font"])
