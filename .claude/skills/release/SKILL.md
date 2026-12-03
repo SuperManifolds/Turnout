@@ -98,7 +98,18 @@ PR / release / run you name.
 The one hard number is the **tag-triggered build: ~30 min** (the from-source
 maplibre-native C++ core dominates). With cold caches, such as after a
 maplibre-native rev change, Windows is the long pole: v0.5.0 took 66 min
-(Windows) against 28 to 37 min for the other four targets. Everything else is fast.
+(Windows) against 28 to 37 min for the other four targets; v0.7.0, also after a
+rev change, took 46 min end to end (Windows 43 min, Linux 22 to 28 min, macOS 29
+to 34 min, `harden-linux-appimage` 2 min). Everything else is fast.
+
+**GitHub sometimes has no macOS arm64 runner free.** A job that waits too long is
+cancelled with the annotation "The job was not acquired by Runner of type hosted
+even after multiple attempts ... capacity constraints", after about 15 minutes in
+the queue. `gh pr checks` lists the run as `fail` even though nothing ran. Read
+the annotation before investigating
+(`gh api repos/SuperManifolds/Turnout/check-runs/<job-id>/annotations --jq '.[].message'`)
+and re-run with `gh run rerun <run-id> --failed`. The v0.7.0 release hit it seven
+times across PR, CI and prerelease runs; each re-run went green.
 
 ### Phase 0: Preflight & version
 
@@ -150,7 +161,17 @@ maplibre-native rev change, Windows is the long pole: v0.5.0 took 66 min
     ```
 
     A failed macOS or Windows job here fails the tagged build the same way, so
-    fix it before tagging.
+    fix it before tagging. Read only the run for `main`'s HEAD: `prerelease.yml`
+    uses `concurrency: prerelease` with `cancel-in-progress: true`, so merging
+    several PRs in a row cancels every earlier run, and those cancellations mean
+    nothing. Not every failure is the code either. On v0.7.0 the Windows job
+    failed because vcpkg got `HTTP 504` from github.com three times downloading
+    libuv (`vcpkg install failed after 3 attempts`); the next run passed with no
+    change. The `error: patch failed ... patch does not apply` lines above the
+    cmake step are harmless: maplibre-native-rs's build script tries each patch,
+    and a failed forward check followed by a passing `--reverse --check` means
+    the patch is already applied. The real error is the last one before
+    `build script failed`.
 
   - **A toolchain or target change means CI green is NOT enough.** If anything
     since the last tag touched `rust-toolchain.toml`, the CI toolchain setup, or
@@ -325,7 +346,17 @@ The build made a **draft** release. Confirm it's whole before publishing.
 
   `version` must equal the release version, `platforms` must include the Linux
   targets, and each platform must have a non-empty `signature`. Anything missing
-  → do not publish; investigate the harden job.
+  → do not publish; investigate the harden job. The platform `url`s point at
+  `releases/latest/download/<asset>`, not at the tag, so don't expect the version
+  in them. Check the signatures, and check the asset names against the previous
+  release:
+
+  ```sh
+  gh release download v0.3.0 --repo SuperManifolds/Turnout --pattern latest.json -O - \
+    | jq -r '.platforms | to_entries[] | "\(.key) sig=\(.value.signature|length) \(.value.url)"'
+  diff <(gh release view <last-tag> --repo SuperManifolds/Turnout --json assets --jq '.assets[].name' | sort) \
+       <(gh release view v0.3.0 --repo SuperManifolds/Turnout --json assets --jq '.assets[].name' | sort)
+  ```
 
 ### Phase 6: Publish
 
