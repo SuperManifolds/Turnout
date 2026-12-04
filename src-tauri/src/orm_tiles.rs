@@ -1681,6 +1681,32 @@ mod tests {
     }
 
     #[test]
+    fn every_style_option_round_trips_through_a_url() {
+        use serde_json::{Value, json};
+        let defaults = url_base_state("orm");
+        let changed = |value: &Value| match value {
+            Value::String(_) => Some(json!("changed_value")),
+            Value::Bool(b) => Some(json!(!b)),
+            Value::Number(_) => Some(json!(1990)),
+            Value::Array(items) if items.is_empty() => Some(json!(["electricity", "speed"])),
+            Value::Array(items) => Some(Value::Array(items[..1].to_vec())),
+            Value::Null | Value::Object(_) => None,
+        };
+        for (key, default) in &defaults {
+            let Some(value) = changed(default) else { continue };
+            let mut state = defaults.clone();
+            state.insert(key.clone(), value.clone());
+            let query = turnout_core::orm_url::encode(&state, &defaults);
+            let decoded = turnout_core::orm_url::decode(&query, &defaults);
+            assert_eq!(decoded.get(key), Some(&value), "{key} via {query}");
+        }
+        let mut no_levels = defaults.clone();
+        no_levels.insert(turnout_core::orm_levels::LEVELS_KEY.to_owned(), json!([]));
+        let query = turnout_core::orm_url::encode(&no_levels, &defaults);
+        assert_eq!(turnout_core::orm_url::decode(&query, &defaults), no_levels, "an empty list survives: {query}");
+    }
+
+    #[test]
     fn url_renderers_are_capped_and_named_styles_kept() {
         let mut renderers: HashMap<Arc<str>, usize> = HashMap::new();
         renderers.insert(Arc::from("orm"), 0);
