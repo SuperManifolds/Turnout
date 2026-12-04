@@ -14,6 +14,7 @@ mod orm_glyphs;
 mod orm_net;
 mod orm_offline;
 mod orm_tiles;
+mod orm_watchdog;
 mod overlay;
 mod overpass;
 mod server_core;

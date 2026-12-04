@@ -17,6 +17,7 @@ use tokio::sync::{oneshot, watch};
 use tower_http::cors::CorsLayer;
 
 use crate::error::{CommandError, CommandResult};
+use crate::orm_watchdog::{RenderWatch, WATCHDOG_INTERVAL, WorkerSlot};
 use crate::server_core::{self, UnpoisonExt};
 
 const PREFERRED_PORT: u16 = 17854;
@@ -283,10 +284,22 @@ impl OrmShared {
     }
 }
 
+/// What every render worker shares, and what the watchdog needs to start one.
+struct WorkerCtx {
+    dispatch: Arc<Dispatch>,
+    cache: Arc<TileCache>,
+    cache_path: PathBuf,
+    encode_tx: std::sync::mpsc::Sender<(Key, RawImage, u64)>,
+    shared: Arc<OrmShared>,
+    parent_cache: Arc<ParentCache>,
+    watch: Arc<RenderWatch<Key>>,
+}
+
 struct OrmTileState {
     cache: Arc<TileCache>,
     dispatch: Arc<Dispatch>,
     shared: Arc<OrmShared>,
+    watch: Arc<RenderWatch<Key>>,
     /// Number of render workers; the prefetch/wake heuristics in `serve_tile`
     /// scale their thresholds off it.
     worker_count: usize,
@@ -521,58 +534,28 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
             })?;
     }
 
+    let watch = Arc::new(RenderWatch::new(worker_count));
+    let ctx = Arc::new(WorkerCtx {
+        dispatch: Arc::clone(&dispatch),
+        cache: Arc::clone(&cache),
+        cache_path: shared_cache_path,
+        encode_tx,
+        shared: Arc::clone(&shared),
+        parent_cache,
+        watch: Arc::clone(&watch),
+    });
     for i in 0..worker_count {
-        let dispatch = Arc::clone(&dispatch);
-        let cache_path = shared_cache_path.clone();
-        let encode_tx = encode_tx.clone();
-        let shared = Arc::clone(&shared);
-        let cache = Arc::clone(&cache);
-        let parent_cache = Arc::clone(&parent_cache);
-        std::thread::Builder::new()
-            .name(format!("orm-render-{i}"))
-            .spawn(move || {
-                let mut restarts = 0u32;
-                loop {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        render_worker_inner(
-                            i, &dispatch, &cache, &cache_path, &encode_tx, &shared, &parent_cache,
-                        );
-                    }));
-                    match result {
-                        // Clean exit: the dispatch queue was closed (shutdown).
-                        Ok(()) => {
-                            tracing::debug!("worker {i} exited cleanly");
-                            break;
-                        }
-                        Err(e) => {
-                            let msg = extract_panic_message(&e);
-                            restarts += 1;
-                            if restarts > MAX_WORKER_RESTARTS {
-                                // A worker that keeps panicking would otherwise spin
-                                // forever burning CPU; give up and let it stay down.
-                                // This is a distinct, terminal condition (the renderer
-                                // permanently loses a worker) rather than the panic
-                                // itself, so surface it as its own Sentry issue.
-                                tracing::error!("worker {i} panicked {restarts}× (last: {msg}); giving up");
-                                break;
-                            }
-                            // The process-global sentry panic hook already captured
-                            // this panic with a backtrace before catch_unwind returned
-                            // Err (catch_unwind doesn't suppress the hook). Log at warn
-                            // so it lands as a breadcrumb, not a second, backtrace-less
-                            // duplicate issue.
-                            tracing::warn!("worker {i} panicked: {msg} — restarting ({restarts}/{MAX_WORKER_RESTARTS})");
-                            std::thread::sleep(std::time::Duration::from_secs(WORKER_RESTART_DELAY_SECS));
-                        }
-                    }
-                }
-            })?;
+        spawn_render_worker(i, Arc::clone(&ctx))?;
     }
+    std::thread::Builder::new()
+        .name("orm-watchdog".into())
+        .spawn(move || run_watchdog(&ctx))?;
 
     let state = Arc::new(OrmTileState {
         cache: Arc::clone(&cache),
         dispatch,
         shared: Arc::clone(&shared),
+        watch,
         worker_count,
     });
 
@@ -585,6 +568,86 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
         })?;
 
     Ok(OrmHandle { _shutdown_tx: shutdown_tx, shared, cache })
+}
+
+/// Starts render worker `i`, restarting it after a panic up to [`MAX_WORKER_RESTARTS`] times.
+fn spawn_render_worker(i: usize, ctx: Arc<WorkerCtx>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name(format!("orm-render-{i}"))
+        .spawn(move || {
+            let slot = ctx.watch.register(i);
+            let mut restarts = 0u32;
+            loop {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    render_worker_inner(i, &ctx, &slot);
+                }));
+                match result {
+                    // Clean exit: the renderer is disabled, or the watchdog
+                    // replaced this worker while its render hung.
+                    Ok(()) => {
+                        tracing::debug!("worker {i} exited cleanly");
+                        break;
+                    }
+                    Err(e) => {
+                        let msg = extract_panic_message(&e);
+                        restarts += 1;
+                        if restarts > MAX_WORKER_RESTARTS {
+                            // A worker that keeps panicking would otherwise spin
+                            // forever burning CPU; give up and let it stay down.
+                            // This is a distinct, terminal condition (the renderer
+                            // permanently loses a worker) rather than the panic
+                            // itself, so surface it as its own Sentry issue.
+                            tracing::error!("worker {i} panicked {restarts}× (last: {msg}); giving up");
+                            break;
+                        }
+                        // The process-global sentry panic hook already captured
+                        // this panic with a backtrace before catch_unwind returned
+                        // Err (catch_unwind doesn't suppress the hook). Log at warn
+                        // so it lands as a breadcrumb, not a second, backtrace-less
+                        // duplicate issue.
+                        tracing::warn!("worker {i} panicked: {msg} — restarting ({restarts}/{MAX_WORKER_RESTARTS})");
+                        std::thread::sleep(std::time::Duration::from_secs(WORKER_RESTART_DELAY_SECS));
+                    }
+                }
+            }
+        })?;
+    Ok(())
+}
+
+/// Replaces render workers whose render never returns (see `orm_watchdog`). A hung
+/// thread can't be stopped, so it stays blocked and a new worker takes its place.
+fn run_watchdog(ctx: &Arc<WorkerCtx>) {
+    let mut reported = false;
+    loop {
+        std::thread::sleep(WATCHDOG_INTERVAL);
+        let generation = ctx.shared.generation.load(Ordering::SeqCst);
+        for hung in ctx.watch.take_hung(Instant::now(), generation) {
+            fail_waiters(&ctx.dispatch, &hung.key);
+            let (style, z, x, y) = &hung.key;
+            let replacement = ctx.watch.replacement_id();
+            let action = replacement.map_or_else(
+                || "the replacement limit is reached, so the renderer runs a worker short".to_owned(),
+                |id| format!("starting worker {id}"),
+            );
+            let message = format!(
+                "ORM render hung: worker {} tile '{style}' z{z} x={x} y={y} ran {}s; failing the tile, {action}",
+                hung.worker,
+                hung.elapsed.as_secs()
+            );
+            // One Sentry event per process; later hangs are breadcrumbs.
+            if reported {
+                tracing::warn!("{message}");
+            } else {
+                tracing::error!("{message}");
+                reported = true;
+            }
+            if let Some(id) = replacement
+                && let Err(e) = spawn_render_worker(id, Arc::clone(ctx))
+            {
+                tracing::error!("could not start replacement ORM worker {id}: {e}");
+            }
+        }
+    }
 }
 
 async fn run_server(state: Arc<OrmTileState>, mut shutdown_rx: watch::Receiver<bool>) {
@@ -859,15 +922,8 @@ fn warm_one_style(
     Ok(false)
 }
 
-fn render_worker_inner(
-    id: usize,
-    dispatch: &Dispatch,
-    cache: &Arc<TileCache>,
-    cache_path: &std::path::Path,
-    encode_tx: &std::sync::mpsc::Sender<(Key, RawImage, u64)>,
-    shared: &OrmShared,
-    parent_cache: &ParentCache,
-) {
+fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
+    let WorkerCtx { dispatch, cache, cache_path, encode_tx, shared, parent_cache, watch } = ctx;
     tracing::debug!("worker {id} starting");
 
     let mut renderers: HashMap<Arc<str>, maplibre_native::ImageRenderer<maplibre_native::Tile>> =
@@ -936,6 +992,14 @@ fn render_worker_inner(
             }
         }
 
+        let (render_z, render_x, render_y) = parent_coords(z, x, y);
+        let render_key: Key = (Arc::clone(&style), render_z, render_x, render_y);
+        // A tile whose render hung would hang this worker too.
+        if watch.is_quarantined(&render_key, current_gen, Instant::now()) {
+            fail_waiters(dispatch, &key);
+            continue;
+        }
+
         if !renderers.contains_key(style.as_ref()) {
             tracing::debug!("worker {id} loading style '{style}'");
             match build_renderer(cache_path, &style, shared) {
@@ -954,7 +1018,6 @@ fn render_worker_inner(
             }
         }
 
-        let (render_z, render_x, render_y) = parent_coords(z, x, y);
         let is_overzoom = z > MAX_NATIVE_ZOOM;
 
         // Overzoom siblings share one z19 parent render. Reuse a cached parent from
@@ -973,6 +1036,7 @@ fn render_worker_inner(
 
         let start = Instant::now();
         let fetches_before = crate::orm_net::fetch_stats();
+        slot.start(key.clone(), render_key);
         let raw_result = if let Some(parent) = cached_parent {
             Ok(crop_and_upscale(&parent, z, x, y))
         } else {
@@ -993,6 +1057,7 @@ fn render_worker_inner(
                     }
                 })
         };
+        slot.finish();
         let render_ms = start.elapsed().as_millis();
         render_count += 1;
         // mbgl downloads a tile's sources inside the render, so a render is only
@@ -1038,6 +1103,10 @@ fn render_worker_inner(
                 }
             }
         }
+        if slot.abandoned() {
+            tracing::warn!("worker {id}: a hung render returned after its replacement started; exiting");
+            return;
+        }
     }
 }
 
@@ -1079,6 +1148,11 @@ async fn serve_tile(
     // Fast path: check cache before acquiring the waiters lock.
     if let Some(png) = state.cache.get(&key) {
         return ok_tile(png);
+    }
+    let (render_z, render_x, render_y) = parent_coords(z, x, y);
+    let generation = state.shared.generation.load(Ordering::SeqCst);
+    if state.watch.is_quarantined(&(Arc::clone(&style), render_z, render_x, render_y), generation, Instant::now()) {
+        return error_tile(StatusCode::INTERNAL_SERVER_ERROR, b"render hung");
     }
 
     let (tx, rx) = oneshot::channel();
