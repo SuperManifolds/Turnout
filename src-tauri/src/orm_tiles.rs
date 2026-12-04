@@ -48,13 +48,13 @@ const PREFETCH_QUEUE_CAP: usize = 128;
 /// mbgl ambient cache size for fetched MVT tiles (online revisits avoid re-fetch).
 const MBGL_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 const TILE_SIZE: u32 = 512;
-/// PNG settings for rendered tiles. The Sub filter turns the overlay's flat colour
-/// runs into zeros that Fast's deflate packs well: on 80 sampled tiles it writes
-/// 4.8x fewer bytes than no filter (worst tile 281 KB against 1,049 KB) and encodes
-/// about twice as fast.
+/// PNG settings for rendered tiles. Default deflate without a filter packs the
+/// overlay's flat colour runs best: on 210 tiles from every view it writes 4x fewer
+/// bytes than `Fast` (worst tile 139 KB against 1,049 KB) and no tile grows. The
+/// PNG filters shrink the total less and make up to 46% of tiles bigger.
 const PNG_COMPRESSION: image::codecs::png::CompressionType =
-    image::codecs::png::CompressionType::Fast;
-const PNG_FILTER: image::codecs::png::FilterType = image::codecs::png::FilterType::Sub;
+    image::codecs::png::CompressionType::Default;
+const PNG_FILTER: image::codecs::png::FilterType = image::codecs::png::FilterType::NoFilter;
 const MAX_NATIVE_ZOOM: u8 = 19;
 /// Rendered z19 parents kept for overzoom reuse. All children of one parent (4 at
 /// z20, 16 at z21, 64 at z22) crop from a single render instead of each triggering
