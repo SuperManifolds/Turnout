@@ -359,44 +359,64 @@ fn is_transient(response: &MlnResponse) -> bool {
 /// surfaces that case. The tile server returns 204 for an in-range-but-empty tile
 /// and 404 only for an endpoint/zoom it does not serve, so a per-endpoint window
 /// that is almost entirely 404s means the endpoint is gone, not that the area is
-/// sparse. One Sentry issue fires per process when that threshold is crossed.
+/// sparse. One Sentry issue fires per process when that threshold is crossed and
+/// the endpoint has kept failing for [`HEALTH_MIN_OUTAGE`].
 const HEALTH_WINDOW: u32 = 40;
 const HEALTH_FAIL_RATE: f32 = 0.9;
+/// How long an endpoint must keep failing before it is reported. The ORM server
+/// recreates its containers nightly, and a user panning through those seconds
+/// fills a whole window with failures although nothing is wrong.
+const HEALTH_MIN_OUTAGE: Duration = Duration::from_mins(1);
+
+/// One endpoint's current window, and since when its windows have been failing.
+#[derive(Default, Clone, PartialEq, Debug)]
+struct EndpointWindow {
+    requests: u32,
+    failures: u32,
+    failing_since: Option<Instant>,
+}
 
 #[derive(Default)]
 struct FetchHealth {
-    /// endpoint key -> (requests, failures) within the current window.
-    windows: Mutex<HashMap<String, (u32, u32)>>,
+    windows: Mutex<HashMap<String, EndpointWindow>>,
     reported: AtomicBool,
 }
 
 impl FetchHealth {
     fn record(&self, endpoint: &str, failed: bool, sample_url: &str) {
+        self.record_at(endpoint, failed, sample_url, Instant::now());
+    }
+
+    fn record_at(&self, endpoint: &str, failed: bool, sample_url: &str, now: Instant) {
         if self.reported.load(Ordering::Relaxed) {
             return;
         }
         let tripped = {
             let mut windows = self.windows.lock().unpoison();
-            let entry = windows.entry(endpoint.to_owned()).or_insert((0, 0));
-            entry.0 += 1;
-            if failed {
-                entry.1 += 1;
+            let entry = windows.entry(endpoint.to_owned()).or_default();
+            entry.requests += 1;
+            entry.failures += u32::from(failed);
+            if entry.requests < HEALTH_WINDOW {
+                return;
             }
-            if entry.0 >= HEALTH_WINDOW {
-                let counts = *entry;
-                *entry = (0, 0);
-                #[allow(clippy::cast_precision_loss)]
-                let rate = counts.1 as f32 / counts.0 as f32;
-                (rate >= HEALTH_FAIL_RATE).then_some(counts)
-            } else {
-                None
+            let (requests, failures) = (entry.requests, entry.failures);
+            (entry.requests, entry.failures) = (0, 0);
+            #[allow(clippy::cast_precision_loss)]
+            let failing = failures as f32 / requests as f32 >= HEALTH_FAIL_RATE;
+            if !failing {
+                entry.failing_since = None;
+                return;
             }
+            let since = *entry.failing_since.get_or_insert(now);
+            let outage = now.saturating_duration_since(since);
+            (outage >= HEALTH_MIN_OUTAGE).then_some((requests, failures, outage))
         };
-        if let Some((requests, failures)) = tripped
+        if let Some((requests, failures, outage)) = tripped
             && !self.reported.swap(true, Ordering::SeqCst)
         {
             tracing::error!(
-                "ORM tile endpoint '{endpoint}' failed {failures} of its last {requests} fetches; the OpenRailwayMap overlay is rendering blank or incomplete. An upstream tile-endpoint change is the usual cause. Sample: {sample_url}"
+                "ORM tile endpoint '{endpoint}' failed {failures} of its last {requests} fetches and has been failing for {}s; the OpenRailwayMap overlay is rendering blank or incomplete. An upstream tile-endpoint change is the usual cause. Sample: {sample_url}",
+                outage.as_secs()
             );
         }
     }
@@ -620,15 +640,36 @@ mod tests {
     fn fetch_health_reports_a_dead_endpoint_once() {
         let health = FetchHealth::default();
         let ep = "https://openrailwaymap.app/standard_railway_text_stations";
-        // A full window of 404s trips the report exactly once.
-        for _ in 0..HEALTH_WINDOW {
-            health.record(ep, true, "https://openrailwaymap.app/standard_railway_text_stations/12/2046/1362");
+        let start = Instant::now();
+        // Failing windows a minute apart trip the report exactly once.
+        for at in [start, start + HEALTH_MIN_OUTAGE] {
+            for _ in 0..HEALTH_WINDOW {
+                health.record_at(ep, true, "https://openrailwaymap.app/standard_railway_text_stations/12/2046/1362", at);
+            }
         }
         assert!(health.reported.load(Ordering::Relaxed), "a predominantly-failing endpoint reports");
         // Later records are no-ops once reported.
         let before = health.windows.lock().unpoison().clone();
         health.record(ep, true, "x");
         assert_eq!(*health.windows.lock().unpoison(), before, "no more work after reporting");
+    }
+
+    #[test]
+    fn fetch_health_ignores_a_short_outage() {
+        let health = FetchHealth::default();
+        let ep = "https://orm.sorlie.io/railway_line_high,railway_text_km";
+        let start = Instant::now();
+        // A server restart: two failing windows within seconds, then it answers again.
+        for (at, failed) in [(start, true), (start + Duration::from_secs(20), true), (start + Duration::from_secs(40), false)] {
+            for _ in 0..HEALTH_WINDOW {
+                health.record_at(ep, failed, "url", at);
+            }
+        }
+        // Failing again later starts a new outage, not a continuation of the old one.
+        for _ in 0..HEALTH_WINDOW {
+            health.record_at(ep, true, "url", start + HEALTH_MIN_OUTAGE * 2);
+        }
+        assert!(!health.reported.load(Ordering::Relaxed), "a restart of seconds must not alarm");
     }
 
     #[test]
