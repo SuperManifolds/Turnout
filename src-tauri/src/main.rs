@@ -17,6 +17,7 @@ mod orm_tiles;
 mod orm_watchdog;
 mod overlay;
 mod overpass;
+mod reproject;
 mod server_core;
 mod settings;
 mod tile_server;

@@ -73,7 +73,8 @@ pub enum SourceDef {
     Kmz { path: Option<String> },
     Shp { path: Option<String> },
     GeoJson { path: Option<String> },
-    Wms { base_url: String, layer_name: String },
+    /// `crs` is the projection tiles are requested in (see `wms::WmsLayerInfo`).
+    Wms { base_url: String, layer_name: String, crs: String },
     ArcGis { base_url: String, service_name: String },
     Xyz { url_template: String },
     Wmts { url_template: String },
@@ -180,11 +181,11 @@ impl ServerHandle {
         Some(id)
     }
 
-    pub fn add_wms_layer(&self, base_url: String, layer_name: String, display_name: String) -> u32 {
+    pub fn add_wms_layer(&self, base_url: String, layer_name: String, crs: String, display_name: String) -> u32 {
         let id = self.next_id();
         self.push_layer(Layer {
             id, name: display_name, bbox: WEB_MERCATOR_EXTENT, visible: true, opacity: 1.0,
-            source: SourceDef::Wms { base_url, layer_name },
+            source: SourceDef::Wms { base_url, layer_name, crs },
         });
         id
     }
@@ -525,8 +526,8 @@ async fn serve_tile(
             if !l.visible { continue; }
             match &l.source {
                 SourceDef::Kmz { .. } | SourceDef::Shp { .. } | SourceDef::GeoJson { .. } => {}
-                SourceDef::Wms { base_url, layer_name } =>
-                    reqs.push((l.id, RemoteReq::Wms(base_url.clone(), layer_name.clone()))),
+                SourceDef::Wms { base_url, layer_name, crs } =>
+                    reqs.push((l.id, RemoteReq::Wms(base_url.clone(), layer_name.clone(), crs.clone()))),
                 SourceDef::ArcGis { base_url, service_name } =>
                     reqs.push((l.id, RemoteReq::ArcGis(base_url.clone(), service_name.clone()))),
                 SourceDef::Xyz { url_template }
@@ -566,7 +567,7 @@ async fn serve_tile(
                 return (id, decoded_to_pixmap(&cached));
             }
             let bytes = match req {
-                RemoteReq::Wms(url, layer) => fetch_wms_tile(client, url, layer, z.into(), x, y).await,
+                RemoteReq::Wms(url, layer, crs) => fetch_wms_tile(client, url, layer, crs, z.into(), x, y).await,
                 RemoteReq::ArcGis(url, svc) => fetch_arcgis_tile(client, url, svc, z.into(), x, y).await,
                 RemoteReq::Xyz(tpl) => fetch_xyz_tile(client, tpl, z.into(), x, y).await,
             };

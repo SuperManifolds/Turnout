@@ -213,12 +213,16 @@ pub async fn add_wms_layer(
     display_name: String,
     group_id: Option<u32>,
 ) -> CommandResult<OverlayStatus> {
+    let crs = wms::layer_crs(&url, &layer_name).await.unwrap_or_else(|e| {
+        tracing::warn!("WMS {url} layer {layer_name}: {e}; requesting {}", wms::DEFAULT_CRS);
+        wms::DEFAULT_CRS.to_owned()
+    });
     let state = app.state::<OverlayState>();
     ensure_group_exists(&state, &app, group_id).await?;
 
     let groups = state.groups.lock().unpoison();
     let group = find_group(&groups, group_id)?;
-    group.handle.add_wms_layer(url, layer_name, display_name);
+    group.handle.add_wms_layer(url, layer_name, crs, display_name);
     let status = build_status(&groups);
     drop(groups);
     save_groups(&app);
@@ -614,10 +618,14 @@ fn build_status(groups: &[TileGroup]) -> OverlayStatus {
                         SourceDef::Xyz { url_template }
                         | SourceDef::Wmts { url_template }
                         | SourceDef::Bing { url_template } => Some(url_template.clone()),
-                        SourceDef::Wms { base_url, layer_name } => Some(format!(
-                            "{base_url}?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS={layer_name}\
-                             &SRS=EPSG:3857&FORMAT=image/png&WIDTH=256&HEIGHT=256&BBOX={{bbox}}"
-                        )),
+                        // A reprojected layer's raw images don't line up with tiles,
+                        // so only a Web Mercator one has a source URL to download.
+                        SourceDef::Wms { base_url, layer_name, crs } if crate::reproject::is_web_mercator(crs) => {
+                            Some(format!(
+                                "{base_url}?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS={layer_name}\
+                                 &SRS={crs}&FORMAT=image/png&WIDTH=256&HEIGHT=256&BBOX={{bbox}}"
+                            ))
+                        }
                         _ => None,
                     };
                     LayerInfo {

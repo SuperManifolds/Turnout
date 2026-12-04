@@ -45,7 +45,14 @@ enum SavedSource {
     Kmz { path: String },
     Shp { path: String },
     GeoJson { path: String },
-    Wms { wms_url: String, wms_layer: String },
+    Wms {
+        wms_url: String,
+        wms_layer: String,
+        /// The projection tiles are requested in. Stores from before it was saved
+        /// requested Web Mercator.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wms_crs: Option<String>,
+    },
     ArcGis { arcgis_url: String, arcgis_service: String },
     Xyz { xyz_url: String },
     Wmts { xyz_url: String },
@@ -139,8 +146,9 @@ pub(super) fn restore_layer(handle: &tile_server::ServerHandle, layer: &SavedLay
             };
             id
         }
-        SavedSource::Wms { wms_url, wms_layer } => {
-            handle.add_wms_layer(wms_url.clone(), wms_layer.clone(), layer.name.clone())
+        SavedSource::Wms { wms_url, wms_layer, wms_crs } => {
+            let crs = wms_crs.clone().unwrap_or_else(|| crate::wms::DEFAULT_CRS.to_owned());
+            handle.add_wms_layer(wms_url.clone(), wms_layer.clone(), crs, layer.name.clone())
         }
         SavedSource::ArcGis { arcgis_url, arcgis_service } => {
             handle.add_arcgis_layer(arcgis_url.clone(), arcgis_service.clone(), layer.name.clone())
@@ -198,8 +206,11 @@ pub(super) fn save_groups(app: &tauri::AppHandle) {
                     SourceDef::GeoJson { path: Some(p) } => SavedSource::GeoJson { path: p.clone() },
                     SourceDef::Kmz { path: None } | SourceDef::Shp { path: None } | SourceDef::GeoJson { path: None } =>
                         return None,
-                    SourceDef::Wms { base_url, layer_name } =>
-                        SavedSource::Wms { wms_url: base_url.clone(), wms_layer: layer_name.clone() },
+                    SourceDef::Wms { base_url, layer_name, crs } => SavedSource::Wms {
+                        wms_url: base_url.clone(),
+                        wms_layer: layer_name.clone(),
+                        wms_crs: Some(crs.clone()),
+                    },
                     SourceDef::ArcGis { base_url, service_name } =>
                         SavedSource::ArcGis { arcgis_url: base_url.clone(), arcgis_service: service_name.clone() },
                     SourceDef::Xyz { url_template } => SavedSource::Xyz { xyz_url: url_template.clone() },
@@ -291,7 +302,7 @@ mod tests {
                 SavedLayer { name: "kmz".into(), visible: true, opacity: 1.0,
                     source: SavedSource::Kmz { path: "/a/b.kmz".into() } },
                 SavedLayer { name: "wms".into(), visible: false, opacity: 0.5,
-                    source: SavedSource::Wms { wms_url: "http://w".into(), wms_layer: "L".into() } },
+                    source: SavedSource::Wms { wms_url: "http://w".into(), wms_layer: "L".into(), wms_crs: None } },
                 SavedLayer { name: "sat".into(), visible: true, opacity: 0.8,
                     source: SavedSource::Apple { sat: true, xyz_url: None } },
                 SavedLayer { name: "mb".into(), visible: true, opacity: 1.0,
@@ -301,6 +312,17 @@ mod tests {
         let json = serde_json::to_string(&group).expect("serialize");
         let back: SavedGroup = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(serde_json::to_string(&back).expect("re-serialize"), json);
+    }
+
+    #[test]
+    fn a_wms_layer_saved_before_projections_loads_and_one_after_keeps_its_own() {
+        let old: SavedSource = serde_json::from_str(r#"{"kind":"wms","wms_url":"http://w","wms_layer":"L"}"#)
+            .expect("an older store still loads");
+        assert!(matches!(old, SavedSource::Wms { wms_crs: None, .. }));
+
+        let new = SavedSource::Wms { wms_url: "http://w".into(), wms_layer: "L".into(), wms_crs: Some("EPSG:3301".into()) };
+        let json = serde_json::to_string(&new).expect("serialize");
+        assert!(json.contains(r#""wms_crs":"EPSG:3301""#), "{json}");
     }
 
     #[test]

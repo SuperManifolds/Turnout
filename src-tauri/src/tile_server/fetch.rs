@@ -6,13 +6,15 @@ use std::sync::{Arc, Mutex};
 use tiny_skia::Pixmap;
 use turnout_core::geo::{latlon_to_mercator, tile_bounds};
 
+use crate::reproject::{TileProjection, is_web_mercator};
 use crate::server_core::{self, UnpoisonExt};
 
 use super::{DecodedTile, TileState, TILE_SIZE};
 
 /// How a remote layer's tile is fetched over HTTP, resolved once per request.
 pub(super) enum RemoteReq {
-    Wms(String, String),
+    /// Base URL, layer name and the projection the layer is requested in.
+    Wms(String, String, String),
     ArcGis(String, String),
     Xyz(String),
 }
@@ -100,17 +102,48 @@ pub(super) fn put_remote_cached(state: &TileState, layer_id: u32, z: u8, x: u32,
     cache.put((layer_id, z, x, y), decoded);
 }
 
+/// A WMS layer's tile. Web Mercator layers are requested as the tile itself; any
+/// other projection is requested as the box covering the tile and warped onto it.
 pub(super) async fn fetch_wms_tile(
     client: &reqwest::Client,
     base_url: &str,
     layer_name: &str,
+    crs: &str,
     z: u32, x: u32, y: u32,
 ) -> Option<Vec<u8>> {
-    let (tile_w, tile_s, tile_e, tile_n) = tile_bounds(z, x, y);
-    let (minx, miny) = latlon_to_mercator(tile_s, tile_w);
-    let (maxx, maxy) = latlon_to_mercator(tile_n, tile_e);
+    if is_web_mercator(crs) {
+        let (tile_w, tile_s, tile_e, tile_n) = tile_bounds(z, x, y);
+        let (minx, miny) = latlon_to_mercator(tile_s, tile_w);
+        let (maxx, maxy) = latlon_to_mercator(tile_n, tile_e);
+        return get_map(client, base_url, layer_name, crs, [minx, miny, maxx, maxy], (TILE_SIZE, TILE_SIZE)).await;
+    }
+    let Some(projection) = TileProjection::for_crs(crs) else {
+        tracing::warn!("WMS layer={layer_name}: no definition for {crs}");
+        return None;
+    };
+    let plan = projection.plan(z, x, y)?;
+    let bytes = get_map(client, base_url, layer_name, crs, plan.bbox, (plan.width, plan.height)).await?;
+    let source = image::load_from_memory(&bytes)
+        .map_err(|e| tracing::warn!("WMS layer={layer_name}: undecodable image: {e}"))
+        .ok()?
+        .to_rgba8();
+    let mut png = Vec::new();
+    plan.warp(&source).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+    Some(png)
+}
 
+/// A WMS 1.1.1 `GetMap` image of `bbox` (`min_x, min_y, max_x, max_y` in `crs`).
+async fn get_map(
+    client: &reqwest::Client,
+    base_url: &str,
+    layer_name: &str,
+    crs: &str,
+    bbox: [f64; 4],
+    (width, height): (u32, u32),
+) -> Option<Vec<u8>> {
+    let [minx, miny, maxx, maxy] = bbox;
     let bbox_str = format!("{minx},{miny},{maxx},{maxy}");
+    let (width, height) = (width.to_string(), height.to_string());
 
     let resp = server_core::send_with_retry(|| {
         client.get(base_url).query(&[
@@ -119,10 +152,10 @@ pub(super) async fn fetch_wms_tile(
             ("request", "GetMap"),
             ("layers", layer_name),
             ("styles", ""),
-            ("srs", "EPSG:3857"),
+            ("srs", crs),
             ("bbox", &bbox_str),
-            ("width", "256"),
-            ("height", "256"),
+            ("width", &width),
+            ("height", &height),
             ("format", "image/png"),
             ("transparent", "true"),
         ])
