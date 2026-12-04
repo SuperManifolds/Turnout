@@ -126,10 +126,15 @@ struct OrmNetworkSource {
 
 impl TokioFileSource for OrmNetworkSource {
     fn can_request(&self, request: &ResourceRequest) -> bool {
-        request.url.starts_with("http://") || request.url.starts_with("https://")
+        claims(&request.url)
     }
 
     async fn request(&self, request: ResourceRequest) -> MlnResponse {
+        // A URL with no scheme (a relative font-face path) matches no file source, and
+        // maplibre-native would wait on it forever; failing it fails only the tile.
+        if !is_http(&request.url) {
+            return MlnResponse::error(ErrorReason::Other, format!("unsupported URL {}", request.url));
+        }
         // maplibre-native follows a fresh cache hit with a revalidation carrying the
         // cached expiry, and leaves it to the network source to hold that request
         // until then, as its own online source does. Revalidating at once costs an
@@ -143,6 +148,16 @@ impl TokioFileSource for OrmNetworkSource {
         }
         self.coalesced(request).await
     }
+}
+
+/// Whether this source answers `url`: http(s), plus any URL with no scheme, which no
+/// other file source would answer.
+fn claims(url: &str) -> bool {
+    is_http(url) || !url.contains("://")
+}
+
+fn is_http(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
 }
 
 /// How long a revalidation must wait for its cached copy to expire, or `None` when
@@ -555,6 +570,16 @@ mod tests {
         assert!(revalidated.not_modified);
         assert!(revalidated.data.is_none());
         assert!(revalidated.expires.is_some_and(|expires| expires > SystemTime::now()));
+    }
+
+    #[test]
+    fn claims_scheme_less_urls_but_not_other_sources() {
+        assert!(claims("https://orm.sorlie.io/railway_signals/16/1/2"));
+        assert!(claims("/font/NotoSans-Italic.ttf"));
+        assert!(!is_http("/font/NotoSans-Italic.ttf"));
+        for url in ["file:///glyphs/a.pbf", "mbtiles:///x.mbtiles", "pmtiles://x.pmtiles"] {
+            assert!(!claims(url), "{url}");
+        }
     }
 
     #[test]
