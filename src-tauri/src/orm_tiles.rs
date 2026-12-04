@@ -1273,7 +1273,14 @@ pub async fn get_orm_options(
 }
 
 #[tauri::command]
-pub async fn get_orm_port(handle: tauri::State<'_, OrmHandle>) -> CommandResult<u16> {
+pub async fn get_orm_port(app: tauri::AppHandle) -> CommandResult<u16> {
+    use tauri::Manager;
+    // No handle means the server never started (no usable GPU); say why rather
+    // than letting Tauri reject the call for unmanaged state.
+    let Some(handle) = app.try_state::<OrmHandle>() else {
+        let reason = orm_disabled_reason(app.clone()).unwrap_or_else(|| "ORM tile server not started".into());
+        return Err(CommandError::Server(reason));
+    };
     for _ in 0..PORT_WAIT_ATTEMPTS {
         let port = handle.shared.bound_port.load(Ordering::SeqCst);
         if port != 0 {

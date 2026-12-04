@@ -118,9 +118,12 @@ pub fn Map(
                             map_set_orm_port(port);
                             map_set_orm_style(ORM_DEFAULT_STYLE);
                         }
-                        Err(err) => {
+                        // A disabled server already reported its cause, and the
+                        // layer switcher shows it; report only an unexpected failure.
+                        Err(err) if crate::tauri::orm_disabled_reason().await.is_none() => {
                             crate::tauri::report_error("ORM tile server bootstrap", &err);
                         }
+                        Err(_) => {}
                     }
                 });
             });
