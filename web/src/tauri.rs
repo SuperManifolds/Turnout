@@ -678,6 +678,12 @@ pub async fn download_orm_tiles(
     result.as_string().ok_or_else(|| "unexpected response".into())
 }
 
+/// The `TileJSON` URL for the current ORM options (see `orm_tiles::orm_tilejson_url`).
+pub async fn orm_tilejson_url() -> Result<String, String> {
+    let result = invoke("orm_tilejson_url", &JsValue::NULL).await?;
+    result.as_string().ok_or_else(|| "unexpected response".into())
+}
+
 pub async fn get_orm_port() -> Result<u16, String> {
     let result = invoke("get_orm_port", &JsValue::NULL).await?;
     result.as_f64().map(|v| v as u16).ok_or_else(|| "unexpected response".into())

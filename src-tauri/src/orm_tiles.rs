@@ -2,12 +2,12 @@ use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -62,6 +62,9 @@ const MAX_NATIVE_ZOOM: u8 = 19;
 /// their own. A handful of parents cover a deep-zoom viewport plus panning slack.
 const PARENT_CACHE_CAPACITY: usize = 32;
 const RENDER_TIMEOUT_SECS: u64 = 30;
+/// Renderers for URL options (`?tracks=...`) each worker keeps; NIMBY Rails layers
+/// copied with different settings each use one.
+const MAX_URL_RENDERERS: usize = 4;
 const STATS_INTERVAL: u64 = 50;
 /// A render slower than this (ms) counts toward the sustained-slow signal. Healthy
 /// hardware renders a tile in tens of ms; seconds means a software fallback.
@@ -144,10 +147,40 @@ fn canonical_style(name: &str) -> Arc<str> {
     }
 }
 
+/// The style key a tile request renders with: the style or view, plus, when the
+/// URL carries ORM options, their canonical query (`orm?tracks=maxspeed`), so equal
+/// settings share renderers and cached tiles.
+fn style_key(name: &str, query: Option<&str>) -> Arc<str> {
+    let base = canonical_style(name);
+    match query.filter(|q| !q.is_empty()) {
+        Some(query) => {
+            let options = turnout_core::orm_url::canonical(query, &url_base_state(&base));
+            Arc::from(format!("{base}?{options}"))
+        }
+        None => base,
+    }
+}
+
+/// A style key's style or view name, and its URL options if it has any.
+fn split_style_key(style: &str) -> (&str, Option<&str>) {
+    match style.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (style, None),
+    }
+}
+
+/// The options a URL's query applies to: the style's defaults, with a view's
+/// preset on top, independent of the app's current settings.
+fn url_base_state(view: &str) -> serde_json::Map<String, serde_json::Value> {
+    static DEFAULTS: OnceLock<serde_json::Map<String, serde_json::Value>> = OnceLock::new();
+    view_preset_state(DEFAULTS.get_or_init(embedded_default_state), view)
+}
+
 /// The [`STYLES`] entry a style or view renders from. Views and unknown names
 /// render from `orm`, so views need no style files of their own.
 fn source_entry(name: &str) -> &'static (&'static str, &'static str) {
-    STYLES.iter().find(|(n, _)| *n == name).unwrap_or(&STYLES[0])
+    let (base, _) = split_style_key(name);
+    STYLES.iter().find(|(n, _)| *n == base).unwrap_or(&STYLES[0])
 }
 
 /// The name of `name`'s [`source_entry`].
@@ -160,14 +193,26 @@ fn style_json(name: &str) -> &'static str {
     source_entry(name).1
 }
 
-/// The option state `style` renders with: the shared state, with a view's preset
-/// keys (`tracks` and the details) replaced by its preset's values. Every other
-/// key (`levels`, `theme`, `date`, `show*`) follows the shared state.
+/// The option state `style` renders with. A style key with URL options renders
+/// those options over the style's defaults. Otherwise it is the shared state, with a
+/// view's preset keys (`tracks` and the details) replaced by its preset's values;
+/// every other key (`levels`, `theme`, `date`, `show*`) follows the shared state.
 fn view_state(
     shared: &serde_json::Map<String, serde_json::Value>,
     style: &str,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let mut state = shared.clone();
+    match split_style_key(style) {
+        (view, Some(query)) => turnout_core::orm_url::decode(query, &url_base_state(view)),
+        (view, None) => view_preset_state(shared, view),
+    }
+}
+
+/// `base` with a view's preset keys replaced by its preset's values.
+fn view_preset_state(
+    base: &serde_json::Map<String, serde_json::Value>,
+    style: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut state = base.clone();
     let preset = VIEWS
         .iter()
         .find(|(name, _)| *name == style)
@@ -911,6 +956,19 @@ fn refresh_generation(
     }
 }
 
+/// Makes room for one more renderer of URL options: past [`MAX_URL_RENDERERS`]
+/// per worker, one is dropped and rebuilt on its next tile, so any number of copied
+/// URLs can't hold a renderer each.
+fn evict_url_renderer<R>(renderers: &mut HashMap<Arc<str>, R>) {
+    let url_styles: Vec<Arc<str>> =
+        renderers.keys().filter(|k| split_style_key(k).1.is_some()).cloned().collect();
+    if url_styles.len() >= MAX_URL_RENDERERS
+        && let Some(victim) = url_styles.first()
+    {
+        renderers.remove(victim);
+    }
+}
+
 /// Builds one not-yet-built style renderer (styles in list order, `standard` first)
 /// for the current generation. Returns `false` when every style is already built.
 /// Builds one not-yet-built style. `Ok(true)` warmed one, `Ok(false)` all warm;
@@ -1008,6 +1066,7 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
         }
 
         if !renderers.contains_key(style.as_ref()) {
+            evict_url_renderer(&mut renderers);
             tracing::debug!("worker {id} loading style '{style}'");
             match build_renderer(cache_path, &style, shared) {
                 Ok(r) => {
@@ -1123,16 +1182,27 @@ async fn serve_tilejson(State(state): State<Arc<OrmTileState>>) -> impl IntoResp
 
 async fn serve_style_tilejson(
     Path(style): Path<String>,
+    RawQuery(query): RawQuery,
     State(state): State<Arc<OrmTileState>>,
 ) -> impl IntoResponse {
-    serve_tilejson_for(&style, state.shared.bound_port.load(Ordering::SeqCst))
+    let key = style_key(&style, query.as_deref());
+    serve_tilejson_for(&key, state.shared.bound_port.load(Ordering::SeqCst))
+}
+
+/// The tile URL template for a style key: its URL options, if any, go after the
+/// tile path, as the request that copied them had them.
+fn tile_url_template(style: &str, port: u16) -> String {
+    match split_style_key(style) {
+        (base, Some(query)) => format!("http://127.0.0.1:{port}/{base}/{{z}}/{{y}}/{{x}}.png?{query}"),
+        (base, None) => format!("http://127.0.0.1:{port}/{base}/{{z}}/{{y}}/{{x}}.png"),
+    }
 }
 
 fn serve_tilejson_for(style: &str, port: u16) -> (StatusCode, [(&'static str, &'static str); 1], String) {
     let json = serde_json::json!({
         "tilejson": "3.0.0",
         "name": format!("OpenRailwayMap {style}"),
-        "tiles": [format!("http://127.0.0.1:{port}/{style}/{{z}}/{{y}}/{{x}}.png")],
+        "tiles": [tile_url_template(style, port)],
         "minzoom": 0,
         "maxzoom": 19,
         "format": "png",
@@ -1143,12 +1213,13 @@ fn serve_tilejson_for(style: &str, port: u16) -> (StatusCode, [(&'static str, &'
 
 async fn serve_tile(
     Path((style, z, y, x_png)): Path<(String, u8, u32, String)>,
+    RawQuery(query): RawQuery,
     State(state): State<Arc<OrmTileState>>,
 ) -> Response {
     if z > MAX_REQUEST_ZOOM {
         return error_tile(StatusCode::NOT_FOUND, b"zoom out of range");
     }
-    let style = canonical_style(&style);
+    let style = style_key(&style, query.as_deref());
     let x: u32 = x_png.strip_suffix(".png").unwrap_or(&x_png).parse().unwrap_or(0);
     let key: Key = (Arc::clone(&style), z, x, y);
 
@@ -1270,6 +1341,15 @@ pub async fn get_orm_options(
     handle: tauri::State<'_, OrmHandle>,
 ) -> CommandResult<serde_json::Map<String, serde_json::Value>> {
     Ok(handle.orm_options())
+}
+
+/// The `TileJSON` URL for the current ORM options, for a NIMBY Rails map source that
+/// keeps these settings whatever the app is set to later.
+#[tauri::command]
+pub async fn orm_tilejson_url(handle: tauri::State<'_, OrmHandle>) -> CommandResult<String> {
+    let port = handle.shared.bound_port.load(Ordering::SeqCst);
+    let options = turnout_core::orm_url::encode(&handle.orm_options(), &url_base_state("orm"));
+    Ok(format!("http://127.0.0.1:{port}/orm/tilejson.json?{options}"))
 }
 
 #[tauri::command]
@@ -1566,6 +1646,50 @@ mod tests {
         assert_eq!(state.get(LEVELS_KEY), Some(&json!(["underground"])));
         assert_eq!(state.get("theme"), Some(&json!("dark")));
         assert_eq!(state.len(), shared.len());
+    }
+
+    #[test]
+    fn url_options_render_over_the_defaults_not_the_app_settings() {
+        use serde_json::json;
+        let mut shared = embedded_default_state();
+        shared.insert("tracks".to_owned(), json!("electrification"));
+        shared.insert("theme".to_owned(), json!("dark"));
+
+        let key = style_key("orm", Some("signals=electricity&tracks=maxspeed"));
+        let state = view_state(&shared, &key);
+        assert_eq!(state.get("tracks"), Some(&json!("maxspeed")));
+        assert_eq!(state.get("signals"), Some(&json!(["electricity"])));
+        assert_eq!(state.get("theme"), Some(&json!("light")), "the app's theme doesn't leak into a URL");
+        assert_eq!(view_state(&shared, "orm").get("tracks"), Some(&json!("electrification")), "plain /orm/ follows the app");
+    }
+
+    #[test]
+    fn equal_url_options_share_one_style_key() {
+        let a = style_key("orm", Some("tracks=maxspeed&signals=electricity"));
+        let b = style_key("orm", Some("signals=electricity&tracks=maxspeed&unknown=1"));
+        assert_eq!(a, b);
+        assert_eq!(&*style_key("orm", Some("")), "orm", "an empty query is the live style");
+        assert_eq!(source_style(&a), "orm");
+        assert_eq!(&*style_key("speed", Some("tracks=usage")), "speed?tracks=usage", "a view keeps its name");
+    }
+
+    #[test]
+    fn tilejson_keeps_the_url_options_on_the_tile_url() {
+        let key = style_key("orm", Some("tracks=maxspeed"));
+        assert_eq!(tile_url_template(&key, 17854), "http://127.0.0.1:17854/orm/{z}/{y}/{x}.png?tracks=maxspeed");
+        assert_eq!(tile_url_template("orm", 17854), "http://127.0.0.1:17854/orm/{z}/{y}/{x}.png");
+    }
+
+    #[test]
+    fn url_renderers_are_capped_and_named_styles_kept() {
+        let mut renderers: HashMap<Arc<str>, usize> = HashMap::new();
+        renderers.insert(Arc::from("orm"), 0);
+        for (i, tracks) in ["usage", "maxspeed", "electrification", "gauge"].into_iter().enumerate() {
+            renderers.insert(style_key("orm", Some(&format!("tracks={tracks}"))), i + 1);
+        }
+        evict_url_renderer(&mut renderers);
+        assert_eq!(renderers.len(), MAX_URL_RENDERERS, "one URL renderer makes room");
+        assert!(renderers.contains_key("orm"), "the live style is never evicted");
     }
 
     #[test]

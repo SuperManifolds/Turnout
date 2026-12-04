@@ -341,9 +341,18 @@ pub fn OverlayDrawer(
         }
     };
 
+    // The copied URL carries the current ORM options, so each copy added to NIMBY
+    // Rails as its own map source keeps the settings it was copied with.
     let on_copy_orm = move |_| {
-        let Some(port) = orm_port.get() else { return };
-        copy_with_flash(format!("http://127.0.0.1:{port}/orm/tilejson.json"), set_orm_copied);
+        if orm_port.get().is_none() {
+            return;
+        }
+        spawn_local(async move {
+            match tauri::orm_tilejson_url().await {
+                Ok(url) => copy_with_flash(url, set_orm_copied),
+                Err(e) => show_toast(e),
+            }
+        });
     };
 
     let on_copy_levels = move |_| copy_with_flash(LEVELS_TILEJSON_URL.to_string(), set_levels_copied);
