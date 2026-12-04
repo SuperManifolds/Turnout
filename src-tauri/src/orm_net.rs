@@ -289,14 +289,7 @@ impl OrmNetworkSource {
 
         let response = match result {
             Ok(response) => response,
-            Err(e) => {
-                let reason = if e.is_timeout() || e.is_connect() {
-                    ErrorReason::Connection
-                } else {
-                    ErrorReason::Other
-                };
-                return MlnResponse::error(reason, e.to_string());
-            }
+            Err(e) => return MlnResponse::error(send_error_reason(&e), error_chain(&e)),
         };
         into_mln_response(request, response).await
     }
@@ -315,6 +308,26 @@ pub(crate) fn referer_for(url: &str) -> Option<String> {
         Some(port) => format!("{}://{host}:{port}/", url.scheme()),
         None => format!("{}://{host}/", url.scheme()),
     })
+}
+
+/// The reason for a request that got no response. A connection that fails, times
+/// out or closes before the response is transient: an HTTP/2 connection reset fails
+/// every request on it within milliseconds, and each one succeeds on a retry.
+fn send_error_reason(error: &reqwest::Error) -> ErrorReason {
+    if error.is_timeout() || error.is_connect() || error.is_request() {
+        ErrorReason::Connection
+    } else {
+        ErrorReason::Other
+    }
+}
+
+/// `error` and its sources, so a log names the transport cause and not only
+/// reqwest's "error sending request".
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    std::iter::successors(Some(error), |e| e.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
 }
 
 /// Whether a response represents a failure worth retrying: rate limiting,
@@ -542,6 +555,22 @@ mod tests {
         assert!(revalidated.not_modified);
         assert!(revalidated.data.is_none());
         assert!(revalidated.expires.is_some_and(|expires| expires > SystemTime::now()));
+    }
+
+    #[test]
+    fn a_connection_closed_before_the_response_is_retried() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        std::thread::spawn(move || drop(listener.accept()));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        let error = rt
+            .block_on(reqwest::Client::new().get(format!("http://{addr}/railway_signals/16/1/2")).send())
+            .expect_err("the server closes the connection");
+
+        assert!(!error.is_connect() && !error.is_timeout(), "{error:?}");
+        let response = MlnResponse::error(send_error_reason(&error), error_chain(&error));
+        assert!(is_transient(&response), "{}", error_chain(&error));
+        assert!(error_chain(&error).len() > error.to_string().len(), "the chain names the cause");
     }
 
     #[test]
