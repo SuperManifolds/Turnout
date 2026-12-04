@@ -49,6 +49,13 @@ const PREFETCH_QUEUE_CAP: usize = 128;
 /// mbgl ambient cache size for fetched MVT tiles (online revisits avoid re-fetch).
 const MBGL_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 const TILE_SIZE: u32 = 512;
+/// PNG settings for rendered tiles. Default deflate without a filter packs the
+/// overlay's flat colour runs best: on 210 tiles from every view it writes 4x fewer
+/// bytes than `Fast` (worst tile 139 KB against 1,049 KB) and no tile grows. The
+/// PNG filters shrink the total less and make up to 46% of tiles bigger.
+const PNG_COMPRESSION: image::codecs::png::CompressionType =
+    image::codecs::png::CompressionType::Default;
+const PNG_FILTER: image::codecs::png::FilterType = image::codecs::png::FilterType::NoFilter;
 const MAX_NATIVE_ZOOM: u8 = 19;
 /// Rendered z19 parents kept for overzoom reuse. All children of one parent (4 at
 /// z20, 16 at z21, 64 at z22) crop from a single render instead of each triggering
@@ -503,8 +510,8 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
                 let mut png_buf = Vec::with_capacity(48 * 1024);
                 let encoder = image::codecs::png::PngEncoder::new_with_quality(
                     &mut png_buf,
-                    image::codecs::png::CompressionType::Fast,
-                    image::codecs::png::FilterType::NoFilter,
+                    PNG_COMPRESSION,
+                    PNG_FILTER,
                 );
                 let outcome = if raw.write_with_encoder(encoder).is_ok() {
                     TileResult::Png(Bytes::from(png_buf))
