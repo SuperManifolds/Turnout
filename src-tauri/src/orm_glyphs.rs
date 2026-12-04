@@ -123,19 +123,44 @@ mod tests {
     }
 
     /// Every fontstack a style uses has bundled Latin glyphs.
+    /// The fontstacks a `format` expression's sections override, anywhere in `value`.
+    fn format_section_fonts(value: &serde_json::Value, fonts: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(options) => {
+                if let Some(stack) = options.get("text-font") {
+                    let stack = stack.get(1).unwrap_or(stack);
+                    let names = stack.as_array().expect("format text-font is a literal list");
+                    fonts.extend(names.iter().map(|f| f.as_str().expect("font name").to_owned()));
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    format_section_fonts(item, fonts);
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[test]
     fn every_style_font_has_bundled_glyphs() {
         for (name, json) in crate::orm_tiles::STYLES {
             let style: serde_json::Value =
                 serde_json::from_str(json).expect("embedded style parses");
+            // A font-faces entry's relative URL reaches no file source, and a label
+            // that resolves through it never finishes loading.
+            assert!(style.get("font-faces").is_none(), "{name} keeps a font-faces table");
             for layer in style["layers"].as_array().expect("layers") {
-                let Some(fonts) = layer["layout"]["text-font"].as_array() else {
-                    continue;
-                };
+                let mut fonts: Vec<String> = layer["layout"]["text-font"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|font| font.as_str().expect("text-font is a literal list").to_owned())
+                    .collect();
+                format_section_fonts(&layer["layout"]["text-field"], &mut fonts);
                 for font in fonts {
-                    let font = font.as_str().expect("text-font is a literal list");
                     assert!(
-                        bundled(font, "0-255").is_some(),
+                        bundled(&font, "0-255").is_some(),
                         "{name} layer {} uses unbundled font {font}",
                         layer["id"]
                     );

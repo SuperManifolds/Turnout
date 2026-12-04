@@ -13,7 +13,8 @@ without reloading the style. Everything native cannot handle is rewritten:
 - interpolate-hcl → interpolate with HCL-sampled intermediate stops
 - ==/!= comparisons against null → has/!has
 - data-driven line-dasharray → per-value layers with constant dash arrays
-- font-face stacks → the bundled SDF glyph fontstacks
+- font-face stacks, in text-font and in format sections → the bundled SDF glyph
+  fontstacks; the `font-faces` table is dropped (its relative URLs reach no source)
 - relative source URLs → absolute tile URLs (MVT, see `encoding` below)
 
 Turnout adds one option of its own: `levels`, the vertical level bands and single
@@ -697,6 +698,25 @@ def bundled_fontstack(stack):
     return [BUNDLED_FONTS[head]]
 
 
+def bundled_format_fonts(expr):
+    """Map the text-font overrides inside `format` sections to bundled fontstacks."""
+    if not isinstance(expr, list):
+        return expr
+    if expr and expr[0] == "format":
+        return [expr[0]] + [bundled_section_font(part) for part in expr[1:]]
+    return [bundled_format_fonts(part) for part in expr]
+
+
+def bundled_section_font(part):
+    """A `format` section's options with its text-font on a bundled fontstack."""
+    if not isinstance(part, dict) or "text-font" not in part:
+        return bundled_format_fonts(part)
+    stack = part["text-font"]
+    if isinstance(stack, list) and stack and stack[0] == "literal":
+        stack = stack[1]
+    return {**part, "text-font": ["literal", bundled_fontstack(stack)]}
+
+
 def resolve_layer(layer):
     layer = copy.deepcopy(layer)
     for section in ("paint", "layout"):
@@ -708,6 +728,8 @@ def resolve_layer(layer):
     layout = layer.get("layout", {})
     if "text-font" in layout:
         layout["text-font"] = bundled_fontstack(layout["text-font"])
+    if "text-field" in layout:
+        layout["text-field"] = bundled_format_fonts(layout["text-field"])
     return layer
 
 
@@ -732,6 +754,7 @@ def main():
     resolve_sources(style)
     resolve_sprites(style)
     style["glyphs"] = GLYPHS_URL
+    style.pop("font-faces", None)
     state = style.setdefault("state", {})
     for key, value in STATE_OVERRIDES.items():
         if key in state:
