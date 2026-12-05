@@ -31,5 +31,8 @@ web-sys = { version = "0.3", features = [
     "Storage",
     "Navigator",
     "Clipboard",
+    "ClipboardItem",
+    "Blob",
+    "BlobPropertyBag",
 ] }
 console_error_panic_hook = "0.1"

@@ -10,6 +10,7 @@ const TOAST_DURATION_MS: i32 = 4000;
 /// How long a copy button shows its check mark after copying.
 const COPY_FLASH_MS: i32 = 2000;
 const LEVELS_ROW_LABEL: &str = "OpenRailwayMap levels";
+const TEXT_MIME: &str = "text/plain";
 
 #[wasm_bindgen]
 extern "C" {
@@ -45,20 +46,69 @@ fn orm_mode_label(tracks: &str) -> &'static str {
 
 /// Copies `text` to the clipboard, then raises `set_copied` for [`COPY_FLASH_MS`]
 /// so the copy button can show a check mark.
-fn copy_with_flash(text: String, set_copied: WriteSignal<bool>) {
+fn copy_with_flash(text: &str, set_copied: WriteSignal<bool>) {
+    let Some(window) = web_sys::window() else { return };
+    let write = window.navigator().clipboard().write_text(text);
     spawn_local(async move {
-        let Some(window) = web_sys::window() else { return };
-        let _ = wasm_bindgen_futures::JsFuture::from(
-            window.navigator().clipboard().write_text(&text),
-        ).await;
-        set_copied.set(true);
-        let _ = wasm_bindgen_futures::JsFuture::from(
-            js_sys::Promise::new(&mut |resolve, _| {
-                let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, COPY_FLASH_MS);
-            }),
-        ).await;
-        set_copied.set(false);
+        if wasm_bindgen_futures::JsFuture::from(write).await.is_ok() {
+            flash(set_copied).await;
+        }
     });
+}
+
+/// Copies the text blob `pending` resolves to, then flashes the check mark. The
+/// write has to start inside the click: the Linux and macOS webviews refuse a
+/// clipboard write that only starts after awaiting the backend, so the text
+/// arrives as a promise.
+fn copy_pending_with_flash(
+    pending: &js_sys::Promise,
+    set_copied: WriteSignal<bool>,
+    on_error: impl Fn(String) + 'static,
+) {
+    let write = match pending_clipboard_write(pending) {
+        Ok(write) => write,
+        Err(e) => return on_error(js_error_text(&e)),
+    };
+    spawn_local(async move {
+        match wasm_bindgen_futures::JsFuture::from(write).await {
+            Ok(_) => flash(set_copied).await,
+            Err(e) => on_error(js_error_text(&e)),
+        }
+    });
+}
+
+fn pending_clipboard_write(pending: &js_sys::Promise) -> Result<js_sys::Promise, JsValue> {
+    let window = web_sys::window().ok_or_else(|| JsValue::from_str("no window"))?;
+    let items = js_sys::Object::new();
+    js_sys::Reflect::set(&items, &JsValue::from_str(TEXT_MIME), pending)?;
+    let item = web_sys::ClipboardItem::new_with_record_from_str_to_blob_promise(&items)?;
+    Ok(window.navigator().clipboard().write(&js_sys::Array::of1(&item)))
+}
+
+fn text_blob(text: &str) -> Result<JsValue, JsValue> {
+    let options = web_sys::BlobPropertyBag::new();
+    options.set_type(TEXT_MIME);
+    web_sys::Blob::new_with_str_sequence_and_options(&js_sys::Array::of1(&JsValue::from_str(text)), &options)
+        .map(JsValue::from)
+}
+
+fn js_error_text(e: &JsValue) -> String {
+    e.dyn_ref::<js_sys::Error>()
+        .map(|e| String::from(e.message()))
+        .or_else(|| e.as_string())
+        .unwrap_or_else(|| "unknown error".to_string())
+}
+
+/// Raises `set_copied` for [`COPY_FLASH_MS`].
+async fn flash(set_copied: WriteSignal<bool>) {
+    let Some(window) = web_sys::window() else { return };
+    set_copied.set(true);
+    let _ = wasm_bindgen_futures::JsFuture::from(
+        js_sys::Promise::new(&mut |resolve, _| {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, COPY_FLASH_MS);
+        }),
+    ).await;
+    set_copied.set(false);
 }
 
 fn source_id(group_id: u32) -> String {
@@ -347,15 +397,14 @@ pub fn OverlayDrawer(
         if orm_port.get().is_none() {
             return;
         }
-        spawn_local(async move {
-            match tauri::orm_tilejson_url().await {
-                Ok(url) => copy_with_flash(url, set_orm_copied),
-                Err(e) => show_toast(e),
-            }
+        let url_blob = wasm_bindgen_futures::future_to_promise(async {
+            let url = tauri::orm_tilejson_url().await.map_err(|e| JsValue::from_str(&e))?;
+            text_blob(&url)
         });
+        copy_pending_with_flash(&url_blob, set_orm_copied, move |e| show_toast(format!("Couldn't copy the URL: {e}")));
     };
 
-    let on_copy_levels = move |_| copy_with_flash(LEVELS_TILEJSON_URL.to_string(), set_levels_copied);
+    let on_copy_levels = move |_| copy_with_flash(LEVELS_TILEJSON_URL, set_levels_copied);
 
     let on_open_style_mod = move |_| {
         spawn_local(async move {
