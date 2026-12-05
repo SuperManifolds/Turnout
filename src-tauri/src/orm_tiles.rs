@@ -1958,10 +1958,25 @@ mod tests {
     }
 
     #[test]
+    fn speed_labels_follow_the_speed_unit_option() {
+        let style: serde_json::Value = serde_json::from_str(STYLES[0].1).expect("embedded style parses");
+        let labels: Vec<String> = style["layers"]
+            .as_array()
+            .expect("layers")
+            .iter()
+            .map(|layer| layer["layout"]["text-field"].to_string())
+            .filter(|field| field.contains("speed_label"))
+            .collect();
+        assert!(!labels.is_empty(), "the style draws speed labels");
+        assert!(labels.iter().all(|field| field.contains("speedUnit")), "every speed label reads speedUnit");
+    }
+
+    #[test]
     fn embedded_style_declares_the_option_defaults() {
         use serde_json::json;
         let state = embedded_default_state();
         assert_eq!(state.get("tracks"), Some(&json!("usage")));
+        assert_eq!(state.get("speedUnit"), Some(&json!("tagged")));
         assert_eq!(state.get("platforms"), Some(&json!("plain")));
         assert_eq!(state.get("boxes"), Some(&json!("none")));
         assert_eq!(state.get("signals"), Some(&json!([])));
