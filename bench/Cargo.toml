@@ -12,6 +12,6 @@ name = "orm-bench"
 path = "src/main.rs"
 
 [dependencies]
-maplibre_native = { git = "https://github.com/SuperManifolds/maplibre-native-rs", rev = "2e60a4b", features = ["json", "tokio"] }
+maplibre_native = { git = "https://github.com/SuperManifolds/maplibre-native-rs", rev = "7540980", features = ["json", "tokio"] }
 serde_json = "1.0"
 turnout-core = { path = "../core" }
