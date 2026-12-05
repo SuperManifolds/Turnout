@@ -164,6 +164,11 @@ jobs:
           TURNOUT_SENTRY_ENVIRONMENT: production
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
+          # Pins latest.json's bundle URLs to this tag. Without it they point at
+          # releases/latest/download, which serves a newer release's bundle once
+          # one is published, and its signature no longer matches.
+          tagName: ${{ github.ref_name }}
+          releaseDraft: true
           args: ${{ matrix.args }}
           assetNamePattern: "[name]_[arch][_setup][ext]"
 
