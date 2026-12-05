@@ -49,6 +49,13 @@ pub fn decode(query: &str, defaults: &Map<String, Value>) -> Map<String, Value> 
     state
 }
 
+/// Whether `query` names at least one option `defaults` declares. A query that
+/// names none (a cache-busting `v=3`) carries no settings.
+#[must_use]
+pub fn names_option(query: &str, defaults: &Map<String, Value>) -> bool {
+    form_urlencoded::parse(query.as_bytes()).any(|(key, _)| defaults.contains_key(key.as_ref()))
+}
+
 /// The one query for the options in `query`, whatever their order or spelling of
 /// defaults, so equal settings share a cache.
 #[must_use]
@@ -147,6 +154,13 @@ mod tests {
             "a value of the wrong type keeps the default"
         );
         assert!(!state.contains_key("nope"), "only declared options");
+    }
+
+    #[test]
+    fn only_declared_names_are_options() {
+        assert!(names_option("v=3&tracks=maxspeed", &defaults()));
+        assert!(!names_option("v=3", &defaults()));
+        assert!(!names_option("", &defaults()));
     }
 
     #[test]

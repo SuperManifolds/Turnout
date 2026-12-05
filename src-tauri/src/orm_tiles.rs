@@ -149,16 +149,17 @@ fn canonical_style(name: &str) -> Arc<str> {
 
 /// The style key a tile request renders with: the style or view, plus, when the
 /// URL carries ORM options, their canonical query (`orm?tracks=maxspeed`), so equal
-/// settings share renderers and cached tiles.
+/// settings share renderers and cached tiles. A query that names no option, like
+/// the preview map's cache-busting `v=3`, follows the app's settings.
 fn style_key(name: &str, query: Option<&str>) -> Arc<str> {
     let base = canonical_style(name);
-    match query.filter(|q| !q.is_empty()) {
-        Some(query) => {
-            let options = turnout_core::orm_url::canonical(query, &url_base_state(&base));
-            Arc::from(format!("{base}?{options}"))
-        }
-        None => base,
+    let Some(query) = query else { return base };
+    let defaults = url_base_state(&base);
+    if !turnout_core::orm_url::names_option(query, &defaults) {
+        return base;
     }
+    let options = turnout_core::orm_url::canonical(query, &defaults);
+    Arc::from(format!("{base}?{options}"))
 }
 
 /// A style key's style or view name, and its URL options if it has any.
@@ -1661,6 +1662,16 @@ mod tests {
         assert_eq!(state.get("signals"), Some(&json!(["electricity"])));
         assert_eq!(state.get("theme"), Some(&json!("light")), "the app's theme doesn't leak into a URL");
         assert_eq!(view_state(&shared, "orm").get("tracks"), Some(&json!("electrification")), "plain /orm/ follows the app");
+    }
+
+    #[test]
+    fn a_query_without_options_follows_the_app() {
+        use serde_json::json;
+        let mut shared = embedded_default_state();
+        shared.insert("tracks".to_owned(), json!("electrification"));
+        let key = style_key("orm", Some("v=3"));
+        assert_eq!(&*key, "orm", "the preview map's cache buster is not a URL setting");
+        assert_eq!(view_state(&shared, &key).get("tracks"), Some(&json!("electrification")));
     }
 
     #[test]
