@@ -20,6 +20,11 @@
 //! glyph ranges (the control) and with every other range filled by an empty glyph
 //! PBF, as the app materializes them, and exits non-zero unless every filled
 //! render succeeds.
+//!
+//! `orm-bench nimby-scale [OUT_DIR]` checks the NIMBY Rails overlay size option:
+//! it renders one tile at `nimbyScale` 100, 140 and 100 again, and exits non-zero
+//! unless every render succeeds, 140 draws more than 100 and the two 100 renders
+//! match. With `OUT_DIR` it saves the renders as PNGs there.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
@@ -305,6 +310,53 @@ fn levels_check() -> bool {
     ok
 }
 
+/// The NIMBY Rails overlay size option and the sizes the check renders.
+const NIMBY_SCALE_KEY: &str = "nimbyScale";
+const NIMBY_SCALES: [f64; 3] = [100.0, 140.0, 100.0];
+/// Peterborough at z14: main lines, station and line labels.
+const NIMBY_SCALE_POINT: (f64, f64, u8) = (52.574, -0.249, 14);
+
+/// Whether the NIMBY scale option renders at every size and enlarges the overlay.
+fn nimby_scale_check(out: Option<&Path>) -> bool {
+    let mut renderer = tile_renderer();
+    // global-state can only be set once the style has loaded.
+    if let Err(e) = renderer.load_style_from_json_str(runtime_style()).wait() {
+        eprintln!("style failed to load: {e}");
+        return false;
+    }
+    let (lat, lon, z) = NIMBY_SCALE_POINT;
+    let (x, y) = tile_xy(lat, lon, z);
+    let mut drawn = Vec::new();
+    for (i, scale) in NIMBY_SCALES.iter().enumerate() {
+        renderer.style().set_global_state(NIMBY_SCALE_KEY, GlobalStateValue::Number(*scale));
+        let img = match renderer.render_tile(z, x, y) {
+            Ok(img) => img,
+            Err(e) => {
+                eprintln!("render at {scale} failed: {e:?}");
+                return false;
+            }
+        };
+        if let Some(dir) = out {
+            let path = dir.join(format!("nimby-scale-{i}-{scale}.png"));
+            if let Err(e) = img.as_image().save(&path) {
+                eprintln!("{}: {e}", path.display());
+            }
+        }
+        drawn.push(Drawn::of(&img));
+    }
+    let ok = drawn[1].pixels > drawn[0].pixels && drawn[0].hash == drawn[2].hash;
+    println!(
+        "{}",
+        serde_json::json!({
+            "tile": format!("{z}/{x}/{y}"),
+            "px_100": drawn[0].pixels, "px_140": drawn[1].pixels, "px_100_again": drawn[2].pixels,
+            "repeatable": drawn[0].hash == drawn[2].hash,
+            "ok": ok,
+        })
+    );
+    ok
+}
+
 /// An evenly spaced sample of each `GLYPHS_AREAS` tile grid at every
 /// `GLYPHS_ZOOMS`, each tile with its area name.
 fn glyph_tiles() -> Vec<(&'static str, (u8, u32, u32))> {
@@ -511,6 +563,13 @@ fn glyphs_check() -> bool {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("glyphs") {
         if !glyphs_check() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("nimby-scale") {
+        let out = std::env::args().nth(2).map(PathBuf::from);
+        if !nimby_scale_check(out.as_deref()) {
             std::process::exit(1);
         }
         return;

@@ -36,6 +36,14 @@ const CONTROLS_BOTH: &str = "both";
 const DISPLAY: &str = "display";
 const DISPLAY_ICON: &str = "fa-solid fa-sliders";
 const DISPLAY_LABEL: &str = "Display";
+/// The NIMBY Rails overlay size option (`NIMBY_SCALE_KEY` in `orm_tiles.rs`), in
+/// percent, and its slider's range and step. NIMBY Rails shows each tile at 256 to
+/// 512 screen pixels, so at 100% its overlay is smaller than the website's.
+const NIMBY_SCALE_KEY: &str = "nimbyScale";
+const NIMBY_SCALE_LABEL: &str = "NIMBY Rails overlay size";
+const NIMBY_SCALE_MIN: u32 = 100;
+const NIMBY_SCALE_MAX: u32 = 200;
+const NIMBY_SCALE_STEP: u32 = 5;
 
 /// The icons of a collapsed and an expanded band row in the Levels popover.
 const BAND_COLLAPSED_ICON: &str = "fa-solid fa-chevron-right";
@@ -521,6 +529,48 @@ fn display_sections(options: RwSignal<Options>) -> impl IntoView {
         .collect_view()
 }
 
+/// The NIMBY Rails overlay size option's value, in percent.
+fn nimby_scale(options: &Options) -> u32 {
+    options
+        .get(NIMBY_SCALE_KEY)
+        .and_then(Value::as_f64)
+        .map_or(NIMBY_SCALE_MIN, |v| v.round().clamp(f64::from(NIMBY_SCALE_MIN), f64::from(NIMBY_SCALE_MAX)) as u32)
+}
+
+/// The Display popover's NIMBY Rails overlay size slider. It shows the value while
+/// dragging and applies it on release, since each change re-renders the overlay.
+fn nimby_scale_section(options: RwSignal<Options>) -> impl IntoView {
+    let dragging = create_rw_signal(None::<u32>);
+    let shown = move || dragging.get().unwrap_or_else(|| options.with(nimby_scale));
+    let slider_value = |ev: &ev::Event| -> Option<u32> {
+        let input: web_sys::HtmlInputElement = ev.target()?.dyn_into().ok()?;
+        input.value().parse().ok()
+    };
+    view! {
+        <section class="orm-slider">
+            <h3>{NIMBY_SCALE_LABEL}</h3>
+            <label>
+                <input
+                    type="range"
+                    min=NIMBY_SCALE_MIN
+                    max=NIMBY_SCALE_MAX
+                    step=NIMBY_SCALE_STEP
+                    aria-label=NIMBY_SCALE_LABEL
+                    prop:value=move || shown().to_string()
+                    on:input=move |ev| dragging.set(slider_value(&ev))
+                    on:change=move |ev| {
+                        if let Some(value) = slider_value(&ev) {
+                            apply(options, vec![(NIMBY_SCALE_KEY, Value::from(value))]);
+                        }
+                        dragging.set(None);
+                    }
+                />
+                <output>{move || format!("{}%", shown())}</output>
+            </label>
+        </section>
+    }
+}
+
 /// One toolbar button plus its popover, titled by `header` when its content has no
 /// headings of its own. The button's tooltip is its label, with `hint` below it.
 fn tool(
@@ -583,7 +633,7 @@ fn toolbar(options: RwSignal<Options>, open: RwSignal<Option<&'static str>>) -> 
         <ul class="orm-toolbar">
             {CATEGORIES.iter().map(|category| category_tool(category, None, options, open)).collect_view()}
             {category_tool(&LEVELS, Some(levels_zoom_hint()), options, open)}
-            {tool(DISPLAY, DISPLAY_LABEL, None, DISPLAY_ICON, || false, open, None, display_sections(options))}
+            {tool(DISPLAY, DISPLAY_LABEL, None, DISPLAY_ICON, || false, open, None, view! { {display_sections(options)} {nimby_scale_section(options)} })}
         </ul>
     }
 }
