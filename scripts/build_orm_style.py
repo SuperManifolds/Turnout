@@ -17,10 +17,11 @@ without reloading the style. Everything native cannot handle is rewritten:
   fontstacks; the `font-faces` table is dropped (its relative URLs reach no source)
 - relative source URLs → absolute tile URLs (MVT, see `encoding` below)
 
-Turnout adds two options of its own: `levels`, the vertical level bands and single
-levels that line and platform layers draw from zoom 8 (see `with_level_filter`), and
-`nimbyScale`, which sizes lines, labels and icons for NIMBY Rails (see
-`with_nimby_scale`).
+Turnout adds three options of its own: `levels`, the vertical level bands and single
+levels that line and platform layers draw from zoom 8 (see `with_level_filter`);
+`speedUnit`, which shows the Speed view's mph labels in km/h for NIMBY Rails (see
+`with_kmh_speed_labels`); and `nimbyScale`, which sizes lines, labels and icons for
+NIMBY Rails (see `with_nimby_scale`).
 
 The basemap (background, hillshade, landuse/transport), OpenHistoricalMap and the
 website's search/route UI sources are dropped: Turnout overlays its own base map.
@@ -72,6 +73,17 @@ LEVELS_MIN_ZOOM = 8
 LINE_LEVEL_SOURCE_LAYERS = {"railway_line_high"}
 PLATFORM_LEVEL_SOURCE_LAYERS = {"standard_railway_platforms", "standard_railway_platform_edges"}
 
+# The speed unit option: `tagged` shows `speed_label` as OSM tags it ("60 mph",
+# "60 mph (40 mph)", "60 / 40"); `kmh` shows each part as whole km/h with its unit
+# ("97 km/h (64 km/h)", "60 km/h / 40 km/h"), as NIMBY Rails only takes km/h. Line
+# colours already use `maxspeed`, which the ORM import converts to km/h. Keep in
+# sync with SPEED_UNIT_KEY in web/src/components/layer_switcher.rs.
+SPEED_UNIT_KEY = "speedUnit"
+SPEED_UNIT_TAGGED = "tagged"
+SPEED_UNIT_KMH = "kmh"
+KMH_PER_MPH = 1.609344
+KMH_SUFFIX = " km/h"
+SPEED_LABEL = ["get", "speed_label"]
 # The NIMBY Rails overlay size, in percent: every size below is multiplied by it.
 # NIMBY shows each 512 px tile at 256 to 512 screen pixels, so at 100 its overlay
 # is smaller than the website's. Turnout renders the preview map at 100. Offsets,
@@ -169,6 +181,62 @@ def with_platform_outline(layer):
     """Draw the platform outline in PLATFORM_OUTLINE_COLOR."""
     if layer["id"] == PLATFORM_OUTLINE_LAYER:
         layer.setdefault("paint", {})["line-color"] = copy.deepcopy(PLATFORM_OUTLINE_COLOR)
+    return layer
+
+
+def kmh_part(part):
+    """`part` ("60 mph", "60mph", "160" or "-") as whole km/h with its unit: "97 km/h",
+    "160 km/h". A part whose only "mph" is not at its end ("50 mph;30 mph"), or
+    that is not a number ("-", "160;120"), is returned as is."""
+    p = ["var", "part"]
+    mph_at = ["case", [">=", ["index-of", " mph", p], 0], ["index-of", " mph", p], ["index-of", "mph", p]]
+    mph_case = ["let", "mph", ["to-number", ["slice", p, 0, mph_at], -1],
+                ["case", ["<", ["var", "mph"], 0], p,
+                 ["concat", ["to-string", ["round", ["*", ["var", "mph"], KMH_PER_MPH]]], KMH_SUFFIX]]]
+    return ["let", "part", part,
+            ["case", ["==", ["length", p], 0], p,
+             ["==", ["index-of", "mph", p], ["-", ["length", p], 3]], mph_case,
+             # to-number reads a leading number ("160;120" -> 160), so a part
+             # is a number only when it formats back to itself.
+             ["==", ["to-string", ["to-number", p, -1]], p], ["concat", p, KMH_SUFFIX],
+             p]]
+
+
+def kmh_speed_label():
+    """`speed_label` with each part in km/h, unit included. The import writes one speed, or a
+    preferred and other direction as "F (B)", or both directions as "F / B"."""
+    label = ["var", "label"]
+
+    def split_at(sep):
+        at = ["index-of", sep, label]
+        head = ["slice", label, 0, ["var", "at"]]
+        tail_end = [["-", ["length", label], 1]] if sep == " (" else []
+        tail = ["slice", label, ["+", ["var", "at"], len(sep)], *tail_end]
+        close = ")" if sep == " (" else ""
+        return [">=", at, 0], ["let", "at", at, ["concat", kmh_part(head), sep, kmh_part(tail), close]]
+
+    paren_test, paren = split_at(" (")
+    slash_test, slash = split_at(" / ")
+    return ["let", "label", ["to-string", SPEED_LABEL],
+            ["case", paren_test, paren,
+             slash_test, slash,
+             kmh_part(label)]]
+
+
+def with_speed_unit(expr):
+    """`expr` with each `speed_label` read switched on the speed unit option."""
+    if expr == SPEED_LABEL:
+        return ["case", ["==", ["global-state", SPEED_UNIT_KEY], SPEED_UNIT_KMH], kmh_speed_label(), SPEED_LABEL]
+    if isinstance(expr, list):
+        return [with_speed_unit(e) for e in expr]
+    return expr
+
+
+def with_kmh_speed_labels(layer):
+    """`layer` with its label text following the speed unit option."""
+    layout = layer.get("layout", {})
+    if "text-field" in layout:
+        layout["text-field"] = with_speed_unit(layout["text-field"])
     return layer
 
 
@@ -806,9 +874,10 @@ def main():
         if key in state:
             state[key]["default"] = value
     state[LEVELS_KEY] = {"default": LEVELS}
+    state[SPEED_UNIT_KEY] = {"default": SPEED_UNIT_TAGGED}
     state[NIMBY_SCALE_KEY] = {"default": NIMBY_SCALE_DEFAULT}
     layers = (resolve_layer(layer) for layer in style["layers"])
-    style["layers"] = by_layer_band([with_nimby_scale(with_platform_outline(with_level_filter(layer)))
+    style["layers"] = by_layer_band([with_nimby_scale(with_kmh_speed_labels(with_platform_outline(with_level_filter(layer))))
                                      for layer in layers if is_overlay_layer(layer, style["sources"])])
     apply_native_compat(style)
 
