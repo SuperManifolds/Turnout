@@ -123,6 +123,10 @@ async fn prompt_install(app: &tauri::AppHandle, update: tauri_plugin_updater::Up
         return;
     }
 
+    // The prompt can stay open for hours; a release published meanwhile changes
+    // what the manifest's URLs serve, so install from a fresh check.
+    let update = fresh_update(app).await.unwrap_or(update);
+    let version = update.version.clone();
     tracing::info!(%version, "installing update");
     if let Err(e) = update.download_and_install(|_, _| {}, || {}).await {
         // error! so a failed auto-update surfaces as a Sentry issue, not just a
@@ -132,6 +136,13 @@ async fn prompt_install(app: &tauri::AppHandle, update: tauri_plugin_updater::Up
         return;
     }
     app.restart();
+}
+
+/// The update a new check finds now, if any.
+async fn fresh_update(app: &tauri::AppHandle) -> Option<tauri_plugin_updater::Update> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    app.updater().ok()?.check().await.ok().flatten()
 }
 
 fn open_settings_window(app: &tauri::AppHandle) {
