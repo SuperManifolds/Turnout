@@ -49,6 +49,38 @@ const PREFETCH_QUEUE_CAP: usize = 128;
 /// mbgl ambient cache size for fetched MVT tiles (online revisits avoid re-fetch).
 const MBGL_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 const TILE_SIZE: u32 = 512;
+/// Tile URLs ending in `@1x.png` or `@2x.png` are for a screen (the preview map):
+/// they render at that pixel ratio, `@2x` being a tile of the same area with twice
+/// the pixels each way so high-density screens show it sharp, and always at 100%
+/// of [`NIMBY_SCALE_KEY`] so the preview keeps the website's scale. A URL without
+/// one is for NIMBY Rails.
+const SCREEN_SUFFIXES: [(&str, f32); 2] = [("@1x", 1.0), ("@2x", 2.0)];
+/// Marks a screen tile's style key with its pixel ratio. A prefix keeps the key's
+/// URL options (`orm?tracks=maxspeed`) last, where they are parsed.
+const SCREEN_KEY_PREFIXES: [(&str, f32); 2] = [("1x:", 1.0), ("2x:", 2.0)];
+/// The option that sizes lines, labels and icons in the tiles NIMBY Rails gets, in
+/// percent. NIMBY shows each 512 px tile at 256 to 512 screen pixels (it treats
+/// them as 256 px tiles), so at 100 its overlay is 0.5 to 1x the website's size.
+const NIMBY_SCALE_KEY: &str = "nimbyScale";
+const NIMBY_SCALE_SCREEN: u32 = 100;
+
+/// The style key for a screen tile of `style` at `pixel_ratio`.
+fn screen_key(style: &str, pixel_ratio: f32) -> Arc<str> {
+    let prefix = SCREEN_KEY_PREFIXES
+        .iter()
+        .find(|(_, ratio)| (*ratio - pixel_ratio).abs() < f32::EPSILON)
+        .map_or("1x:", |(prefix, _)| *prefix);
+    Arc::from(format!("{prefix}{style}"))
+}
+
+/// A style key's screen pixel ratio (`None` for a NIMBY Rails tile) and the key
+/// without its screen mark.
+fn split_screen(style: &str) -> (Option<f32>, &str) {
+    SCREEN_KEY_PREFIXES
+        .iter()
+        .find_map(|(prefix, ratio)| style.strip_prefix(prefix).map(|rest| (Some(*ratio), rest)))
+        .unwrap_or((None, style))
+}
 /// PNG settings for rendered tiles. Default deflate without a filter packs the
 /// overlay's flat colour runs best: on 210 tiles from every view it writes 4x fewer
 /// bytes than `Fast` (worst tile 139 KB against 1,049 KB) and no tile grows. The
@@ -232,12 +264,24 @@ fn parent_coords(z: u8, x: u32, y: u32) -> (u8, u32, u32) {
     }
 }
 
+/// The tile x, and the screen pixel ratio its URL asks for (`1234@2x.png`), or
+/// `None` for a tile for NIMBY Rails (`1234.png`).
+fn tile_x(x_png: &str) -> (u32, Option<f32>) {
+    let x = x_png.strip_suffix(".png").unwrap_or(x_png);
+    let (x, screen) = SCREEN_SUFFIXES
+        .iter()
+        .find_map(|(suffix, ratio)| x.strip_suffix(suffix).map(|x| (x, Some(*ratio))))
+        .unwrap_or((x, None));
+    (x.parse().unwrap_or(0), screen)
+}
+
 /// Crops the quadrant of a z19 rendered image that corresponds to (z, x, y)
-/// and upscales it to `TILE_SIZE`×`TILE_SIZE`.
+/// and upscales it to the parent's size.
 fn crop_and_upscale(img: &RawImage, z: u8, x: u32, y: u32) -> RawImage {
     let dz = z - MAX_NATIVE_ZOOM;
     let s = 1u32.checked_shl(u32::from(dz)).unwrap_or(u32::MAX);
-    let sub_size = TILE_SIZE.checked_div(s).unwrap_or(0);
+    let size = img.width();
+    let sub_size = size.checked_div(s).unwrap_or(0);
     if sub_size == 0 {
         return img.clone();
     }
@@ -245,7 +289,7 @@ fn crop_and_upscale(img: &RawImage, z: u8, x: u32, y: u32) -> RawImage {
     let off_y = (y % s) * sub_size;
     let cropped = image::imageops::crop_imm(img, off_x, off_y, sub_size, sub_size);
     // SubImage<I> derefs to SubImageInner<I> which implements GenericImageView.
-    image::imageops::resize(&*cropped, TILE_SIZE, TILE_SIZE, image::imageops::FilterType::Triangle)
+    image::imageops::resize(&*cropped, size, size, image::imageops::FilterType::Triangle)
 }
 
 pub(crate) fn extract_panic_message(e: &Box<dyn std::any::Any + Send>) -> String {
@@ -762,6 +806,7 @@ fn build_renderer(cache_path: &std::path::Path, style: &str, shared: &OrmShared)
     use maplibre_native::{ImageRendererBuilder, ResourceOptions};
     use std::num::NonZeroU32;
 
+    let (screen, style) = split_screen(style);
     let tile_size = NonZeroU32::new(TILE_SIZE).expect("nonzero");
     let resource_opts = ResourceOptions::default()
         .with_cache_path(cache_path.to_path_buf())
@@ -770,11 +815,15 @@ fn build_renderer(cache_path: &std::path::Path, style: &str, shared: &OrmShared)
     // GPU); it now returns an error instead of crashing the process.
     let mut r = ImageRendererBuilder::new()
         .with_size(tile_size, tile_size)
+        .with_pixel_ratio(screen.unwrap_or(1.0))
         .with_resource_options(resource_opts)
         .build_tile_renderer()?;
     // The style is specialized to the renderer's option values, dropping the layers
     // they hide: an option change bumps the generation, which rebuilds renderers.
-    let state = view_state(&shared.orm_state.read().unpoison(), style);
+    let mut state = view_state(&shared.orm_state.read().unpoison(), style);
+    if screen.is_some() {
+        state.insert(NIMBY_SCALE_KEY.to_owned(), serde_json::Value::from(NIMBY_SCALE_SCREEN));
+    }
     let source = turnout_core::orm_style::specialize(&resolve_style_source(style, shared), &state);
     // global-state can only be set once the style has finished loading (mbgl throws
     // otherwise), so wait for the load before pushing the ORM options in.
@@ -1220,7 +1269,11 @@ async fn serve_tile(
         return error_tile(StatusCode::NOT_FOUND, b"zoom out of range");
     }
     let style = style_key(&style, query.as_deref());
-    let x: u32 = x_png.strip_suffix(".png").unwrap_or(&x_png).parse().unwrap_or(0);
+    let (x, screen) = tile_x(&x_png);
+    let style = match screen {
+        Some(ratio) => screen_key(&style, ratio),
+        None => style,
+    };
     let key: Key = (Arc::clone(&style), z, x, y);
 
     // Fast path: check cache before acquiring the waiters lock.
@@ -1394,10 +1447,33 @@ mod tests {
     }
 
     #[test]
-    fn crop_and_upscale_returns_full_tile_size() {
+    fn overzoom_crops_keep_the_parent_size() {
         let parent = RawImage::from_pixel(TILE_SIZE, TILE_SIZE, Rgba([1, 2, 3, 4]));
         let child = crop_and_upscale(&parent, MAX_NATIVE_ZOOM + 1, 21, 41);
         assert_eq!(child.dimensions(), (TILE_SIZE, TILE_SIZE));
+        let parent = RawImage::from_pixel(TILE_SIZE * 2, TILE_SIZE * 2, Rgba([1, 2, 3, 4]));
+        let child = crop_and_upscale(&parent, MAX_NATIVE_ZOOM + 1, 21, 41);
+        assert_eq!(child.dimensions(), (TILE_SIZE * 2, TILE_SIZE * 2), "a 2x screen tile stays 2x");
+    }
+
+    #[test]
+    fn screen_tiles_get_their_own_style_key() {
+        assert_eq!(tile_x("4090.png"), (4090, None), "a NIMBY Rails tile");
+        assert_eq!(tile_x("4090@1x.png"), (4090, Some(1.0)));
+        assert_eq!(tile_x("4090@2x.png"), (4090, Some(2.0)));
+        let key = screen_key(&style_key("orm", Some("tracks=maxspeed")), 2.0);
+        assert_eq!(&*key, "2x:orm?tracks=maxspeed");
+        assert_eq!(split_screen(&key), (Some(2.0), "orm?tracks=maxspeed"), "the URL options stay last");
+        assert_eq!(split_screen(&screen_key("orm", 1.0)), (Some(1.0), "orm"));
+        assert_eq!(split_screen("orm"), (None, "orm"));
+    }
+
+    #[test]
+    fn a_url_carries_the_nimby_scale() {
+        use serde_json::json;
+        let key = style_key("orm", Some("tracks=usage&nimbyScale=140"));
+        assert_eq!(view_state(&embedded_default_state(), &key).get(NIMBY_SCALE_KEY), Some(&json!(140)));
+        assert_eq!(embedded_default_state().get(NIMBY_SCALE_KEY), Some(&json!(100)), "the style declares 100%");
     }
 
     fn test_shared() -> OrmShared {

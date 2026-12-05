@@ -17,8 +17,10 @@ without reloading the style. Everything native cannot handle is rewritten:
   fontstacks; the `font-faces` table is dropped (its relative URLs reach no source)
 - relative source URLs → absolute tile URLs (MVT, see `encoding` below)
 
-Turnout adds one option of its own: `levels`, the vertical level bands and single
-levels that line and platform layers draw from zoom 8 (see `with_level_filter`).
+Turnout adds two options of its own: `levels`, the vertical level bands and single
+levels that line and platform layers draw from zoom 8 (see `with_level_filter`), and
+`nimbyScale`, which sizes lines, labels and icons for NIMBY Rails (see
+`with_nimby_scale`).
 
 The basemap (background, hillshade, landuse/transport), OpenHistoricalMap and the
 website's search/route UI sources are dropped: Turnout overlays its own base map.
@@ -69,6 +71,18 @@ LEVELS_KEY = "levels"
 LEVELS_MIN_ZOOM = 8
 LINE_LEVEL_SOURCE_LAYERS = {"railway_line_high"}
 PLATFORM_LEVEL_SOURCE_LAYERS = {"standard_railway_platforms", "standard_railway_platform_edges"}
+
+# The NIMBY Rails overlay size, in percent: every size below is multiplied by it.
+# NIMBY shows each 512 px tile at 256 to 512 screen pixels, so at 100 its overlay
+# is smaller than the website's. Turnout renders the preview map at 100. Offsets,
+# dash arrays and text widths are in units that follow these sizes. Keep in sync
+# with NIMBY_SCALE_KEY in src-tauri/src/orm_tiles.rs.
+NIMBY_SCALE_KEY = "nimbyScale"
+NIMBY_SCALE_DEFAULT = 100
+NIMBY_SCALE_FACTOR = ["/", ["global-state", NIMBY_SCALE_KEY], 100]
+NIMBY_SCALED_PAINT = {"line-width", "line-gap-width", "circle-radius", "circle-stroke-width",
+                      "text-halo-width", "text-halo-blur", "icon-halo-width"}
+NIMBY_SCALED_LAYOUT = {"text-size", "icon-size", "symbol-spacing", "text-padding"}
 
 
 def band_by_layer(fallback):
@@ -155,6 +169,38 @@ def with_platform_outline(layer):
     """Draw the platform outline in PLATFORM_OUTLINE_COLOR."""
     if layer["id"] == PLATFORM_OUTLINE_LAYER:
         layer.setdefault("paint", {})["line-color"] = copy.deepcopy(PLATFORM_OUTLINE_COLOR)
+    return layer
+
+
+def is_zoom_curve(expr):
+    return (isinstance(expr, list) and len(expr) > 2 and expr[0] in ("interpolate", "step")
+            and expr[2 if expr[0] == "interpolate" else 1] == ["zoom"])
+
+
+def nimby_scaled(value):
+    """`value` times the NIMBY scale. A zoom curve has to stay the outermost
+    expression, so each of its outputs is scaled instead; `None` for an expression
+    that reads the zoom any other way."""
+    if not isinstance(value, list):
+        return ["*", value, NIMBY_SCALE_FACTOR]
+    if is_zoom_curve(value):
+        first_output = 2 if value[0] == "step" else 4
+        return [["*", part, NIMBY_SCALE_FACTOR] if i >= first_output and (i - first_output) % 2 == 0 else part
+                for i, part in enumerate(value)]
+    if '["zoom"]' in json.dumps(value):
+        return None
+    return ["*", value, NIMBY_SCALE_FACTOR]
+
+
+def with_nimby_scale(layer):
+    """`layer` with its sizes multiplied by the NIMBY scale option."""
+    for part, props in (("paint", NIMBY_SCALED_PAINT), ("layout", NIMBY_SCALED_LAYOUT)):
+        values = layer.get(part, {})
+        for prop in props & values.keys():
+            scaled = nimby_scaled(values[prop])
+            if scaled is None:
+                raise SystemExit(f"{layer['id']} {prop}: zoom read outside a top-level curve")
+            values[prop] = scaled
     return layer
 
 
@@ -760,9 +806,10 @@ def main():
         if key in state:
             state[key]["default"] = value
     state[LEVELS_KEY] = {"default": LEVELS}
+    state[NIMBY_SCALE_KEY] = {"default": NIMBY_SCALE_DEFAULT}
     layers = (resolve_layer(layer) for layer in style["layers"])
-    style["layers"] = by_layer_band([with_platform_outline(with_level_filter(layer)) for layer in layers
-                                     if is_overlay_layer(layer, style["sources"])])
+    style["layers"] = by_layer_band([with_nimby_scale(with_platform_outline(with_level_filter(layer)))
+                                     for layer in layers if is_overlay_layer(layer, style["sources"])])
     apply_native_compat(style)
 
     s = json.dumps(style, separators=(",", ":"))

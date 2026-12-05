@@ -176,6 +176,12 @@ var _orm_port = null;
 // Bumped to cache-bust the ORM raster tiles after an option change, so the map
 // re-fetches the freshly re-rendered tiles (same style, different render).
 var _orm_nonce = 0;
+// The preview asks for screen tiles: `@2x` on a high-density screen (twice the
+// pixels each way, so thin lines and labels stay sharp instead of being stretched),
+// `@1x` otherwise. Screen tiles skip the NIMBY Rails overlay size, so the preview
+// keeps the website's scale.
+var ORM_SCREEN_SUFFIX_1X = "@1x";
+var ORM_SCREEN_SUFFIX_2X = "@2x";
 
 // Publish the ORM tile server's actual bound port before any ORM source is added.
 window.map_set_orm_port = function(port) {
@@ -195,7 +201,8 @@ window.map_set_orm_style = function(style_name, attempt) {
     try {
         _map.addSource("orm", {
             type: "raster",
-            tiles: ["http://127.0.0.1:" + _orm_port + "/" + style_name + "/{z}/{y}/{x}.png?v=" + _orm_nonce],
+            tiles: ["http://127.0.0.1:" + _orm_port + "/" + style_name + "/{z}/{y}/{x}" +
+                (window.devicePixelRatio > 1 ? ORM_SCREEN_SUFFIX_2X : ORM_SCREEN_SUFFIX_1X) + ".png?v=" + _orm_nonce],
             tileSize: 512,
             maxzoom: 19,
             attribution: "&copy; OpenRailwayMap",
