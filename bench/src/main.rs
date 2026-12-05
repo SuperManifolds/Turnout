@@ -21,6 +21,14 @@
 //! PBF, as the app materializes them, and exits non-zero unless every filled
 //! render succeeds.
 //!
+//! `orm-bench speed-units [OUT_DIR]` checks the speed unit option: in the Speed
+//! view it renders a tile on a British main line tagged in mph and a German one
+//! tagged in km/h, each with `speedUnit` set to `tagged` and to `kmh`, and exits
+//! non-zero unless both renders change (km/h labels gain their unit). With `OUT_DIR` it also saves
+//! the four renders as PNGs there. It then draws each `SPEED_LABEL_CASES` label
+//! through the style's km/h expression and the expected text as a literal, and
+//! exits non-zero unless every pair renders identically.
+//!
 //! `orm-bench nimby-scale [OUT_DIR]` checks the NIMBY Rails overlay size option:
 //! it renders one tile at `nimbyScale` 100, 140 and 100 again, and exits non-zero
 //! unless every render succeeds, 140 draws more than 100 and the two 100 renders
@@ -310,6 +318,149 @@ fn levels_check() -> bool {
     ok
 }
 
+/// The speed unit option's key and values, and the track mode it applies to.
+const SPEED_UNIT_KEY: &str = "speedUnit";
+const SPEED_UNIT_VALUES: [&str; 2] = ["tagged", "kmh"];
+const TRACKS_KEY: &str = "tracks";
+const SPEED_TRACKS: &str = "speed";
+/// The East Coast Main Line at Peterborough, tagged in mph.
+const MPH_POINT: (f64, f64, u8) = (52.574, -0.249, 13);
+/// Cologne, tagged in km/h: its labels keep their numbers and gain the unit.
+const KMH_POINT: (f64, f64, u8) = (50.943, 6.959, 13);
+
+/// OSM speed labels, as the ORM import writes them, and their km/h text.
+const SPEED_LABEL_CASES: &[(&str, &str)] = &[
+    ("70 mph", "113 km/h"),
+    ("125mph", "201 km/h"),
+    ("160", "160 km/h"),
+    ("60 mph (40 mph)", "97 km/h (64 km/h)"),
+    ("50 mph / 30 mph", "80 km/h / 48 km/h"),
+    ("160 / 120", "160 km/h / 120 km/h"),
+    ("60 mph / -", "97 km/h / -"),
+    ("- (45 mph)", "- (72 km/h)"),
+    ("50 mph;30 mph", "50 mph;30 mph"),
+    ("160;120", "160;120"),
+];
+const LABEL_FONT: &str = "OpenRailwayMap-Regular";
+const LABEL_TILE: (u8, u32, u32) = (2, 2, 1);
+
+/// The first `case` in `expr` that switches on the speed unit option.
+fn speed_unit_case(expr: &serde_json::Value) -> Option<&serde_json::Value> {
+    let items = expr.as_array()?;
+    let switches = items.first().and_then(serde_json::Value::as_str) == Some("case")
+        && items.get(1).is_some_and(|test| test.to_string().contains(SPEED_UNIT_KEY));
+    if switches {
+        return Some(expr);
+    }
+    items.iter().find_map(speed_unit_case)
+}
+
+/// A style that draws one point at the tile's centre labelled with `text_field`,
+/// its `speed_label` property set to `label`.
+fn label_style(label: &str, text_field: &serde_json::Value) -> String {
+    serde_json::json!({
+        "version": 8,
+        "glyphs": format!("file://{GLYPHS_DIR}/{{fontstack}}/{{range}}.pbf"),
+        "state": {SPEED_UNIT_KEY: {"default": "kmh"}},
+        "sources": {"p": {"type": "geojson", "data": {"type": "Feature",
+            "geometry": {"type": "Point", "coordinates": [45.0, 40.98]},
+            "properties": {"speed_label": label}}}},
+        "layers": [{"id": "l", "type": "symbol", "source": "p",
+            "layout": {"text-field": text_field, "text-font": [LABEL_FONT], "text-size": 24}}],
+    })
+    .to_string()
+}
+
+fn render_label(label: &str, text_field: &serde_json::Value) -> Result<Drawn, String> {
+    let mut renderer = styled_renderer(&label_style(label, text_field))?;
+    let (z, x, y) = LABEL_TILE;
+    renderer.render_tile(z, x, y).map(|img| Drawn::of(&img)).map_err(|e| format!("{label}: {e:?}"))
+}
+
+/// The `SPEED_LABEL_CASES` whose label, drawn through the style's km/h
+/// expression, does not render like its expected text.
+fn label_mismatches() -> Result<Vec<String>, String> {
+    let style: serde_json::Value = serde_json::from_str(STYLE).map_err(|e| e.to_string())?;
+    let expr = style["layers"]
+        .as_array()
+        .and_then(|layers| layers.iter().find_map(|l| speed_unit_case(&l["layout"]["text-field"])))
+        .ok_or("no text-field switches on the speed unit option")?
+        .clone();
+    let mut mismatches = Vec::new();
+    for &(label, expected) in SPEED_LABEL_CASES {
+        let converted = render_label(label, &expr)?;
+        let literal = render_label(label, &serde_json::Value::from(expected))?;
+        if converted.pixels == 0 || converted.hash != literal.hash {
+            mismatches.push(format!("{label:?} does not render as {expected:?}"));
+        }
+    }
+    Ok(mismatches)
+}
+
+/// The tile at `point` rendered with each `SPEED_UNIT_VALUES`, saved as
+/// `{name}-{unit}.png` in `out` when given.
+fn speed_unit_renders(
+    renderer: &mut ImageRenderer<Tile>,
+    name: &str,
+    point: (f64, f64, u8),
+    out: Option<&Path>,
+) -> Result<Vec<Drawn>, String> {
+    let (lat, lon, z) = point;
+    let (x, y) = tile_xy(lat, lon, z);
+    SPEED_UNIT_VALUES
+        .iter()
+        .map(|unit| {
+            renderer
+                .style()
+                .set_global_state(SPEED_UNIT_KEY, GlobalStateValue::String((*unit).to_owned()));
+            let img = renderer.render_tile(z, x, y).map_err(|e| format!("{name} {unit}: {e:?}"))?;
+            if let Some(dir) = out {
+                let path = dir.join(format!("{name}-{unit}.png"));
+                img.as_image().save(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            Ok(Drawn::of(&img))
+        })
+        .collect()
+}
+
+/// Whether the speed unit option changes both tiles' renders, and every
+/// `SPEED_LABEL_CASES` label renders as expected.
+fn speed_units_check(out: Option<&Path>) -> bool {
+    let mut renderer = tile_renderer();
+    // global-state can only be set once the style has loaded.
+    if let Err(e) = renderer.load_style_from_json_str(runtime_style()).wait() {
+        eprintln!("style failed to load: {e}");
+        return false;
+    }
+    renderer
+        .style()
+        .set_global_state(TRACKS_KEY, GlobalStateValue::String(SPEED_TRACKS.to_owned()));
+    let renders = speed_unit_renders(&mut renderer, "mph", MPH_POINT, out)
+        .and_then(|mph| Ok((mph, speed_unit_renders(&mut renderer, "kmh", KMH_POINT, out)?)));
+    let (mph, kmh) = match renders {
+        Ok(renders) => renders,
+        Err(e) => {
+            eprintln!("render failed: {e}");
+            return false;
+        }
+    };
+    let mph_changes = mph[0].hash != mph[1].hash;
+    let kmh_changes = kmh[0].hash != kmh[1].hash;
+    let mismatches = label_mismatches().unwrap_or_else(|e| vec![e]);
+    let ok = mph_changes && kmh_changes && mph[0].pixels > 0 && kmh[0].pixels > 0 && mismatches.is_empty();
+    println!(
+        "{}",
+        serde_json::json!({
+            "mph_tile": {"tagged_px": mph[0].pixels, "kmh_px": mph[1].pixels, "changed": mph_changes},
+            "kmh_tile": {"tagged_px": kmh[0].pixels, "kmh_px": kmh[1].pixels, "changed": kmh_changes},
+            "labels_checked": SPEED_LABEL_CASES.len(),
+            "label_mismatches": mismatches,
+            "ok": ok,
+        })
+    );
+    ok
+}
+
 /// The NIMBY Rails overlay size option and the sizes the check renders.
 const NIMBY_SCALE_KEY: &str = "nimbyScale";
 const NIMBY_SCALES: [f64; 3] = [100.0, 140.0, 100.0];
@@ -563,6 +714,13 @@ fn glyphs_check() -> bool {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("glyphs") {
         if !glyphs_check() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("speed-units") {
+        let out = std::env::args().nth(2).map(PathBuf::from);
+        if !speed_units_check(out.as_deref()) {
             std::process::exit(1);
         }
         return;

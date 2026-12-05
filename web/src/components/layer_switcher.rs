@@ -36,6 +36,8 @@ const CONTROLS_BOTH: &str = "both";
 const DISPLAY: &str = "display";
 const DISPLAY_ICON: &str = "fa-solid fa-sliders";
 const DISPLAY_LABEL: &str = "Display";
+/// The speed unit option `build_orm_style.py` adds (`SPEED_UNIT_KEY` there).
+const SPEED_UNIT_KEY: &str = "speedUnit";
 /// The NIMBY Rails overlay size option (`NIMBY_SCALE_KEY` in `orm_tiles.rs`), in
 /// percent, and its slider's range and step. NIMBY Rails shows each tile at 256 to
 /// 512 screen pixels, so at 100% its overlay is smaller than the website's.
@@ -225,6 +227,14 @@ const DISPLAY_SETTINGS: &[(&str, &[Preset])] = &[
         &[
             ("Reference", &[("stationLowZoomLabel", Literal::Str("label"))]),
             ("Name", &[("stationLowZoomLabel", Literal::Str("name"))]),
+        ],
+    ),
+    // NIMBY Rails only takes km/h, so the Speed view can convert mph labels.
+    (
+        "Speed labels",
+        &[
+            ("As tagged", &[(SPEED_UNIT_KEY, Literal::Str("tagged"))]),
+            ("km/h", &[(SPEED_UNIT_KEY, Literal::Str("kmh"))]),
         ],
     ),
     // The overlay is drawn over the game's map, so it matches the game's theme
