@@ -94,9 +94,17 @@ const MAX_NATIVE_ZOOM: u8 = 19;
 /// their own. A handful of parents cover a deep-zoom viewport plus panning slack.
 const PARENT_CACHE_CAPACITY: usize = 32;
 const RENDER_TIMEOUT_SECS: u64 = 30;
-/// Renderers for URL options (`?tracks=...`) each worker keeps; NIMBY Rails layers
-/// copied with different settings each use one.
-const MAX_URL_RENDERERS: usize = 4;
+/// Renderers each worker keeps, least recently used dropped first. A renderer holds
+/// its own Vulkan device and mbgl caches (about 150 MB RAM and 70 MB GPU memory),
+/// so the live style, a view or the preview, and a copied URL fit, while any number
+/// of keys can't fill the GPU.
+const MAX_RENDERERS_PER_WORKER: usize = 3;
+/// How long after renderers are dropped the watchdog trims the heap. Their memory
+/// is freed on mbgl's threads after the drop, so an immediate trim finds little.
+const TRIM_DELAY: Duration = Duration::from_secs(5);
+/// Pause after a renderer build fails on a GPU that has worked before, so a worker
+/// under GPU memory pressure doesn't spin on rebuilds.
+const RENDERER_RETRY_DELAY: Duration = Duration::from_millis(250);
 const STATS_INTERVAL: u64 = 50;
 /// A render slower than this (ms) counts toward the sustained-slow signal. Healthy
 /// hardware renders a tile in tens of ms; seconds means a software fallback.
@@ -349,6 +357,11 @@ struct OrmShared {
     /// overlay works, just slowly, so nothing crashes and nothing reaches Sentry.
     slow_render_count: AtomicU64,
     slow_render_reported: AtomicBool,
+    /// When renderers were last dropped, until the watchdog trims the heap.
+    trim_requested_at: Mutex<Option<Instant>>,
+    /// Set once any renderer has been built. After that a failed build is GPU
+    /// memory pressure, not an unusable GPU, so it never disables ORM.
+    renderer_built: AtomicBool,
 }
 
 impl OrmShared {
@@ -365,6 +378,21 @@ impl OrmShared {
         };
         *self.render_failure.lock().unpoison() = Some(reason);
         !self.render_failure_logged.swap(true, Ordering::SeqCst)
+    }
+
+    /// Asks the watchdog to return dropped renderers' memory to the OS.
+    fn request_trim(&self) {
+        *self.trim_requested_at.lock().unpoison() = Some(Instant::now());
+    }
+
+    /// Whether a trim requested at least [`TRIM_DELAY`] before `now` is due, clearing it.
+    fn take_due_trim(&self, now: Instant) -> bool {
+        let mut requested = self.trim_requested_at.lock().unpoison();
+        let due = requested.is_some_and(|at| now.duration_since(at) >= TRIM_DELAY);
+        if due {
+            *requested = None;
+        }
+        due
     }
 
     fn render_failure(&self) -> Option<String> {
@@ -549,6 +577,8 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
         render_failure_logged: AtomicBool::new(false),
         slow_render_count: AtomicU64::new(0),
         slow_render_reported: AtomicBool::new(false),
+        renderer_built: AtomicBool::new(false),
+        trim_requested_at: Mutex::new(None),
     });
 
     let shared_cache_path = cache_dir.join("shared.db");
@@ -717,6 +747,9 @@ fn run_watchdog(ctx: &Arc<WorkerCtx>) {
     let mut reported = false;
     loop {
         std::thread::sleep(WATCHDOG_INTERVAL);
+        if ctx.shared.take_due_trim(Instant::now()) {
+            release_freed_memory();
+        }
         let generation = ctx.shared.generation.load(Ordering::SeqCst);
         for hung in ctx.watch.take_hung(Instant::now(), generation) {
             fail_waiters(&ctx.dispatch, &hung.key);
@@ -993,46 +1026,128 @@ fn fail_waiters(dispatch: &Dispatch, key: &Key) {
     }
 }
 
+type Renderer = maplibre_native::ImageRenderer<maplibre_native::Tile>;
+/// A worker's renderers by style key, most recently used first.
+type Renderers = LruCache<Arc<str>, Renderer>;
+
 /// Rebuilds every renderer when a generation bump (offline toggle) is observed.
-fn refresh_generation(
-    renderers: &mut HashMap<Arc<str>, maplibre_native::ImageRenderer<maplibre_native::Tile>>,
-    shared: &OrmShared,
-    current_gen: &mut u64,
-) {
+fn refresh_generation(renderers: &mut Renderers, shared: &OrmShared, current_gen: &mut u64) {
     let generation = shared.generation.load(Ordering::SeqCst);
     if generation != *current_gen {
-        renderers.clear();
+        drop_renderers(renderers, shared);
         *current_gen = generation;
     }
 }
 
-/// Makes room for one more renderer of URL options: past [`MAX_URL_RENDERERS`]
-/// per worker, one is dropped and rebuilt on its next tile, so any number of copied
-/// URLs can't hold a renderer each.
-fn evict_url_renderer<R>(renderers: &mut HashMap<Arc<str>, R>) {
-    let url_styles: Vec<Arc<str>> =
-        renderers.keys().filter(|k| split_style_key(k).1.is_some()).cloned().collect();
-    if url_styles.len() >= MAX_URL_RENDERERS
-        && let Some(victim) = url_styles.first()
-    {
-        renderers.remove(victim);
+/// Drops every renderer, and has the watchdog return their memory to the OS.
+fn drop_renderers<R>(renderers: &mut LruCache<Arc<str>, R>, shared: &OrmShared) {
+    if !renderers.is_empty() {
+        renderers.clear();
+        shared.request_trim();
     }
 }
 
-/// Builds one not-yet-built style renderer (styles in list order, `standard` first)
-/// for the current generation. Returns `false` when every style is already built.
-/// Builds one not-yet-built style. `Ok(true)` warmed one, `Ok(false)` all warm;
-/// `Err` means the graphics backend can't initialize (ORM is unavailable).
+/// Makes room for one more renderer: past [`MAX_RENDERERS_PER_WORKER`] the least
+/// recently used ones are dropped and rebuilt on their next tile. Returns whether
+/// any was dropped.
+fn make_room<R>(renderers: &mut LruCache<Arc<str>, R>) -> bool {
+    let mut dropped = false;
+    while renderers.len() >= MAX_RENDERERS_PER_WORKER {
+        dropped |= renderers.pop_lru().is_some();
+    }
+    dropped
+}
+
+/// Returns heap that dropped renderers freed to the OS. glibc otherwise keeps it
+/// resident: a few renderer rebuilds left 2 to 8 GB of freed heap in RSS.
+fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: malloc_trim takes no pointers; it only returns free heap pages.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
+/// What a worker does after building a renderer failed.
+#[derive(Debug, PartialEq)]
+enum BuildFailure {
+    /// Drop this worker's renderers to free GPU memory, then build again.
+    FreeAndRetry,
+    /// Fail this tile and keep serving: the GPU has worked, it is short of memory.
+    FailTile,
+    /// No renderer was ever built: the GPU can't render, so ORM is disabled.
+    Disable,
+}
+
+fn on_build_failure(worker_had_renderers: bool, retried: bool, ever_built: bool) -> BuildFailure {
+    if worker_had_renderers && !retried {
+        BuildFailure::FreeAndRetry
+    } else if ever_built {
+        BuildFailure::FailTile
+    } else {
+        BuildFailure::Disable
+    }
+}
+
+/// Builds the renderer for `style`, freeing this worker's other renderers and
+/// trying again once if the first build fails.
+fn build_with_retry(
+    renderers: &mut Renderers,
+    cache_path: &std::path::Path,
+    style: &str,
+    shared: &OrmShared,
+) -> Result<Renderer, (BuildFailure, Box<dyn std::error::Error + Send + Sync>)> {
+    let mut retried = false;
+    loop {
+        match build_renderer(cache_path, style, shared) {
+            Ok(r) => {
+                shared.renderer_built.store(true, Ordering::SeqCst);
+                return Ok(r);
+            }
+            Err(e) => match on_build_failure(!renderers.is_empty(), retried, shared.renderer_built.load(Ordering::SeqCst)) {
+                BuildFailure::FreeAndRetry => {
+                    tracing::debug!("renderer build for '{style}' failed ({e}); freeing this worker's renderers");
+                    drop_renderers(renderers, shared);
+                    retried = true;
+                }
+                failure => return Err((failure, e)),
+            },
+        }
+    }
+}
+
+/// Records and logs a renderer build failure that disables ORM.
+fn note_disabled(id: usize, shared: &OrmShared, e: &(dyn std::error::Error + Send + Sync + 'static)) {
+    if shared.note_render_failure(e) {
+        tracing::error!("worker {id}: ORM renderer init failed, disabling: {e}");
+    } else {
+        tracing::debug!("worker {id}: ORM renderer init failed (already reported): {e}");
+    }
+}
+
+/// Builds one not-yet-built style renderer (styles in list order, `orm` first).
+/// `Ok(true)` warmed one, `Ok(false)` all warm or no room; `Err` carries what the
+/// worker does about a failed build.
 fn warm_one_style(
-    renderers: &mut HashMap<Arc<str>, maplibre_native::ImageRenderer<maplibre_native::Tile>>,
+    renderers: &mut Renderers,
     cache_path: &std::path::Path,
     shared: &OrmShared,
-) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<bool, (BuildFailure, Box<dyn std::error::Error + Send + Sync>)> {
     for (name, _) in STYLES {
-        if !renderers.contains_key(*name) {
-            renderers.insert(Arc::from(*name), build_renderer(cache_path, name, shared)?);
-            return Ok(true);
+        if renderers.contains(*name) {
+            continue;
         }
+        if renderers.len() >= MAX_RENDERERS_PER_WORKER {
+            return Ok(false);
+        }
+        let r = build_with_retry(renderers, cache_path, name, shared)?;
+        renderers.put(Arc::from(*name), r);
+        return Ok(true);
     }
     Ok(false)
 }
@@ -1041,8 +1156,7 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
     let WorkerCtx { dispatch, cache, cache_path, encode_tx, shared, parent_cache, watch } = ctx;
     tracing::debug!("worker {id} starting");
 
-    let mut renderers: HashMap<Arc<str>, maplibre_native::ImageRenderer<maplibre_native::Tile>> =
-        HashMap::new();
+    let mut renderers: Renderers = LruCache::unbounded();
     let mut render_count: u64 = 0;
     let mut current_gen = shared.generation.load(Ordering::SeqCst);
     let mut failed_recently: LruCache<Key, ()> =
@@ -1059,17 +1173,18 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
             match warm_one_style(&mut renderers, cache_path, shared) {
                 Ok(true) => continue,
                 Ok(false) => pop_key_blocking(dispatch),
-                Err(e) => {
+                // Short of GPU memory: skip warming and serve requests as they come.
+                Err((BuildFailure::FailTile | BuildFailure::FreeAndRetry, e)) => {
+                    tracing::debug!("worker {id}: warm-up build failed, waiting for requests: {e}");
+                    pop_key_blocking(dispatch)
+                }
+                Err((BuildFailure::Disable, e)) => {
                     // The graphics backend can't initialize; ORM can't render.
                     // Record why so the UI can tell the user, exit cleanly (no
                     // crash, no restart spin — catch_unwind treats a normal return
                     // as shutdown), and log the error only for the first worker so
                     // one unusable GPU doesn't flood Sentry with an event each.
-                    if shared.note_render_failure(&*e) {
-                        tracing::error!("worker {id}: ORM renderer init failed, disabling: {e}");
-                    } else {
-                        tracing::debug!("worker {id}: ORM renderer init failed (already reported): {e}");
-                    }
+                    note_disabled(id, shared, &*e);
                     return;
                 }
             }
@@ -1115,21 +1230,27 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
             continue;
         }
 
-        if !renderers.contains_key(style.as_ref()) {
-            evict_url_renderer(&mut renderers);
+        if !renderers.contains(style.as_ref()) {
+            if make_room(&mut renderers) {
+                shared.request_trim();
+            }
             tracing::debug!("worker {id} loading style '{style}'");
-            match build_renderer(cache_path, &style, shared) {
+            match build_with_retry(&mut renderers, cache_path, &style, shared) {
                 Ok(r) => {
-                    renderers.insert(Arc::clone(&style), r);
+                    renderers.put(Arc::clone(&style), r);
                     tracing::debug!("worker {id} style '{style}' loaded");
                 }
-                Err(e) => {
-                    if shared.note_render_failure(&*e) {
-                        tracing::error!("worker {id}: ORM renderer init failed, disabling: {e}");
-                    } else {
-                        tracing::debug!("worker {id}: ORM renderer init failed (already reported): {e}");
-                    }
+                Err((BuildFailure::Disable, e)) => {
+                    note_disabled(id, shared, &*e);
                     return;
+                }
+                Err((_, e)) => {
+                    // The GPU has rendered before and is short of memory now: fail
+                    // this tile, keep the worker, and let pressure ease first.
+                    tracing::warn!("worker {id}: renderer for '{style}' failed to build, failing the tile: {e}");
+                    fail_waiters(dispatch, &key);
+                    std::thread::sleep(RENDERER_RETRY_DELAY);
+                    continue;
                 }
             }
         }
@@ -1204,7 +1325,7 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
                     "worker {id} failed z={render_z} x={render_x} y={render_y}: \
                      {e} ({render_ms}ms)"
                 );
-                renderers.remove(style.as_ref());
+                renderers.pop(style.as_ref());
                 // A render error aborts the whole tile (mbgl Tile mode is strict),
                 // and the webview never re-requests a tile it saw an error for —
                 // so grant each key one requeue before failing its waiters.
@@ -1488,6 +1609,8 @@ mod tests {
             render_failure_logged: AtomicBool::new(false),
             slow_render_count: AtomicU64::new(0),
             slow_render_reported: AtomicBool::new(false),
+            renderer_built: AtomicBool::new(false),
+            trim_requested_at: Mutex::new(None),
         }
     }
 
@@ -1794,15 +1917,44 @@ mod tests {
     }
 
     #[test]
-    fn url_renderers_are_capped_and_named_styles_kept() {
-        let mut renderers: HashMap<Arc<str>, usize> = HashMap::new();
-        renderers.insert(Arc::from("orm"), 0);
-        for (i, tracks) in ["usage", "maxspeed", "electrification", "gauge"].into_iter().enumerate() {
-            renderers.insert(style_key("orm", Some(&format!("tracks={tracks}"))), i + 1);
+    fn renderers_are_capped_least_recently_used_first() {
+        let mut renderers: LruCache<Arc<str>, usize> = LruCache::unbounded();
+        let keys: Vec<Arc<str>> = ["orm", "speed", "orm?tracks=maxspeed", "orm?tracks=gauge"]
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+        for (i, key) in keys.iter().take(MAX_RENDERERS_PER_WORKER).enumerate() {
+            assert!(!make_room(&mut renderers), "room below the cap");
+            renderers.put(Arc::clone(key), i);
         }
-        evict_url_renderer(&mut renderers);
-        assert_eq!(renderers.len(), MAX_URL_RENDERERS, "one URL renderer makes room");
-        assert!(renderers.contains_key("orm"), "the live style is never evicted");
+        assert_eq!(renderers.len(), MAX_RENDERERS_PER_WORKER);
+        // Using `orm` again makes `speed` the least recently used.
+        assert!(renderers.get("orm").is_some());
+        assert!(make_room(&mut renderers), "at the cap one is dropped");
+        renderers.put(Arc::clone(&keys[3]), 3);
+        assert_eq!(renderers.len(), MAX_RENDERERS_PER_WORKER, "any key counts toward the cap");
+        assert!(renderers.contains("orm"), "a renderer in use stays");
+        assert!(!renderers.contains("speed"), "the least recently used one goes");
+    }
+
+    #[test]
+    fn a_trim_waits_for_the_dropped_renderers_to_free() {
+        let shared = test_shared();
+        let now = Instant::now();
+        assert!(!shared.take_due_trim(now), "nothing dropped");
+        shared.request_trim();
+        assert!(!shared.take_due_trim(Instant::now()), "too soon after the drop");
+        assert!(shared.take_due_trim(Instant::now() + TRIM_DELAY));
+        assert!(!shared.take_due_trim(Instant::now() + TRIM_DELAY), "one trim per request");
+    }
+
+    #[test]
+    fn a_failed_build_only_disables_orm_when_nothing_ever_rendered() {
+        assert_eq!(on_build_failure(true, false, true), BuildFailure::FreeAndRetry);
+        assert_eq!(on_build_failure(true, true, true), BuildFailure::FailTile, "retried once already");
+        assert_eq!(on_build_failure(false, false, true), BuildFailure::FailTile, "GPU memory pressure");
+        assert_eq!(on_build_failure(false, false, false), BuildFailure::Disable, "no usable GPU");
+        assert_eq!(on_build_failure(true, true, false), BuildFailure::Disable);
     }
 
     #[test]
