@@ -20,7 +20,7 @@ use crate::error::{CommandError, CommandResult};
 use crate::orm_watchdog::{RenderWatch, WATCHDOG_INTERVAL, WorkerSlot};
 use crate::server_core::{self, UnpoisonExt};
 
-const PREFERRED_PORT: u16 = 17854;
+pub(crate) const PREFERRED_PORT: u16 = 17854;
 /// A just-stopped server can hold the preferred port briefly; retry before
 /// falling back to an ephemeral port so the tile URL stays stable across restarts.
 const BIND_ATTEMPTS: u32 = 10;

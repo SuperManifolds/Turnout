@@ -5,7 +5,9 @@ use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 
 use crate::arcgis;
+use crate::cartometro;
 use crate::error::{CommandError, CommandResult};
+use crate::orm_tiles;
 use crate::server_core::UnpoisonExt;
 use crate::settings;
 use crate::tile_server::{self, LayerKind, SourceDef};
@@ -73,8 +75,19 @@ impl OverlayState {
     }
 }
 
+/// Fixed ports of other servers that fall inside the group range (base + id).
+const RESERVED_PORTS: [u16; 2] = [orm_tiles::PREFERRED_PORT, cartometro::PREFERRED_PORT];
+/// A group whose port would be a reserved one serves this far above it instead,
+/// so the ORM overlay keeps the port its saved NIMBY Rails URL points at.
+const RELOCATED_PORT_OFFSET: u16 = 1000;
+
 fn port_for_id(id: u32) -> u16 {
-    tile_server::PREFERRED_PORT.saturating_add(id as u16)
+    let port = tile_server::PREFERRED_PORT.saturating_add(id as u16);
+    if RESERVED_PORTS.contains(&port) {
+        port.saturating_add(RELOCATED_PORT_OFFSET)
+    } else {
+        port
+    }
 }
 
 
@@ -644,5 +657,22 @@ fn build_status(groups: &[TileGroup]) -> OverlayStatus {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
 
+    #[test]
+    fn group_ports_avoid_the_fixed_servers() {
+        let ports: Vec<u16> = (0..u32::from(RELOCATED_PORT_OFFSET)).map(port_for_id).collect();
+        assert!(ports.iter().all(|p| !RESERVED_PORTS.contains(p)));
+        assert_eq!(ports.iter().collect::<HashSet<_>>().len(), ports.len(), "every group gets its own port");
+    }
 
+    #[test]
+    fn only_clashing_groups_move() {
+        assert_eq!(port_for_id(0), 17853);
+        assert_eq!(port_for_id(1), 18854, "17854 is the ORM overlay's port");
+        assert_eq!(port_for_id(2), 17855);
+    }
+}
