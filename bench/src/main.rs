@@ -33,6 +33,15 @@
 //! it renders one tile at `nimbyScale` 100, 140 and 100 again, and exits non-zero
 //! unless every render succeeds, 140 draws more than 100 and the two 100 renders
 //! match. With `OUT_DIR` it saves the renders as PNGs there.
+//!
+//! `orm-bench visibility [OUT_DIR] [--2x]` checks that one renderer switched
+//! between option sets with `global-state`, as the app's workers do, draws what a
+//! renderer of each set's specialized style draws (see `visibility.rs`), and
+//! `orm-bench visibility-impact OUT_DIR` saves the renders that show how the
+//! switch changes symbols at tile seams and with render history.
+
+mod visibility;
+mod visibility_impact;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
@@ -141,7 +150,13 @@ fn specialized_style() -> String {
 /// `STYLE` as the app loads it by default: specialized to the default options,
 /// glyphs from the bundled directory, tiles and sprites from `ORM_BASE`.
 fn runtime_style() -> String {
-    specialized_style()
+    localized(&specialized_style())
+}
+
+/// `style` with glyphs from the bundled directory and tiles and sprites from
+/// `ORM_BASE`.
+fn localized(style: &str) -> String {
+    style
         .replace(
             &format!("{STYLE_SOURCE_BASE}/font/"),
             &format!("file://{GLYPHS_DIR}/"),
@@ -161,12 +176,19 @@ fn style_with_layers(n: usize) -> (String, usize) {
 }
 
 fn tile_renderer() -> ImageRenderer<Tile> {
+    tile_renderer_at(1.0)
+}
+
+/// A tile renderer at `pixel_ratio`: 2 renders each tile with twice the pixels
+/// each way, as the preview's `@2x` tiles.
+fn tile_renderer_at(pixel_ratio: f32) -> ImageRenderer<Tile> {
     let size = NonZeroU32::new(TILE_SIZE).expect("nonzero tile size");
     let opts = ResourceOptions::default()
         .with_cache_path(std::env::temp_dir().join("orm-bench-cache.db"))
         .with_maximum_cache_size(CACHE_BYTES);
     ImageRendererBuilder::new()
         .with_size(size, size)
+        .with_pixel_ratio(pixel_ratio)
         .with_resource_options(opts)
         .build_tile_renderer()
         .expect("failed to build tile renderer (no working GPU/Vulkan backend)")
@@ -562,7 +584,13 @@ fn fill_ranges(dir: &Path, stack: &str) -> std::io::Result<()> {
 
 /// A tile renderer with `style` loaded, or why the style failed to load.
 fn styled_renderer(style: &str) -> Result<ImageRenderer<Tile>, String> {
-    let mut renderer = tile_renderer();
+    styled_renderer_at(style, 1.0)
+}
+
+/// A tile renderer at `pixel_ratio` with `style` loaded, or why the style failed
+/// to load.
+fn styled_renderer_at(style: &str, pixel_ratio: f32) -> Result<ImageRenderer<Tile>, String> {
+    let mut renderer = tile_renderer_at(pixel_ratio);
     renderer
         .load_style_from_json_str(style)
         .wait()
@@ -712,6 +740,22 @@ fn glyphs_check() -> bool {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("visibility") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let pixel_ratio = if args.iter().any(|a| a == "--2x") { 2.0 } else { 1.0 };
+        let out = args.iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
+        if !visibility::visibility_check(out.as_deref(), pixel_ratio) {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("visibility-impact") {
+        let out = PathBuf::from(std::env::args().nth(2).unwrap_or_else(|| ".".to_owned()));
+        if !visibility_impact::visibility_impact(&out) {
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("glyphs") {
         if !glyphs_check() {
             std::process::exit(1);
