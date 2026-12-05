@@ -457,6 +457,7 @@ fn main() {
             orm_tiles::set_orm_options,
             orm_tiles::get_orm_options,
             orm_tiles::get_orm_port,
+            orm_tiles::orm_tilejson_url,
             orm_tiles::orm_disabled_reason,
             nimby_launch::open_workshop_mod,
             cartometro::start_cartometro,

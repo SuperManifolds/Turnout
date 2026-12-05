@@ -22,6 +22,10 @@ Turnout runs a local tile server. Add it as a custom map source in NIMBY Rails a
 your chosen data shows up as an overlay on the in-game map — no restart, always
 current.
 
+The copy button next to the OpenRailwayMap overlay copies a URL with its current
+settings (track mode, signals, platforms and the rest). Add several, each copied with
+different settings, as separate map sources to switch between them in the game.
+
 - **OpenRailwayMap, live** — Stream up-to-date [OpenRailwayMap](https://www.openrailwaymap.org/)
   railway data straight into the game. Tiles come from `orm.sorlie.io` by
   default, served through Cloudflare from the developer's own server. To use
