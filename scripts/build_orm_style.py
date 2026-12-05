@@ -534,12 +534,12 @@ VISIBLE_METADATA_KEY = "turnout:visible"
 def visibility_to_metadata(layer):
     """Move a visibility expression out of the layout into the layer's metadata.
 
-    maplibre-native requires layout.visibility to be a literal "visible"/"none".
     Upstream gates most layers on options (tracks, stations, lifecycle, date, ...)
-    through visibility, so the gate goes under VISIBLE_METADATA_KEY, where
-    turnout_core::orm_style::specialize evaluates it against the current options
-    when a renderer loads the style, dropping hidden layers. Left in the filter,
-    a hidden layer would still evaluate its filter for every feature.
+    through visibility. The gate, reduced to a boolean, goes under
+    VISIBLE_METADATA_KEY, and turnout_core::orm_style::gates_to_visibility turns it
+    back into a visibility expression over global-state when a renderer loads the
+    style. Left in the filter, a hidden layer would still evaluate its filter for
+    every feature.
     """
     layout = layer.get("layout")
     if not isinstance(layout, dict) or not isinstance(layout.get("visibility"), list):

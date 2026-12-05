@@ -1,14 +1,17 @@
-//! The ORM style's `global-state` options: their defaults, and specializing the
-//! style to one set of option values.
+//! The ORM style's `global-state` options: their defaults, and the option gates
+//! on its layers.
 //!
 //! The `OpenRailwayMap` style is one style driven by a `state` block: a track mode
 //! plus per-option toggles (stations, signals, POIs, platforms, lifecycle filters,
 //! ...). Upstream gates most layers on those options through `layout.visibility`.
-//! maplibre-native only accepts a literal visibility, so the style build moves each
-//! gate into the layer's metadata under [`VISIBLE_KEY`], and [`specialize`] drops
-//! the layers the current options hide before a renderer loads the style. A hidden
-//! layer left in the style would still evaluate its filter for every feature, which
-//! is most of a tile's render time.
+//! The style build moves each gate into the layer's metadata under
+//! [`VISIBLE_KEY`]. [`gates_to_visibility`] turns the gates back into visibility
+//! expressions when a renderer loads the style, so one renderer serves every set
+//! of option values by switching its `global-state`; maplibre-native skips a
+//! hidden layer entirely. [`specialize`] instead drops the layers one set of values
+//! hides, which `orm-bench visibility` uses as its reference. A gate left in a
+//! layer's filter would be evaluated for every feature, which is most of a tile's
+//! render time.
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -17,6 +20,10 @@ use serde_json::{Map, Value};
 /// `global-state` that is true when the layer draws. Written by
 /// `scripts/build_orm_style.py` (`VISIBLE_METADATA_KEY`).
 pub const VISIBLE_KEY: &str = "turnout:visible";
+
+/// The `layout.visibility` values.
+const VISIBLE: &str = "visible";
+const HIDDEN: &str = "none";
 
 #[derive(Deserialize)]
 struct StyleState {
@@ -64,12 +71,77 @@ fn apply_gate(layer: &mut Value, state: &Map<String, Value>) -> bool {
     if let Some(Value::Bool(shown)) = evaluate(&gate, state) {
         return shown;
     }
+    gate_into_filter(layer, gate);
+    true
+}
+
+/// `style_json` with each layer's gate as its `layout.visibility`,
+/// `["case", gate, "visible", "none"]`, so one loaded style serves every set of
+/// option values: maplibre-native re-evaluates the visibility when a renderer's
+/// `global-state` changes, and a hidden layer costs nothing to render. A gate
+/// that reads more than `global-state` moves into the layer's filter, and a layer
+/// already hidden by a literal `none` stays hidden. Input that isn't a style comes
+/// back unchanged.
+#[must_use]
+pub fn gates_to_visibility(style_json: &str) -> String {
+    let Ok(mut style) = serde_json::from_str::<Value>(style_json) else {
+        return style_json.to_owned();
+    };
+    let Some(layers) = style.get_mut("layers").and_then(Value::as_array_mut) else {
+        return style_json.to_owned();
+    };
+    for layer in layers {
+        gate_into_visibility(layer);
+    }
+    style.to_string()
+}
+
+/// Moves `layer`'s gate into its `layout.visibility`, or into its filter when the
+/// gate isn't a visibility expression maplibre-native accepts.
+fn gate_into_visibility(layer: &mut Value) {
+    let Some(gate) = take_gate(layer) else {
+        return;
+    };
+    if !reads_only_state(&gate) {
+        gate_into_filter(layer, gate);
+        return;
+    }
+    let Some(fields) = layer.as_object_mut() else {
+        return;
+    };
+    let layout = fields
+        .entry("layout")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if layout.get("visibility").and_then(Value::as_str) == Some(HIDDEN) {
+        return;
+    }
+    layout["visibility"] = Value::from(vec![
+        Value::from("case"),
+        gate,
+        Value::from(VISIBLE),
+        Value::from(HIDDEN),
+    ]);
+}
+
+/// ANDs `gate` into `layer`'s filter, where the renderer evaluates it per feature.
+fn gate_into_filter(layer: &mut Value, gate: Value) {
     let filter = match layer.get_mut("filter").map(Value::take) {
         Some(existing) => Value::from(vec![Value::from("all"), existing, gate]),
         None => gate,
     };
     layer["filter"] = filter;
-    true
+}
+
+/// Whether `expr` uses only [`STATE_OPERATORS`], so it depends on nothing but
+/// `global-state`: the only input maplibre-native allows a visibility expression.
+fn reads_only_state(expr: &Value) -> bool {
+    let Value::Array(items) = expr else {
+        return !expr.is_object();
+    };
+    let Some((Value::String(op), args)) = items.split_first() else {
+        return false;
+    };
+    op == "literal" || (STATE_OPERATORS.contains(&op.as_str()) && args.iter().all(reads_only_state))
 }
 
 /// Removes and returns `layer`'s gate, dropping its metadata once empty.
@@ -96,10 +168,28 @@ fn prune_unused_sources(style: &mut Value) {
     }
 }
 
+/// The expression operators [`evaluate`] reads, all of them over `global-state`
+/// or constants.
+const STATE_OPERATORS: [&str; 14] = [
+    "literal",
+    "global-state",
+    "case",
+    "all",
+    "any",
+    "!",
+    "==",
+    "!=",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "in",
+    "length",
+];
+
 /// Evaluates an expression that depends only on `global-state`, for the gates
-/// upstream writes: `literal`, `global-state`, `case`, `all`, `any`, `!`, the
-/// comparisons, `in` and `length`. `None` for anything else (feature data, zoom,
-/// other operators) or an option missing from `state`.
+/// upstream writes: the [`STATE_OPERATORS`]. `None` for anything else (feature
+/// data, zoom, other operators) or an option missing from `state`.
 #[must_use]
 pub fn evaluate(expr: &Value, state: &Map<String, Value>) -> Option<Value> {
     let Value::Array(items) = expr else {
@@ -332,6 +422,49 @@ mod tests {
             out["layers"][0]["filter"],
             json!(["all", ["has", "ref"], gate])
         );
+    }
+
+    #[test]
+    fn gates_become_visibility_expressions() {
+        let gate = json!(["==", ["global-state", "tracks"], "usage"]);
+        let style = json!({"layers": [
+            {"id": "usage", "layout": {"visibility": "visible"}, "metadata": {VISIBLE_KEY: gate, "note": 1}},
+            {"id": "plain"},
+        ]});
+        let out: Value =
+            serde_json::from_str(&gates_to_visibility(&style.to_string())).unwrap_or_default();
+        assert_eq!(
+            out["layers"][0]["layout"]["visibility"],
+            json!(["case", gate, "visible", "none"])
+        );
+        assert_eq!(out["layers"][0]["metadata"], json!({"note": 1}));
+        assert_eq!(out["layers"][1], json!({"id": "plain"}));
+    }
+
+    #[test]
+    fn a_gate_reading_feature_data_moves_into_the_filter() {
+        let gate = json!(["all", ["global-state", "pois"], ["has", "ref"]]);
+        let style = json!({"layers": [{"id": "a", "filter": ["has", "name"], "metadata": {VISIBLE_KEY: gate}}]});
+        let out: Value =
+            serde_json::from_str(&gates_to_visibility(&style.to_string())).unwrap_or_default();
+        assert_eq!(out["layers"][0]["filter"], json!(["all", ["has", "name"], gate]));
+        assert!(out["layers"][0].get("layout").is_none());
+    }
+
+    #[test]
+    fn a_hidden_layer_stays_hidden() {
+        let style = json!({"layers": [{"id": "a", "layout": {"visibility": "none"},
+            "metadata": {VISIBLE_KEY: ["global-state", "pois"]}}]});
+        let out: Value =
+            serde_json::from_str(&gates_to_visibility(&style.to_string())).unwrap_or_default();
+        assert_eq!(out["layers"][0]["layout"]["visibility"], json!("none"));
+    }
+
+    #[test]
+    fn literal_arrays_read_no_state() {
+        assert!(reads_only_state(&json!(["in", ["global-state", "tracks"], ["literal", ["speed", "get"]]])));
+        assert!(!reads_only_state(&json!(["<", ["zoom"], 8])));
+        assert!(!reads_only_state(&json!(["speed", "gauge"])));
     }
 
     #[test]

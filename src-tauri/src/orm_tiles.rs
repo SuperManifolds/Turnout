@@ -94,11 +94,11 @@ const MAX_NATIVE_ZOOM: u8 = 19;
 /// their own. A handful of parents cover a deep-zoom viewport plus panning slack.
 const PARENT_CACHE_CAPACITY: usize = 32;
 const RENDER_TIMEOUT_SECS: u64 = 30;
-/// Renderers each worker keeps, least recently used dropped first. A renderer holds
-/// its own Vulkan device and mbgl caches (about 150 MB RAM and 70 MB GPU memory),
-/// so the live style, a view or the preview, and a copied URL fit, while any number
-/// of keys can't fill the GPU.
-const MAX_RENDERERS_PER_WORKER: usize = 3;
+/// The pixel ratios a worker keeps a renderer for: NIMBY Rails and `@1x` tiles
+/// render at 1, `@2x` tiles at 2. A renderer holds its own Vulkan device and mbgl
+/// caches (about 150 MB RAM and 70 MB GPU memory), and serves every style key at
+/// its ratio, so a worker holds at most one per ratio.
+const PIXEL_RATIOS: [f32; 2] = [1.0, 2.0];
 /// How long after renderers are dropped the watchdog trims the heap. Their memory
 /// is freed on mbgl's threads after the drop, so an immediate trim finds little.
 const TRIM_DELAY: Duration = Duration::from_secs(5);
@@ -820,8 +820,7 @@ fn enable_wal(path: &std::path::Path) {
     }
 }
 
-type RendererResult =
-    Result<maplibre_native::ImageRenderer<maplibre_native::Tile>, Box<dyn std::error::Error + Send + Sync>>;
+type RendererResult = Result<StyleRenderer, Box<dyn std::error::Error + Send + Sync>>;
 
 /// A bundled style that failed to parse or load. Unlike a renderer that can't
 /// start, it says nothing about the user's GPU.
@@ -836,11 +835,66 @@ impl std::fmt::Display for StyleLoadError {
 
 impl std::error::Error for StyleLoadError {}
 
-fn build_renderer(cache_path: &std::path::Path, style: &str, shared: &OrmShared) -> RendererResult {
+type TileRenderer = maplibre_native::ImageRenderer<maplibre_native::Tile>;
+
+/// A worker's renderer for one pixel ratio. It loads the style once, with each
+/// option gate as a `global-state` visibility expression, and serves every style
+/// key (views, URL options, screen tiles) by switching its `global-state` to the
+/// key's options. A hidden layer costs a render nothing. A switch can move a
+/// symbol by a pixel or change how two overlapping icons stack, against a renderer
+/// built for the key's options; lines and fills draw the same (`orm-bench
+/// visibility`).
+struct StyleRenderer {
+    renderer: TileRenderer,
+    /// The style key whose options the renderer has, and their values.
+    key: Option<Arc<str>>,
+    state: serde_json::Map<String, serde_json::Value>,
+}
+
+impl StyleRenderer {
+    /// Switches to `style`'s options, pushing only the values that change. A
+    /// generation bump, which any option change causes, rebuilds the renderer, so
+    /// within one a style key always means the same options.
+    fn switch_to(&mut self, style: &Arc<str>, shared: &OrmShared) {
+        if self.key.as_ref() == Some(style) {
+            return;
+        }
+        let state = render_state(&shared.orm_state.read().unpoison(), style);
+        apply_global_state(
+            &mut self.renderer,
+            state.iter().filter(|(key, value)| self.state.get(*key) != Some(*value)),
+        );
+        self.state = state;
+        self.key = Some(Arc::clone(style));
+    }
+}
+
+/// The [`PIXEL_RATIOS`] index of a style key's pixel ratio.
+fn ratio_index(style: &str) -> usize {
+    let (screen, _) = split_screen(style);
+    let ratio = screen.unwrap_or(PIXEL_RATIOS[0]);
+    PIXEL_RATIOS.iter().position(|r| (r - ratio).abs() < f32::EPSILON).unwrap_or(0)
+}
+
+/// The option values a style key renders with: its [`view_state`], with a screen
+/// tile's NIMBY scale at [`NIMBY_SCALE_SCREEN`].
+fn render_state(
+    shared: &serde_json::Map<String, serde_json::Value>,
+    style: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    let (screen, style) = split_screen(style);
+    let mut state = view_state(shared, style);
+    if screen.is_some() {
+        state.insert(NIMBY_SCALE_KEY.to_owned(), serde_json::Value::from(NIMBY_SCALE_SCREEN));
+    }
+    state
+}
+
+fn build_renderer(cache_path: &std::path::Path, pixel_ratio: f32, shared: &OrmShared) -> RendererResult {
     use maplibre_native::{ImageRendererBuilder, ResourceOptions};
     use std::num::NonZeroU32;
 
-    let (screen, style) = split_screen(style);
+    let style = STYLES[0].0;
     let tile_size = NonZeroU32::new(TILE_SIZE).expect("nonzero");
     let resource_opts = ResourceOptions::default()
         .with_cache_path(cache_path.to_path_buf())
@@ -849,23 +903,16 @@ fn build_renderer(cache_path: &std::path::Path, style: &str, shared: &OrmShared)
     // GPU); it now returns an error instead of crashing the process.
     let mut r = ImageRendererBuilder::new()
         .with_size(tile_size, tile_size)
-        .with_pixel_ratio(screen.unwrap_or(1.0))
+        .with_pixel_ratio(pixel_ratio)
         .with_resource_options(resource_opts)
         .build_tile_renderer()?;
-    // The style is specialized to the renderer's option values, dropping the layers
-    // they hide: an option change bumps the generation, which rebuilds renderers.
-    let mut state = view_state(&shared.orm_state.read().unpoison(), style);
-    if screen.is_some() {
-        state.insert(NIMBY_SCALE_KEY.to_owned(), serde_json::Value::from(NIMBY_SCALE_SCREEN));
-    }
-    let source = turnout_core::orm_style::specialize(&resolve_style_source(style, shared), &state);
+    let source = turnout_core::orm_style::gates_to_visibility(&resolve_style_source(style, shared));
     // global-state can only be set once the style has finished loading (mbgl throws
-    // otherwise), so wait for the load before pushing the ORM options in.
+    // otherwise), so wait for the load before the first switch pushes options in.
     r.load_style_from_json_str(source)
         .wait()
         .map_err(|e| StyleLoadError(format!("ORM style '{style}' failed to load: {e}")))?;
-    apply_global_state(&mut r, &state);
-    Ok(r)
+    Ok(StyleRenderer { renderer: r, key: None, state: serde_json::Map::new() })
 }
 
 /// The option defaults the embedded `orm` style declares, where the UI starts.
@@ -876,13 +923,13 @@ fn embedded_default_state() -> serde_json::Map<String, serde_json::Value> {
     })
 }
 
-/// Pushes a renderer's ORM option values ([`view_state`]) into its style as native
-/// `global-state`, for the expressions that remain after specializing (paint
-/// properties, the Levels filter). maplibre-native evaluates these directly (core
-/// #4516), so no expression rewriting is needed.
-fn apply_global_state(
-    renderer: &mut maplibre_native::ImageRenderer<maplibre_native::Tile>,
-    state: &serde_json::Map<String, serde_json::Value>,
+/// Pushes ORM option values ([`render_state`]) into a renderer's style as native
+/// `global-state`, which its layer visibility, paint properties and the Levels
+/// filter read. maplibre-native evaluates these directly (core #4516), so no
+/// expression rewriting is needed.
+fn apply_global_state<'a>(
+    renderer: &mut TileRenderer,
+    state: impl IntoIterator<Item = (&'a String, &'a serde_json::Value)>,
 ) {
     use maplibre_native::GlobalStateValue;
     let mut style = renderer.style();
@@ -1026,11 +1073,11 @@ fn fail_waiters(dispatch: &Dispatch, key: &Key) {
     }
 }
 
-type Renderer = maplibre_native::ImageRenderer<maplibre_native::Tile>;
-/// A worker's renderers by style key, most recently used first.
-type Renderers = LruCache<Arc<str>, Renderer>;
+/// A worker's renderers, one per [`PIXEL_RATIOS`] entry, each built on first use.
+type Renderers = [Option<StyleRenderer>; PIXEL_RATIOS.len()];
 
-/// Rebuilds every renderer when a generation bump (offline toggle) is observed.
+/// Rebuilds every renderer when a generation bump (an offline, base URL or option
+/// change) is observed.
 fn refresh_generation(renderers: &mut Renderers, shared: &OrmShared, current_gen: &mut u64) {
     let generation = shared.generation.load(Ordering::SeqCst);
     if generation != *current_gen {
@@ -1040,22 +1087,11 @@ fn refresh_generation(renderers: &mut Renderers, shared: &OrmShared, current_gen
 }
 
 /// Drops every renderer, and has the watchdog return their memory to the OS.
-fn drop_renderers<R>(renderers: &mut LruCache<Arc<str>, R>, shared: &OrmShared) {
-    if !renderers.is_empty() {
-        renderers.clear();
+fn drop_renderers(renderers: &mut Renderers, shared: &OrmShared) {
+    if renderers.iter().any(Option::is_some) {
+        *renderers = Renderers::default();
         shared.request_trim();
     }
-}
-
-/// Makes room for one more renderer: past [`MAX_RENDERERS_PER_WORKER`] the least
-/// recently used ones are dropped and rebuilt on their next tile. Returns whether
-/// any was dropped.
-fn make_room<R>(renderers: &mut LruCache<Arc<str>, R>) -> bool {
-    let mut dropped = false;
-    while renderers.len() >= MAX_RENDERERS_PER_WORKER {
-        dropped |= renderers.pop_lru().is_some();
-    }
-    dropped
 }
 
 /// Returns heap that dropped renderers freed to the OS. glibc otherwise keeps it
@@ -1094,24 +1130,28 @@ fn on_build_failure(worker_had_renderers: bool, retried: bool, ever_built: bool)
     }
 }
 
-/// Builds the renderer for `style`, freeing this worker's other renderers and
+/// Builds the renderer for `pixel_ratio`, freeing this worker's other renderer and
 /// trying again once if the first build fails.
 fn build_with_retry(
     renderers: &mut Renderers,
     cache_path: &std::path::Path,
-    style: &str,
+    pixel_ratio: f32,
     shared: &OrmShared,
-) -> Result<Renderer, (BuildFailure, Box<dyn std::error::Error + Send + Sync>)> {
+) -> Result<StyleRenderer, (BuildFailure, Box<dyn std::error::Error + Send + Sync>)> {
     let mut retried = false;
     loop {
-        match build_renderer(cache_path, style, shared) {
+        match build_renderer(cache_path, pixel_ratio, shared) {
             Ok(r) => {
                 shared.renderer_built.store(true, Ordering::SeqCst);
                 return Ok(r);
             }
-            Err(e) => match on_build_failure(!renderers.is_empty(), retried, shared.renderer_built.load(Ordering::SeqCst)) {
+            Err(e) => match on_build_failure(
+                renderers.iter().any(Option::is_some),
+                retried,
+                shared.renderer_built.load(Ordering::SeqCst),
+            ) {
                 BuildFailure::FreeAndRetry => {
-                    tracing::debug!("renderer build for '{style}' failed ({e}); freeing this worker's renderers");
+                    tracing::debug!("{pixel_ratio}x renderer build failed ({e}); freeing this worker's renderers");
                     drop_renderers(renderers, shared);
                     retried = true;
                 }
@@ -1130,33 +1170,27 @@ fn note_disabled(id: usize, shared: &OrmShared, e: &(dyn std::error::Error + Sen
     }
 }
 
-/// Builds one not-yet-built style renderer (styles in list order, `orm` first).
-/// `Ok(true)` warmed one, `Ok(false)` all warm or no room; `Err` carries what the
-/// worker does about a failed build.
-fn warm_one_style(
+/// Builds the first pixel ratio's renderer if it isn't built. `Ok(true)` built it,
+/// `Ok(false)` it was built; `Err` carries what the worker does about a failed
+/// build. The `@2x` renderer is built on its first tile, as most sessions never
+/// ask for one.
+fn warm_renderer(
     renderers: &mut Renderers,
     cache_path: &std::path::Path,
     shared: &OrmShared,
 ) -> Result<bool, (BuildFailure, Box<dyn std::error::Error + Send + Sync>)> {
-    for (name, _) in STYLES {
-        if renderers.contains(*name) {
-            continue;
-        }
-        if renderers.len() >= MAX_RENDERERS_PER_WORKER {
-            return Ok(false);
-        }
-        let r = build_with_retry(renderers, cache_path, name, shared)?;
-        renderers.put(Arc::from(*name), r);
-        return Ok(true);
+    if renderers[0].is_some() {
+        return Ok(false);
     }
-    Ok(false)
+    renderers[0] = Some(build_with_retry(renderers, cache_path, PIXEL_RATIOS[0], shared)?);
+    Ok(true)
 }
 
 fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
     let WorkerCtx { dispatch, cache, cache_path, encode_tx, shared, parent_cache, watch } = ctx;
     tracing::debug!("worker {id} starting");
 
-    let mut renderers: Renderers = LruCache::unbounded();
+    let mut renderers = Renderers::default();
     let mut render_count: u64 = 0;
     let mut current_gen = shared.generation.load(Ordering::SeqCst);
     let mut failed_recently: LruCache<Key, ()> =
@@ -1170,7 +1204,7 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
             k
         } else {
             refresh_generation(&mut renderers, shared, &mut current_gen);
-            match warm_one_style(&mut renderers, cache_path, shared) {
+            match warm_renderer(&mut renderers, cache_path, shared) {
                 Ok(true) => continue,
                 Ok(false) => pop_key_blocking(dispatch),
                 // Short of GPU memory: skip warming and serve requests as they come.
@@ -1230,15 +1264,14 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
             continue;
         }
 
-        if !renderers.contains(style.as_ref()) {
-            if make_room(&mut renderers) {
-                shared.request_trim();
-            }
-            tracing::debug!("worker {id} loading style '{style}'");
-            match build_with_retry(&mut renderers, cache_path, &style, shared) {
+        let ratio = ratio_index(&style);
+        if renderers[ratio].is_none() {
+            let pixel_ratio = PIXEL_RATIOS[ratio];
+            tracing::debug!("worker {id} loading the {pixel_ratio}x renderer");
+            match build_with_retry(&mut renderers, cache_path, pixel_ratio, shared) {
                 Ok(r) => {
-                    renderers.put(Arc::clone(&style), r);
-                    tracing::debug!("worker {id} style '{style}' loaded");
+                    renderers[ratio] = Some(r);
+                    tracing::debug!("worker {id} {pixel_ratio}x renderer loaded");
                 }
                 Err((BuildFailure::Disable, e)) => {
                     note_disabled(id, shared, &*e);
@@ -1247,7 +1280,7 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
                 Err((_, e)) => {
                     // The GPU has rendered before and is short of memory now: fail
                     // this tile, keep the worker, and let pressure ease first.
-                    tracing::warn!("worker {id}: renderer for '{style}' failed to build, failing the tile: {e}");
+                    tracing::warn!("worker {id}: {pixel_ratio}x renderer failed to build, failing tile '{style}': {e}");
                     fail_waiters(dispatch, &key);
                     std::thread::sleep(RENDERER_RETRY_DELAY);
                     continue;
@@ -1277,9 +1310,10 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
         let raw_result = if let Some(parent) = cached_parent {
             Ok(crop_and_upscale(&parent, z, x, y))
         } else {
-            renderers
-                .get_mut(style.as_ref())
-                .expect("just inserted")
+            let renderer = renderers[ratio].as_mut().expect("just built");
+            renderer.switch_to(&style, shared);
+            renderer
+                .renderer
                 .render_tile(render_z, render_x, render_y)
                 .map(|image| {
                     if is_overzoom {
@@ -1325,7 +1359,7 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
                     "worker {id} failed z={render_z} x={render_x} y={render_y}: \
                      {e} ({render_ms}ms)"
                 );
-                renderers.pop(style.as_ref());
+                renderers[ratio] = None;
                 // A render error aborts the whole tile (mbgl Tile mode is strict),
                 // and the webview never re-requests a tile it saw an error for —
                 // so grant each key one requeue before failing its waiters.
@@ -1646,9 +1680,10 @@ mod tests {
         assert!(!out.contains("openrailwaymap.app/font/"));
     }
 
-    /// maplibre-native takes `layout.visibility` only as a literal, and decodes every
-    /// vector source as MVT. The style build moves option gates into filters and drops
-    /// upstream's `encoding: mlt`; this guards both.
+    /// The style build keeps option gates out of `layout.visibility`, in metadata
+    /// that `gates_to_visibility` turns back into visibility expressions at load, and
+    /// drops upstream's `encoding: mlt`, as maplibre-native decodes every vector
+    /// source as MVT; this guards both.
     #[test]
     fn embedded_styles_are_native_compatible() {
         for (name, json) in STYLES {
@@ -1917,24 +1952,25 @@ mod tests {
     }
 
     #[test]
-    fn renderers_are_capped_least_recently_used_first() {
-        let mut renderers: LruCache<Arc<str>, usize> = LruCache::unbounded();
-        let keys: Vec<Arc<str>> = ["orm", "speed", "orm?tracks=maxspeed", "orm?tracks=gauge"]
-            .into_iter()
-            .map(Arc::from)
-            .collect();
-        for (i, key) in keys.iter().take(MAX_RENDERERS_PER_WORKER).enumerate() {
-            assert!(!make_room(&mut renderers), "room below the cap");
-            renderers.put(Arc::clone(key), i);
+    fn style_keys_share_a_renderer_per_pixel_ratio() {
+        let url = style_key("orm", Some("tracks=maxspeed"));
+        let one_x = [Arc::from("orm"), Arc::from("signals"), Arc::clone(&url), screen_key(&url, 1.0)];
+        for key in &one_x {
+            assert_eq!(ratio_index(key), 0, "{key}");
         }
-        assert_eq!(renderers.len(), MAX_RENDERERS_PER_WORKER);
-        // Using `orm` again makes `speed` the least recently used.
-        assert!(renderers.get("orm").is_some());
-        assert!(make_room(&mut renderers), "at the cap one is dropped");
-        renderers.put(Arc::clone(&keys[3]), 3);
-        assert_eq!(renderers.len(), MAX_RENDERERS_PER_WORKER, "any key counts toward the cap");
-        assert!(renderers.contains("orm"), "a renderer in use stays");
-        assert!(!renderers.contains("speed"), "the least recently used one goes");
+        assert_eq!(ratio_index(&screen_key("orm", 2.0)), 1);
+        assert_eq!(ratio_index(&screen_key(&url, 2.0)), 1);
+    }
+
+    #[test]
+    fn screen_tiles_render_at_the_website_scale() {
+        use serde_json::json;
+        let url = style_key("orm", Some("tracks=usage&nimbyScale=140"));
+        let shared = embedded_default_state();
+        assert_eq!(render_state(&shared, &url).get(NIMBY_SCALE_KEY), Some(&json!(140)));
+        let screen = render_state(&shared, &screen_key(&url, 2.0));
+        assert_eq!(screen.get(NIMBY_SCALE_KEY), Some(&json!(NIMBY_SCALE_SCREEN)));
+        assert_eq!(screen.get("tracks"), Some(&json!("usage")), "the URL options still apply");
     }
 
     #[test]
@@ -1997,16 +2033,30 @@ mod tests {
         }
     }
 
+    /// A renderer serves every option set from one style, so each option gate must
+    /// become a visibility expression. A gate left in a filter would evaluate for
+    /// every feature of a hidden layer, most of a tile's render time.
     #[test]
-    fn specializing_drops_the_layers_the_defaults_hide() {
-        let source = turnout_core::orm_style::specialize(STYLES[0].1, &embedded_default_state());
-        let count = |json: &str| {
-            serde_json::from_str::<serde_json::Value>(json).expect("style")["layers"]
-                .as_array()
-                .map_or(0, Vec::len)
-        };
-        assert!(count(&source) < count(STYLES[0].1) / 2);
-        assert!(!source.contains(turnout_core::orm_style::VISIBLE_KEY));
+    fn every_embedded_gate_becomes_a_visibility_expression() {
+        use turnout_core::orm_style::{VISIBLE_KEY, gates_to_visibility};
+        let original: serde_json::Value = serde_json::from_str(STYLES[0].1).expect("embedded style");
+        let converted: serde_json::Value =
+            serde_json::from_str(&gates_to_visibility(STYLES[0].1)).expect("converted style");
+        let layers = |style: &serde_json::Value| style["layers"].as_array().cloned().unwrap_or_default();
+        let mut gated = 0;
+        for (before, after) in layers(&original).iter().zip(layers(&converted).iter()) {
+            assert_eq!(before["filter"], after["filter"], "layer {} gained a filter", before["id"]);
+            let Some(gate) = before["metadata"].get(VISIBLE_KEY) else { continue };
+            assert_eq!(
+                after["layout"]["visibility"],
+                serde_json::json!(["case", gate, "visible", "none"]),
+                "layer {}",
+                before["id"]
+            );
+            gated += 1;
+        }
+        assert!(gated > 0);
+        assert!(!converted.to_string().contains(VISIBLE_KEY));
     }
 
     #[test]
