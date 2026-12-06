@@ -65,6 +65,30 @@ function preserve_custom_layers(prev, next) {
     });
 }
 
+// The map's canvas right after a fresh frame is drawn, for the problem report's
+// picture. A WebGL canvas only holds its pixels until the frame is shown, so it
+// is read inside the render event. Resolves to null without a map.
+window.map_snapshot_canvas = function() {
+    if (!_map) {
+        return Promise.resolve(null);
+    }
+    return new Promise(function(resolve) {
+        _map.once("render", function() {
+            var source = _map.getCanvas();
+            var copy = document.createElement("canvas");
+            copy.width = source.width;
+            copy.height = source.height;
+            try {
+                copy.getContext("2d").drawImage(source, 0, 0);
+                resolve(copy);
+            } catch (e) {
+                resolve(null);
+            }
+        });
+        _map.triggerRepaint();
+    });
+};
+
 window.map_init = function(container) {
     let saved = null;
     try { saved = JSON.parse(localStorage.getItem("map_view")); } catch (_) {}

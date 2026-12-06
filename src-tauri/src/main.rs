@@ -7,6 +7,7 @@ mod cartometro;
 mod crash_reporting;
 mod error;
 mod gpu;
+mod log_tail;
 mod orm_import;
 mod mbtiles;
 mod nimby_launch;
@@ -17,9 +18,11 @@ mod orm_tiles;
 mod orm_watchdog;
 mod overlay;
 mod overpass;
+mod process_memory;
 mod reproject;
 mod server_core;
 mod settings;
+mod telemetry;
 mod tile_server;
 mod vulkan;
 #[cfg(any(windows, test))]
@@ -162,6 +165,32 @@ fn open_settings_window(app: &tauri::AppHandle) {
     let _ = builder.build();
 }
 
+/// Menu item that opens the problem report form.
+const REPORT_PROBLEM_MENU_ID: &str = "report_problem";
+/// Event the main window's Sentry bridge opens the report form on.
+const OPEN_PROBLEM_REPORT_EVENT: &str = "open-problem-report";
+
+/// Where a problem goes when crash reporting is off, so no Sentry client runs.
+const NEW_ISSUE_URL: &str = "https://github.com/SuperManifolds/Turnout/issues/new";
+
+/// Shows the main window and asks it to open the problem report form, so the
+/// report's map picture is of the map. With crash reporting off, opens a new
+/// GitHub issue instead.
+fn open_problem_report(app: &tauri::AppHandle) {
+    use tauri::Emitter;
+    use tauri_plugin_opener::OpenerExt;
+    if sentry::Hub::current().client().is_none() {
+        if let Err(e) = app.opener().open_url(NEW_ISSUE_URL, None::<&str>) {
+            tracing::warn!("could not open the issue page: {e}");
+        }
+        return;
+    }
+    show_main_window(app);
+    if let Err(e) = app.emit_to("main", OPEN_PROBLEM_REPORT_EVENT, ()) {
+        tracing::warn!("could not open the problem report form: {e}");
+    }
+}
+
 fn setup_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
     let app_submenu = SubmenuBuilder::new(app, "Turnout")
         .about(None)
@@ -169,6 +198,11 @@ fn setup_menu(app: &tauri::AppHandle) -> tauri::Result<()> {
         .item(
             &MenuItemBuilder::new("Check for Updates...")
                 .id("check_updates")
+                .build(app)?
+        )
+        .item(
+            &MenuItemBuilder::new("Report a Problem...")
+                .id(REPORT_PROBLEM_MENU_ID)
                 .build(app)?
         )
         .item(
@@ -239,51 +273,70 @@ impl tracing::field::Visit for LogTargetVisitor {
     fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
 }
 
-/// Maps `tracing` events to Sentry. Mirrors the default (`error!` → issue,
-/// `warn!`/`info!` → breadcrumb, lower → ignore), except events from
-/// [`NOISY_LOG_TARGETS`] always become breadcrumbs. A mapper (not an
-/// `event_filter`) is required because the filter only sees `Metadata`, whose
-/// target is `"log"` for the `log`-bridged records these noisy deps actually emit.
-fn sentry_event_mapper<S>(
-    event: &tracing::Event<'_>,
-    _ctx: tracing_subscriber::layer::Context<'_, S>,
-) -> sentry::integrations::tracing::EventMapping
+/// Where a `tracing` event goes in Sentry, by level, with [`NOISY_LOG_TARGETS`]
+/// held to a stricter level. Per-layer filters only see `Metadata` in `enabled`,
+/// whose target is `"log"` for the `log`-bridged records these noisy deps emit,
+/// so the target check runs in `event_enabled`, which sees the fields.
+struct SentryFilter {
+    /// The least severe level sent.
+    level: tracing::Level,
+    /// The least severe level sent for a noisy target, or `None` for none.
+    noisy_level: Option<tracing::Level>,
+}
+
+impl<S> tracing_subscriber::layer::Filter<S> for SentryFilter {
+    fn enabled(&self, meta: &tracing::Metadata<'_>, _cx: &tracing_subscriber::layer::Context<'_, S>) -> bool {
+        meta.is_event() && *meta.level() <= self.level
+    }
+
+    fn event_enabled(&self, event: &tracing::Event<'_>, _cx: &tracing_subscriber::layer::Context<'_, S>) -> bool {
+        let mut visitor = LogTargetVisitor(None);
+        event.record(&mut visitor);
+        let target = visitor.0.as_deref().unwrap_or_else(|| event.metadata().target());
+        if !is_noisy_target(target) {
+            return true;
+        }
+        self.noisy_level.is_some_and(|level| *event.metadata().level() <= level)
+    }
+}
+
+/// Sentry's error layer with the log tail attached to each event it captures.
+struct ErrorWithLogTail(sentry::integrations::tracing::ErrorLayer);
+
+impl<S> tracing_subscriber::Layer<S> for ErrorWithLogTail
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
-    use sentry::integrations::tracing::{breadcrumb_from_event, event_from_event, EventMapping};
-    use tracing_subscriber::layer::Context;
-
-    let mut visitor = LogTargetVisitor(None);
-    event.record(&mut visitor);
-    let target = visitor.0.as_deref().unwrap_or_else(|| event.metadata().target());
-
-    let no_ctx = None::<&Context<'_, S>>;
-    if is_noisy_target(target) {
-        return EventMapping::Breadcrumb(breadcrumb_from_event(event, no_ctx));
-    }
-    match *event.metadata().level() {
-        tracing::Level::ERROR => EventMapping::Event(event_from_event(event, no_ctx)),
-        tracing::Level::WARN | tracing::Level::INFO => {
-            EventMapping::Breadcrumb(breadcrumb_from_event(event, no_ctx))
-        }
-        tracing::Level::DEBUG | tracing::Level::TRACE => EventMapping::Ignore,
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        sentry::with_scope(
+            |scope| scope.add_attachment(log_tail::attachment()),
+            || self.0.on_event(event, ctx),
+        );
     }
 }
 
 fn main() {
     // Leveled logging to stderr; RUST_LOG overrides the default (info and above).
-    // The Sentry layer turns these events into breadcrumbs (the trail before a
-    // crash) and forwards `error!` as issues + structured logs. It no-ops until a
-    // Sentry client is bound below, and stays inert entirely when reporting is off.
+    // The log tail keeps the last lines for reports. The Sentry layers send
+    // `error!` as issues, info and above as structured logs, and info and above as
+    // breadcrumbs (the trail before a crash). Noisy dependencies reach logs only
+    // at error (maplibre warns several times per tile) and never become issues. They no-op until a Sentry client is bound
+    // below, and stay inert entirely when reporting is off.
+    use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer, LogLayer};
+    use tracing::Level;
     use tracing_subscriber::prelude::*;
+    // Stamp process start before anything else runs.
+    crash_reporting::uptime();
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with(tracing_subscriber::fmt::layer())
-        .with(sentry::integrations::tracing::layer().event_mapper(sentry_event_mapper))
+        .with(log_tail::LogTailLayer)
+        .with(ErrorWithLogTail(ErrorLayer::new()).with_filter(SentryFilter { level: Level::ERROR, noisy_level: None }))
+        .with(LogLayer::new().with_filter(SentryFilter { level: Level::INFO, noisy_level: Some(Level::ERROR) }))
+        .with(BreadcrumbLayer::new().with_filter(SentryFilter { level: Level::INFO, noisy_level: Some(Level::INFO) }))
         .init();
 
     // Work around WebKitGTK EGL crashes on some Linux GPU drivers.
@@ -319,8 +372,11 @@ fn main() {
     // up to `minidump::init` runs in both the app and reporter processes. Both
     // guards must live until the app exits — dropping them stops the reporter and
     // flushes Sentry. `None` when reporting is disabled (see `crash_reporting`).
-    let sentry_guard = crash_reporting::init();
-    let _minidump_guard = crash_reporting::arm_minidump_reporter(sentry_guard.as_ref());
+    let reporting = crash_reporting::init();
+    if reporting.is_some() {
+        telemetry::start_app_trace();
+        telemetry::spawn_reporter();
+    }
 
     // single-instance must be the first plugin registered. A second launch (e.g.
     // from the taskbar while Turnout is resident in the tray) focuses the existing
@@ -330,21 +386,26 @@ fn main() {
     let mut builder = tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
         show_main_window(app);
     }));
-    if let Some(client) = &sentry_guard {
-        // Enriches webview errors with Rust/OS context and merges breadcrumbs
-        // across the Rust and browser SDKs.
-        builder = builder.plugin(tauri_plugin_sentry::init(client));
-    }
+    // The plugin enriches webview errors with Rust/OS context, merges
+    // breadcrumbs across the Rust and browser SDKs, and captures webview process
+    // crashes on Windows and Linux.
+    let _sentry_guard = match reporting {
+        Some(reporting) => {
+            builder = builder.plugin(reporting.plugin);
+            Some(reporting.guard)
+        }
+        None => None,
+    };
     // The webview renders in a separate content process; when it dies the window
-    // goes blank with no Rust panic and no minidump (the minidump handler covers
-    // only the main process, and `@sentry/browser` only sees JS errors, not a
-    // renderer crash). Capture it as an error so it surfaces in Sentry. Tauri only
-    // exposes this on macos/ios. On Windows, WebView2 crashes are picked up from
-    // their minidumps on the next launch instead (see `webview_dumps`).
+    // goes blank with no Rust panic and no minidump. On macOS Tauri only exposes
+    // this on the builder, so the plugin captures it from here. The hook replaces
+    // Tauri's default, which reloads the webview. On Windows, WebView2 crash
+    // minidumps are also uploaded on the next launch (see `webview_dumps`).
     #[cfg(target_os = "macos")]
     {
         builder = builder.on_web_content_process_terminate(|webview| {
-            tracing::error!("webview content process terminated: {}", webview.label());
+            tauri_plugin_sentry::web_content_process_terminated(webview);
+            let _ = webview.reload();
         });
     }
     builder
@@ -368,12 +429,14 @@ fn main() {
             // refresher is spawned below. The refresher touches live overlay state
             // at startup; restoring first makes the lifecycle deterministic (the
             // frontend then only reads via get_overlay_status, never re-restores).
-            tauri::async_runtime::block_on(overlay::restore_overlays(app.handle().clone()));
+            telemetry::app_start_span("overlay.restore", "restore saved overlays", || {
+                tauri::async_runtime::block_on(overlay::restore_overlays(app.handle().clone()))
+            });
             app.manage(mbtiles::DownloadState::new());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(check_for_updates_on_startup(handle));
             let orm_availability = orm_tiles::OrmAvailability::default();
-            match orm_tiles::start_blocking() {
+            match telemetry::app_start_span("orm.start", "start the ORM tile server", orm_tiles::start_blocking) {
                 Ok(h) => {
                     tracing::info!("ORM tile server started");
                     let base = settings::resolve_orm_base(settings::load(app.handle()).orm_base_url.as_deref());
@@ -393,11 +456,14 @@ fn main() {
             apple_token::spawn_auto_refresh(app.handle().clone());
             app.manage(cartometro::CartoMetroState::default());
             tauri::async_runtime::spawn(cartometro::autostart(app.handle().clone()));
+            telemetry::finish_app_trace();
             Ok(())
         })
         .on_menu_event(|app, event| {
             if event.id() == "settings" {
                 open_settings_window(app);
+            } else if event.id() == REPORT_PROBLEM_MENU_ID {
+                open_problem_report(app);
             } else if event.id() == "check_updates" {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
@@ -473,6 +539,7 @@ fn main() {
             nimby_launch::open_workshop_mod,
             cartometro::start_cartometro,
             cartometro::stop_cartometro,
+            log_tail::recent_log,
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

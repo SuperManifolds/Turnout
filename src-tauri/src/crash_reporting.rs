@@ -2,8 +2,8 @@
 //!
 //! Captures four classes of failure and uploads them:
 //! - **Native crashes** (segfaults, aborts — e.g. an FFI blow-up in the ORM
-//!   renderer during startup) via `sentry-rust-minidump`, which re-execs this
-//!   binary as a separate crash-reporter process so it outlives the crash.
+//!   renderer during startup) via Sentry's minidump integration, which re-execs
+//!   this binary as a separate crash-reporter process so it outlives the crash.
 //! - **Rust panics**, via Sentry's default panic integration.
 //! - **Frontend/webview errors**, from the `@sentry/browser` bundle that
 //!   `tauri-plugin-sentry` injects into every webview (see [`main`]).
@@ -46,16 +46,36 @@ const RENDER_BACKEND: &str = "metal";
 #[cfg(not(target_os = "macos"))]
 const RENDER_BACKEND: &str = "vulkan";
 
-/// Attach the machine's GPU details and the render backend to the Sentry scope, so
-/// every event — including native minidumps — records what hardware is present and
-/// which backend mbgl is trying to use. No adapter (`gpu = "none"`) is itself the
-/// signal for the Vulkan-init crash. Runs before the minidump fork so native
-/// crashes carry it.
+/// Tags and the GPU context every event carries, native minidumps included. It is
+/// collected before `sentry::init`, because the crash reporter process starts
+/// inside `init` and never returns from it: the reporter applies its own copy to
+/// each minidump event, and the app process applies it to its scope after `init`.
+#[derive(Default)]
+struct ScopeData {
+    tags: Vec<(&'static str, String)>,
+    gpu: Option<sentry::protocol::GpuContext>,
+}
+
+impl ScopeData {
+    fn tag<V: ToString + ?Sized>(&mut self, key: &'static str, value: &V) {
+        self.tags.push((key, value.to_string()));
+    }
+
+    fn apply(&self, scope: &mut sentry::Scope) {
+        for (key, value) in &self.tags {
+            scope.set_tag(key, value);
+        }
+        if let Some(gpu) = &self.gpu {
+            scope.set_context("gpu", gpu.clone());
+        }
+    }
+}
+
 /// Attach system resources to the Sentry scope: RAM, CPU, and free disk space.
 /// Low disk (a near-full drive) and low RAM cause a wide range of otherwise
 /// baffling failures — including graphics/driver init — so this helps far beyond
-/// the GPU case. Runs before the minidump fork so native crashes carry it.
-fn attach_system_scope() {
+/// the GPU case.
+fn attach_system_scope(data: &mut ScopeData) {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     sys.refresh_cpu_all();
@@ -81,26 +101,28 @@ fn attach_system_scope() {
         }
     }
 
-    sentry::configure_scope(|scope| {
-        scope.set_tag("ram_total_mb", bytes_to_mb(sys.total_memory()));
-        scope.set_tag("ram_available_mb", bytes_to_mb(sys.available_memory()));
-        scope.set_tag("cpu_logical", sys.cpus().len());
-        if let Some(cpu) = &cpu {
-            scope.set_tag("cpu", cpu.as_str());
-        }
-        if let Some(physical) = sysinfo::System::physical_core_count() {
-            scope.set_tag("cpu_physical", physical);
-        }
-        if let Some(free) = cache_free {
-            scope.set_tag("disk_free_mb", bytes_to_mb(free));
-        }
-        if let Some(free) = min_free {
-            scope.set_tag("disk_min_free_mb", bytes_to_mb(free));
-        }
-    });
+    data.tag("ram_total_mb", &bytes_to_mb(sys.total_memory()));
+    data.tag("ram_available_mb", &bytes_to_mb(sys.available_memory()));
+    data.tag("cpu_logical", &sys.cpus().len());
+    if let Some(cpu) = &cpu {
+        data.tag("cpu", cpu.as_str());
+    }
+    if let Some(physical) = sysinfo::System::physical_core_count() {
+        data.tag("cpu_physical", &physical);
+    }
+    if let Some(free) = cache_free {
+        data.tag("disk_free_mb", &bytes_to_mb(free));
+    }
+    if let Some(free) = min_free {
+        data.tag("disk_min_free_mb", &bytes_to_mb(free));
+    }
 }
 
-fn attach_gpu_scope(store: Option<&serde_json::Value>) {
+/// Attach the machine's GPU details and the render backend to the Sentry scope, so
+/// every event — including native minidumps — records what hardware is present and
+/// which backend mbgl is trying to use. No adapter (`gpu = "none"`) is itself the
+/// signal for the Vulkan-init crash.
+fn attach_gpu_scope(store: Option<&serde_json::Value>, data: &mut ScopeData) {
     let gpus = crate::gpu::list_gpus();
     let primary = gpus.first();
 
@@ -143,74 +165,65 @@ fn attach_gpu_scope(store: Option<&serde_json::Value>) {
     // cause). Windows sets SESSIONNAME to `RDP-Tcp#N` under RDP, `Console` locally.
     let remote_session = std::env::var("SESSIONNAME").is_ok_and(|s| s.starts_with("RDP-"));
 
-    sentry::configure_scope(|scope| {
-        scope.set_tag("render_backend", RENDER_BACKEND);
-        scope.set_tag("render_backend_ok", if render_ok { "yes" } else { "no" });
-        scope.set_tag("vulkan_loader", loader.tag());
-        if let Some(path) = &loader.path {
-            scope.set_tag("vulkan_loader_path", path.as_str());
-        }
-        scope.set_tag("vulkan_icds", if icds.is_empty() { "none".to_string() } else { icds.join(",") });
-        if !layers.is_empty() {
-            scope.set_tag("vulkan_layers", layers.join(","));
-        }
-        scope.set_tag("remote_session", if remote_session { "yes" } else { "no" });
-        if !all_gpus.is_empty() {
-            scope.set_tag("gpus", all_gpus.as_str());
-        }
-        scope.set_tag("gpu", primary.map_or("none", |g| g.name.as_str()));
-        scope.set_tag(
-            "gpu_backend",
-            primary.map_or("none", |g| g.backend.as_str()),
-        );
-        scope.set_tag("gpu_type", primary.map_or("none", |g| g.kind.as_str()));
-        scope.set_tag("gpu_count", gpus.len());
-        if let Some(name) = selected {
-            scope.set_tag("gpu_adapter", name);
-        }
-        if let Some(backend) = &selected_backend {
-            scope.set_tag("gpu_selected_backend", backend.as_str());
-        }
-        // The adapter mbgl actually renders with: the pinned one, else the
-        // best-ranked (first). Whether it is a software rasterizer (lavapipe /
-        // WARP) is the decisive signal for "ORM is slow" reports, since a software
-        // fallback pegs the CPU and renders tiles at seconds each.
-        let render_device = selected
-            .and_then(|name| gpus.iter().find(|g| g.name == name))
-            .or(primary);
-        if let Some(g) = render_device {
-            scope.set_tag("render_device", g.name.as_str());
-            scope.set_tag("render_device_software", if g.is_software { "yes" } else { "no" });
-        }
-        if let Some(g) = primary {
-            scope.set_context(
-                "gpu",
-                sentry::protocol::GpuContext {
-                    name: g.name.clone(),
-                    api_type: Some(g.backend.clone()),
-                    vendor_name: g.vendor.clone(),
-                    driver_version: g.driver.clone(),
-                    ..Default::default()
-                },
-            );
-        }
+    data.tag("render_backend", RENDER_BACKEND);
+    data.tag("render_backend_ok", if render_ok { "yes" } else { "no" });
+    data.tag("vulkan_loader", &loader.tag());
+    if let Some(path) = &loader.path {
+        data.tag("vulkan_loader_path", path.as_str());
+    }
+    data.tag("vulkan_icds", &if icds.is_empty() { "none".to_string() } else { icds.join(",") });
+    if !layers.is_empty() {
+        data.tag("vulkan_layers", &layers.join(","));
+    }
+    data.tag("remote_session", if remote_session { "yes" } else { "no" });
+    if !all_gpus.is_empty() {
+        data.tag("gpus", all_gpus.as_str());
+    }
+    data.tag("gpu", primary.map_or("none", |g| g.name.as_str()));
+    data.tag("gpu_backend", primary.map_or("none", |g| g.backend.as_str()));
+    data.tag("gpu_type", primary.map_or("none", |g| g.kind.as_str()));
+    data.tag("gpu_count", &gpus.len());
+    if let Some(name) = selected {
+        data.tag("gpu_adapter", name);
+    }
+    if let Some(backend) = &selected_backend {
+        data.tag("gpu_selected_backend", backend.as_str());
+    }
+    // The adapter mbgl actually renders with: the pinned one, else the
+    // best-ranked (first). Whether it is a software rasterizer (lavapipe /
+    // WARP) is the decisive signal for "ORM is slow" reports, since a software
+    // fallback pegs the CPU and renders tiles at seconds each.
+    let render_device = selected
+        .and_then(|name| gpus.iter().find(|g| g.name == name))
+        .or(primary);
+    if let Some(g) = render_device {
+        data.tag("render_device", g.name.as_str());
+        data.tag("render_device_software", if g.is_software { "yes" } else { "no" });
+        crate::telemetry::set_render_device(&g.name);
+    }
+    data.gpu = primary.map(|g| sentry::protocol::GpuContext {
+        name: g.name.clone(),
+        api_type: Some(g.backend.clone()),
+        vendor_name: g.vendor.clone(),
+        driver_version: g.driver.clone(),
+        ..Default::default()
     });
 }
 
-/// Process start, stamped the first time [`attach_uptime_processor`] runs. Lets
-/// every event carry an `uptime_s` tag, which separates startup crashes (init,
+/// Process start, stamped by the first [`uptime`] call. Lets every event carry an
+/// `uptime_s` tag, which separates startup crashes (init,
 /// GPU, config) from steady-state ones (leaks, the tile pipeline).
 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 /// Tag events with the install/update transition, derived from the version last
 /// seen on disk versus the running one. Read-only: it runs in both the app and
-/// the re-exec'd reporter (before the fork), so native crashes carry it too; the
-/// new version is written once, later, by [`record_launch`] in the app process.
+/// the re-exec'd reporter, so native crashes carry it too; the new version is
+/// written once, later, by [`record_launch`] in the app process.
 ///
 /// `install_kind` is `fresh` (no prior version — first launch), `updated` (a
 /// different prior version — the prime "did the release do it?" signal, paired
 /// with `updated_from`), or `same`. `run_count` includes the current launch.
-fn attach_release_scope(store: Option<&serde_json::Value>) {
+fn attach_release_scope(store: Option<&serde_json::Value>, data: &mut ScopeData) {
     let last = store
         .and_then(|s| s.get(LAST_VERSION_KEY))
         .and_then(serde_json::Value::as_str)
@@ -225,32 +238,31 @@ fn attach_release_scope(store: Option<&serde_json::Value>) {
         Some(_) => "updated",
     };
 
-    sentry::configure_scope(|scope| {
-        scope.set_tag("install_kind", install_kind);
-        scope.set_tag("run_count", run_count + 1);
-        if install_kind == "updated"
-            && let Some(prev) = last
-        {
-            scope.set_tag("updated_from", prev);
-        }
-    });
+    data.tag("install_kind", install_kind);
+    data.tag("run_count", &(run_count + 1));
+    if install_kind == "updated"
+        && let Some(prev) = last
+    {
+        data.tag("updated_from", prev);
+    }
 }
 
 /// Add a scope event processor that stamps every outgoing event with seconds
 /// since process start. Covers Rust panics and `error!` events (native minidumps
 /// are uploaded by the reporter process and carry their own timestamps instead).
 fn attach_uptime_processor() {
-    START.get_or_init(std::time::Instant::now);
     sentry::configure_scope(|scope| {
         scope.add_event_processor(|mut event| {
-            if let Some(start) = START.get() {
-                event
-                    .tags
-                    .insert("uptime_s".to_string(), start.elapsed().as_secs().to_string());
-            }
+            event.tags.insert("uptime_s".to_string(), uptime().as_secs().to_string());
             Some(event)
         });
     });
+}
+
+/// Time since process start. The first call stamps the start, so `main` calls it
+/// first thing.
+pub(crate) fn uptime() -> std::time::Duration {
+    START.get_or_init(std::time::Instant::now).elapsed()
 }
 
 /// Persist the running version and bump the launch counter, so the next startup
@@ -279,83 +291,114 @@ fn reporting_enabled(store: Option<&serde_json::Value>) -> bool {
         .unwrap_or(true)
 }
 
+/// A running Sentry client and the Tauri plugin that forwards webview events to it.
+pub struct Reporting {
+    /// Must be kept alive for the whole program: dropping it flushes and shuts
+    /// down the transport.
+    pub guard: sentry::ClientInitGuard,
+    /// The Tauri half of the `tauri-plugin-sentry` integration the client holds.
+    pub plugin: tauri_plugin_sentry::Sentry,
+}
+
 /// Initialise the Sentry client, or return `None` when reporting is disabled (no
 /// DSN baked, an unparseable DSN, or the user opted out).
 ///
-/// The returned guard must be kept alive for the whole program: dropping it
-/// flushes and shuts down the transport. Runs in **both** the app and the
-/// re-exec'd crash-reporter process (up to `minidump::init`), so both agree on
-/// the opt-out and tags. `sentry::init` does spawn a background transport thread.
-pub fn init() -> Option<sentry::ClientInitGuard> {
+/// Runs in **both** the app and the re-exec'd crash-reporter process. In the
+/// reporter, `sentry::init` runs the minidump server and never returns, so
+/// everything a minidump event needs is collected before it.
+pub fn init() -> Option<Reporting> {
     let dsn = DSN.filter(|dsn| !dsn.trim().is_empty())?;
     let store = crate::settings::read_store_from_disk();
     if !reporting_enabled(store.as_ref()) {
         return None;
     }
-    // Parse the DSN ourselves — `sentry::init` panics on a malformed one, which
-    // would be a worse startup crash than the ones we're trying to capture.
-    let dsn: sentry::types::Dsn = match dsn.trim().parse() {
-        Ok(dsn) => dsn,
-        Err(err) => {
-            tracing::warn!("invalid Sentry DSN; crash reporting disabled: {err}");
-            return None;
-        }
+    // Check the DSN ourselves: `ClientOptions::dsn` panics on a malformed one,
+    // which would be a worse startup crash than the ones we're trying to capture.
+    let dsn = dsn.trim();
+    if let Err(err) = dsn.parse::<sentry::types::Dsn>() {
+        tracing::warn!("invalid Sentry DSN; crash reporting disabled: {err}");
+        return None;
+    }
+
+    // GPU details let render/startup crashes be sliced by hardware, the prime
+    // suspect (the mbgl Vulkan-init crash happens precisely when no adapter is
+    // found). Device/OS come free via `contexts`.
+    let mut data = ScopeData::default();
+    attach_gpu_scope(store.as_ref(), &mut data);
+    attach_system_scope(&mut data);
+    attach_release_scope(store.as_ref(), &mut data);
+    let data = std::sync::Arc::new(data);
+
+    let minidump = minidump_integration(std::sync::Arc::clone(&data));
+    if !minidump.is_crash_reporter_process() {
+        sweep_stale_reporter_sockets();
+    }
+    let plugin = tauri_plugin_sentry::Sentry::new();
+    let options = sentry::ClientOptions::new()
+        .dsn(dsn)
+        .maybe_release(sentry::release_name!())
+        // Release health: one session per app run, so the dashboard reports
+        // crash-free-session/user rates and per-release adoption.
+        .auto_session_tracking(true)
+        .session_mode(sentry::SessionMode::Application)
+        // Attach a stack trace to messages/logs, not just captured errors.
+        .attach_stacktrace(true)
+        // Crash diagnostics only — no IP addresses or request headers.
+        .send_default_pii(false)
+        .traces_sampler(crate::telemetry::traces_sampler)
+        .before_send_log(|mut log| {
+            scrub_log(&mut log);
+            Some(log)
+        })
+        .add_integration(plugin.clone())
+        .add_integration(minidump);
+    // Set by the release/nightly workflows ("production"/"nightly") so nightly
+    // crashes don't pollute shipped-version stats.
+    let options = match option_env!("TURNOUT_SENTRY_ENVIRONMENT") {
+        Some(environment) => options.environment(environment),
+        None => options,
     };
-    let guard = sentry::init((
-        dsn,
-        sentry::ClientOptions {
-            release: sentry::release_name!(),
-            // Set by the release/nightly workflows ("production"/"nightly") so
-            // nightly crashes don't pollute shipped-version stats. Unset → None.
-            environment: option_env!("TURNOUT_SENTRY_ENVIRONMENT").map(std::borrow::Cow::Borrowed),
-            // Release health: one session per app run, so the dashboard reports
-            // crash-free-session/user rates and per-release adoption.
-            auto_session_tracking: true,
-            session_mode: sentry::SessionMode::Application,
-            // Forward `tracing` events as structured logs (see main's subscriber).
-            enable_logs: true,
-            // Attach a stack trace to messages/logs, not just captured errors.
-            attach_stacktrace: true,
-            // Crash diagnostics only — no IP addresses or request headers.
-            send_default_pii: false,
-            ..Default::default()
-        },
-    ));
-    // Attach GPU details so render/startup crashes can be sliced by hardware — the
-    // prime suspect (the mbgl Vulkan-init crash happens precisely when no adapter
-    // is found). Set before `minidump::init` forks (both processes run this), so
-    // native-crash events carry it too. Device/OS come free via `contexts`.
-    attach_gpu_scope(store.as_ref());
-    attach_system_scope();
-    attach_release_scope(store.as_ref());
+    let guard = sentry::init(options);
+    // Only the app process gets here.
+    sentry::configure_scope(|scope| data.apply(scope));
     attach_uptime_processor();
-    Some(guard)
+    attach_log_tail_to_panics();
+    crate::log_tail::spawn_writer();
+    Some(Reporting { guard, plugin })
 }
 
-/// The flag `minidumper-child` appends to the re-exec'd crash-reporter process
-/// (its default `server_arg`). Its presence is how that crate — and we — tell the
-/// reporter process apart from the main app process.
-const CRASH_REPORTER_SERVER_ARG: &str = "--crash-reporter-server";
+/// The native crash reporter. On a crash it attaches the scope collected before
+/// `init` and the log tail the app process last wrote to disk.
+fn minidump_integration(data: std::sync::Arc<ScopeData>) -> sentry::integrations::minidump::MinidumpIntegration {
+    sentry::integrations::minidump::MinidumpIntegration::new().before_capture(move |scope, _path| {
+        data.apply(scope);
+        if let Some(tail) = crate::log_tail::file_attachment() {
+            scope.add_attachment(tail);
+        }
+    })
+}
 
-/// How many times the **main** process tries to start the native reporter before
-/// giving up. Each attempt spawns a fresh reporter with a new socket name, so a
-/// transient bind collision (`EADDRINUSE`, os error 10048) with a leftover socket
-/// file resolves on the next try.
-const MINIDUMP_INIT_ATTEMPTS: u32 = 3;
+/// Wraps the Sentry panic hook so a panic event carries the log tail.
+fn attach_log_tail_to_panics() {
+    let sentry_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        sentry::with_scope(|scope| scope.add_attachment(crate::log_tail::attachment()), || sentry_hook(info));
+    }));
+}
 
-/// Delay between reporter start attempts.
-const MINIDUMP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+/// Scrubs tile x/y and URL credentials from a structured log, as the log tail does.
+fn scrub_log(log: &mut sentry::protocol::Log) {
+    log.body = crate::log_tail::scrub(&log.body);
+    for attribute in log.attributes.values_mut() {
+        if let sentry::protocol::Value::String(text) = &mut attribute.0 {
+            *text = crate::log_tail::scrub(text);
+        }
+    }
+}
 
 /// Only leftover reporter socket files older than this are swept, so a live
 /// reporter's freshly created socket is never removed.
 const REPORTER_SOCKET_MAX_AGE: std::time::Duration = std::time::Duration::from_hours(1);
-
-/// Whether this process is the re-exec'd crash-reporter server (it carries
-/// minidumper-child's server flag) rather than the main app process. Mirrors
-/// `minidumper_child`'s own argv check.
-fn is_crash_reporter_process() -> bool {
-    std::env::args().any(|arg| arg.starts_with(CRASH_REPORTER_SERVER_ARG))
-}
 
 /// Name of a leftover reporter IPC socket file (minidumper's `temp-socket-<uuid>`).
 fn is_reporter_socket_name(name: &str) -> bool {
@@ -388,65 +431,6 @@ fn sweep_stale_reporter_sockets() {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-}
-
-/// Arms the native minidump handler: a re-exec'd reporter process that outlives a
-/// crash of the main process and uploads a minidump. Returns the handle, which
-/// **must be kept alive for the whole program** — dropping it stops the reporter.
-///
-/// `None` when reporting is off (no Sentry client) *or* the reporter failed to
-/// start after [`MINIDUMP_INIT_ATTEMPTS`]. The reporter's IPC socket bind can hit
-/// `EADDRINUSE` (a leftover socket file); the main process sweeps stale sockets
-/// and retries with a fresh reporter to recover. A final failure is logged at
-/// `error!` so it becomes a Sentry event in its own right: without this we can't
-/// tell a machine where native capture is silently unavailable from one that
-/// simply never crashed. Only covers the **main** process — a `WebView2` (Windows)
-/// or `WKWebView` renderer crash is a separate process and is not caught here (see
-/// the macOS-only `on_web_content_process_terminate` hook in `main`, and
-/// `webview_dumps` for Windows).
-pub fn arm_minidump_reporter(
-    client: Option<&sentry::ClientInitGuard>,
-) -> Option<tauri_plugin_sentry::minidump::Handle> {
-    let client = client?;
-    let reporter_process = is_crash_reporter_process();
-
-    // The reporter process gets a single attempt — its socket name is fixed by the
-    // parent's flag, so a retry would only re-bind the same failing name. The main
-    // process sweeps stale sockets once, then retries with fresh reporters.
-    let attempts = if reporter_process {
-        1
-    } else {
-        sweep_stale_reporter_sockets();
-        MINIDUMP_INIT_ATTEMPTS
-    };
-
-    for attempt in 1..=attempts {
-        match tauri_plugin_sentry::minidump::init(client) {
-            Ok(handle) => {
-                tracing::info!("native crash reporter armed");
-                return Some(handle);
-            }
-            Err(err) if attempt < attempts => {
-                tracing::warn!(
-                    "native crash reporter start attempt {attempt}/{attempts} failed: {err}; retrying"
-                );
-                std::thread::sleep(MINIDUMP_RETRY_DELAY);
-            }
-            Err(err) => {
-                tracing::error!(
-                    "native crash reporter failed to start; native crashes will not be captured: {err}"
-                );
-                // In the reporter process a failed start means minidumper-child
-                // returned before its own `exit(0)`, so `main` would go on to run a
-                // second, half-initialised copy of the app. Exit instead.
-                if reporter_process {
-                    std::process::exit(1);
-                }
-                return None;
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]

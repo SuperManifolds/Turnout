@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -19,6 +19,7 @@ use tower_http::cors::CorsLayer;
 use crate::error::{CommandError, CommandResult};
 use crate::orm_watchdog::{RenderWatch, WATCHDOG_INTERVAL, WorkerSlot};
 use crate::server_core::{self, UnpoisonExt};
+use crate::telemetry::{RenderSample, RenderTiming, TileLabel, TileOutcome, TileTrace};
 
 pub(crate) const PREFERRED_PORT: u16 = 17854;
 /// A just-stopped server can hold the preferred port briefly; retry before
@@ -63,6 +64,18 @@ const SCREEN_KEY_PREFIXES: [(&str, f32); 2] = [("1x:", 1.0), ("2x:", 2.0)];
 /// them as 256 px tiles), so at 100 its overlay is 0.5 to 1x the website's size.
 const NIMBY_SCALE_KEY: &str = "nimbyScale";
 const NIMBY_SCALE_SCREEN: u32 = 100;
+
+/// A style key's view, zoom, pixel ratio and client, for telemetry.
+fn tile_label(style: &str, z: u8) -> TileLabel<'_> {
+    let (screen, rest) = split_screen(style);
+    let (view, _) = split_style_key(rest);
+    TileLabel {
+        view,
+        zoom: z,
+        pixel_ratio: screen.unwrap_or(PIXEL_RATIOS[0]),
+        client: if screen.is_some() { "preview" } else { "nimby" },
+    }
+}
 
 /// The style key for a screen tile of `style` at `pixel_ratio`.
 fn screen_key(style: &str, pixel_ratio: f32) -> Arc<str> {
@@ -156,7 +169,9 @@ type ParentCache = Mutex<LruCache<ParentKey, (u64, Arc<RawImage>)>>;
 /// 500 (which GL JS never retries) when a queued request is dropped on overflow.
 #[derive(Clone)]
 enum TileResult {
-    Png(Bytes),
+    /// The tile, with when its render and encode ran. A tile another worker had
+    /// already rendered carries no timing.
+    Png(Bytes, Option<RenderTiming>),
     Evicted,
     Failed,
 }
@@ -409,12 +424,16 @@ impl OrmShared {
     }
 }
 
+/// A rendered tile on its way to a PNG encoder: its key, pixels, renderer
+/// generation, and the timing so far.
+type EncodeJob = (Key, RawImage, u64, RenderTiming);
+
 /// What every render worker shares, and what the watchdog needs to start one.
 struct WorkerCtx {
     dispatch: Arc<Dispatch>,
     cache: Arc<TileCache>,
     cache_path: PathBuf,
-    encode_tx: std::sync::mpsc::Sender<(Key, RawImage, u64)>,
+    encode_tx: std::sync::mpsc::Sender<EncodeJob>,
     shared: Arc<OrmShared>,
     parent_cache: Arc<ParentCache>,
     watch: Arc<RenderWatch<Key>>,
@@ -608,7 +627,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
     let worker_count = (cores / 2).clamp(WORKER_COUNT_MIN, WORKER_COUNT_MAX);
     let encoder_count = (cores / 4).clamp(ENCODER_COUNT_MIN, ENCODER_COUNT_MAX);
 
-    let (encode_tx, encode_rx) = std::sync::mpsc::channel::<(Key, RawImage, u64)>();
+    let (encode_tx, encode_rx) = std::sync::mpsc::channel::<EncodeJob>();
     let encode_rx = Arc::new(Mutex::new(encode_rx));
 
     for _ in 0..encoder_count {
@@ -619,7 +638,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
         std::thread::Builder::new()
             .name("orm-encode".into())
             .spawn(move || loop {
-                let (key, raw, generation) = {
+                let (key, raw, generation, mut timing) = {
                     let rx = rx.lock().unpoison();
                     match rx.recv() {
                         Ok(item) => item,
@@ -627,6 +646,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
                     }
                 };
 
+                timing.encode_start = SystemTime::now();
                 let mut png_buf = Vec::with_capacity(48 * 1024);
                 let encoder = image::codecs::png::PngEncoder::new_with_quality(
                     &mut png_buf,
@@ -634,7 +654,8 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
                     PNG_FILTER,
                 );
                 let outcome = if raw.write_with_encoder(encoder).is_ok() {
-                    TileResult::Png(Bytes::from(png_buf))
+                    timing.encode_end = SystemTime::now();
+                    TileResult::Png(Bytes::from(png_buf), Some(timing))
                 } else {
                     TileResult::Failed
                 };
@@ -645,7 +666,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
                 // under the stripe lock so a concurrent offline toggle (which bumps
                 // the generation then clears every stripe) can't let a stale tile
                 // survive the clear.
-                if let TileResult::Png(ref png) = outcome {
+                if let TileResult::Png(ref png, _) = outcome {
                     cache.put_if(key.clone(), png.clone(), || {
                         generation == shared.generation.load(Ordering::SeqCst)
                     });
@@ -754,6 +775,7 @@ fn run_watchdog(ctx: &Arc<WorkerCtx>) {
         for hung in ctx.watch.take_hung(Instant::now(), generation) {
             fail_waiters(&ctx.dispatch, &hung.key);
             let (style, z, x, y) = &hung.key;
+            crate::telemetry::record_hung_render(tile_label(style, *z).view, *z);
             let replacement = ctx.watch.replacement_id();
             let action = replacement.map_or_else(
                 || "the replacement limit is reached, so the renderer runs a worker short".to_owned(),
@@ -851,6 +873,12 @@ struct StyleRenderer {
     state: serde_json::Map<String, serde_json::Value>,
 }
 
+impl Drop for StyleRenderer {
+    fn drop(&mut self) {
+        crate::telemetry::renderer_dropped();
+    }
+}
+
 impl StyleRenderer {
     /// Switches to `style`'s options, pushing only the values that change. A
     /// generation bump, which any option change causes, rebuilds the renderer, so
@@ -912,6 +940,7 @@ fn build_renderer(cache_path: &std::path::Path, pixel_ratio: f32, shared: &OrmSh
     r.load_style_from_json_str(source)
         .wait()
         .map_err(|e| StyleLoadError(format!("ORM style '{style}' failed to load: {e}")))?;
+    crate::telemetry::renderer_built();
     Ok(StyleRenderer { renderer: r, key: None, state: serde_json::Map::new() })
 }
 
@@ -1236,7 +1265,7 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
             let senders = dispatch.waiters.lock().unpoison().remove(&key);
             if let Some(senders) = senders {
                 for tx in senders {
-                    let _ = tx.send(TileResult::Png(png.clone()));
+                    let _ = tx.send(TileResult::Png(png.clone(), None));
                 }
             }
             continue;
@@ -1305,7 +1334,9 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
         };
 
         let start = Instant::now();
+        let render_start = SystemTime::now();
         let fetches_before = crate::orm_net::fetch_stats();
+        let parent_reuse = cached_parent.is_some();
         slot.start(key.clone(), render_key);
         let raw_result = if let Some(parent) = cached_parent {
             Ok(crop_and_upscale(&parent, z, x, y))
@@ -1329,11 +1360,20 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
                 })
         };
         slot.finish();
+        let render_end = SystemTime::now();
         let render_ms = start.elapsed().as_millis();
         render_count += 1;
         // mbgl downloads a tile's sources inside the render, so a render is only
         // GPU/CPU-bound when no download during it was slow or failed.
-        let render_bound = !fetches_before.degraded_since(crate::orm_net::fetch_stats());
+        let fetches_after = crate::orm_net::fetch_stats();
+        let render_bound = !fetches_before.degraded_since(fetches_after);
+        crate::telemetry::record_render(&RenderSample {
+            label: tile_label(&style, z),
+            elapsed: start.elapsed(),
+            ok: raw_result.is_ok(),
+            prefetch: is_prefetch,
+            parent_reuse,
+        });
 
         match raw_result {
             Ok(raw) => {
@@ -1352,7 +1392,16 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
                         "worker {id} rendered {render_count} tiles (last: {render_ms}ms)"
                     );
                 }
-                let _ = encode_tx.send((key, raw, current_gen));
+                let timing = RenderTiming {
+                    render_start,
+                    render_end,
+                    encode_start: render_end,
+                    encode_end: render_end,
+                    parent_reuse,
+                    fetches: fetches_after.total - fetches_before.total,
+                    fetch_degraded: !render_bound,
+                };
+                let _ = encode_tx.send((key, raw, current_gen, timing));
             }
             Err(e) => {
                 tracing::warn!(
@@ -1434,6 +1483,7 @@ async fn serve_tile(
 
     // Fast path: check cache before acquiring the waiters lock.
     if let Some(png) = state.cache.get(&key) {
+        crate::telemetry::count_cache_hit();
         return ok_tile(png);
     }
     let (render_z, render_x, render_y) = parent_coords(z, x, y);
@@ -1442,12 +1492,15 @@ async fn serve_tile(
         return error_tile(StatusCode::INTERNAL_SERVER_ERROR, b"render hung");
     }
 
+    crate::telemetry::count_cache_miss();
+    let trace = TileTrace::start(tile_label(&style, z));
     let (tx, rx) = oneshot::channel();
     {
         // Lock order: waiters → queues → cache stripe (consistent with encoder completion).
         let mut waiters = state.dispatch.waiters.lock().unpoison();
         // Double-check under the waiters lock to close the race with a just-finished encoder.
         if let Some(png) = state.cache.get(&key) {
+            crate::telemetry::count_cache_hit();
             return ok_tile(png);
         }
         if let Some(senders) = waiters.get_mut(&key) {
@@ -1487,10 +1540,21 @@ async fn serve_tile(
     }
 
     match tokio::time::timeout(std::time::Duration::from_secs(RENDER_TIMEOUT_SECS), rx).await {
-        Ok(Ok(TileResult::Png(png))) => ok_tile(png),
-        Ok(Ok(TileResult::Evicted)) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(TileResult::Failed)) => error_tile(StatusCode::INTERNAL_SERVER_ERROR, b"render failed"),
+        Ok(Ok(TileResult::Png(png, timing))) => {
+            crate::telemetry::note_first_tile();
+            trace.finish(TileOutcome::Ok, timing.as_ref());
+            ok_tile(png)
+        }
+        Ok(Ok(TileResult::Evicted)) => {
+            trace.finish(TileOutcome::Evicted, None);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(Ok(TileResult::Failed)) => {
+            trace.finish(TileOutcome::Failed, None);
+            error_tile(StatusCode::INTERNAL_SERVER_ERROR, b"render failed")
+        }
         _ => {
+            trace.finish(TileOutcome::Timeout, None);
             tracing::warn!("http timeout z={z} x={x} y={y}");
             error_tile(StatusCode::GATEWAY_TIMEOUT, b"render timeout")
         }

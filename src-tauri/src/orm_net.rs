@@ -263,6 +263,7 @@ impl OrmNetworkSource {
         let start = Instant::now();
         let response = self.fetch_with_retries(request).await;
         record_fetch(start.elapsed(), &response);
+        crate::telemetry::record_fetch(resource_kind(request.kind), start.elapsed(), is_failure(&response));
         response
     }
 
@@ -350,6 +351,19 @@ fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 /// are final.
 /// Whether a fetch failed to deliver the resource. A 404 is a normal empty tile
 /// on ORM's endpoints, so only transport, server and other errors count.
+/// A resource kind's name in the fetch metric.
+fn resource_kind(kind: ResourceKind) -> &'static str {
+    match kind {
+        ResourceKind::Style => "style",
+        ResourceKind::Source => "source",
+        ResourceKind::Tile => "tile",
+        ResourceKind::Glyphs => "glyphs",
+        ResourceKind::SpriteImage | ResourceKind::SpriteJSON => "sprite",
+        ResourceKind::Image => "image",
+        _ => "other",
+    }
+}
+
 fn is_failure(response: &MlnResponse) -> bool {
     response
         .error

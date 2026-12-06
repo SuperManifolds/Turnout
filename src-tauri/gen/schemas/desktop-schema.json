@@ -2499,10 +2499,10 @@
           "markdownDescription": "Denies the reveal_item_in_dir command without any pre-configured scope."
         },
         {
-          "description": "Allows all required permissions (envelope, breadcrumb)\n#### This default permission set includes:\n\n- `allow-envelope`\n- `allow-breadcrumb`",
+          "description": "Allows all required permissions (envelope, breadcrumb, scope)\n#### This default permission set includes:\n\n- `allow-envelope`\n- `allow-breadcrumb`\n- `allow-scope`",
           "type": "string",
           "const": "sentry:default",
-          "markdownDescription": "Allows all required permissions (envelope, breadcrumb)\n#### This default permission set includes:\n\n- `allow-envelope`\n- `allow-breadcrumb`"
+          "markdownDescription": "Allows all required permissions (envelope, breadcrumb, scope)\n#### This default permission set includes:\n\n- `allow-envelope`\n- `allow-breadcrumb`\n- `allow-scope`"
         },
         {
           "description": "Enables the breadcrumb command.",
@@ -2517,10 +2517,10 @@
           "markdownDescription": "Enables the envelope command."
         },
         {
-          "description": "Enables the event command without any pre-configured scope.",
+          "description": "Enables the scope command.",
           "type": "string",
-          "const": "sentry:allow-event",
-          "markdownDescription": "Enables the event command without any pre-configured scope."
+          "const": "sentry:allow-scope",
+          "markdownDescription": "Enables the scope command."
         },
         {
           "description": "Denies the breadcrumb command.",
@@ -2535,10 +2535,10 @@
           "markdownDescription": "Denies the envelope command."
         },
         {
-          "description": "Denies the event command without any pre-configured scope.",
+          "description": "Denies the scope command.",
           "type": "string",
-          "const": "sentry:deny-event",
-          "markdownDescription": "Denies the event command without any pre-configured scope."
+          "const": "sentry:deny-scope",
+          "markdownDescription": "Denies the scope command."
         },
         {
           "description": "This permission set configures what kind of\noperations are available from the store plugin.\n\n#### Granted Permissions\n\nAll operations are enabled by default.\n\n\n#### This default permission set includes:\n\n- `allow-load`\n- `allow-get-store`\n- `allow-set`\n- `allow-get`\n- `allow-has`\n- `allow-delete`\n- `allow-clear`\n- `allow-reset`\n- `allow-keys`\n- `allow-values`\n- `allow-entries`\n- `allow-length`\n- `allow-reload`\n- `allow-save`",
