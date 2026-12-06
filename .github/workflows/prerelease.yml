@@ -170,19 +170,20 @@ jobs:
       # SENTRY_AUTH_TOKEN is unset. Best-effort: continue-on-error so a flaky
       # upload never fails the nightly build.
       - name: Upload debug symbols to Sentry
+        id: sentry_symbols
         continue-on-error: true
         shell: bash
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           SENTRY_ORG: sorlie
-          SENTRY_PROJECT: rust
+          SENTRY_PROJECT: turnout
           SENTRY_URL: https://de.sentry.io
         run: |
           if [ -z "$SENTRY_AUTH_TOKEN" ]; then
             echo "SENTRY_AUTH_TOKEN not set — skipping debug symbol upload"
             exit 0
           fi
-          npm install -g @sentry/cli
+          npm install -g @sentry/cli@3
           sentry-cli debug-files upload --include-sources target/release
 
       # Nightly counterpart of the release frontend symbolication upload, from
@@ -200,12 +201,13 @@ jobs:
       #      uploaded, so offsets match without wasm-split.
       # Best-effort, token-gated, per-matrix (idempotent) — never fails the build.
       - name: Upload frontend JS + wasm debug info to Sentry
+        id: sentry_frontend
         continue-on-error: true
         shell: bash
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           SENTRY_ORG: sorlie
-          SENTRY_PROJECT: rust
+          SENTRY_PROJECT: turnout
           SENTRY_URL: https://de.sentry.io
         run: |
           if [ -z "$SENTRY_AUTH_TOKEN" ]; then
@@ -216,6 +218,13 @@ jobs:
           REL="turnout-tauri@${VERSION}"
           sentry-cli sourcemaps upload --release "$REL" dist
           sentry-cli debug-files upload --include-sources dist
+
+      # continue-on-error leaves the job green, so surface a failed upload as an
+      # annotation on the run summary instead.
+      - name: Warn about failed Sentry uploads
+        if: steps.sentry_symbols.outcome == 'failure' || steps.sentry_frontend.outcome == 'failure'
+        shell: bash
+        run: echo "::warning title=Sentry upload failed::Debug symbols or frontend files did not reach Sentry; crashes from this build will not symbolicate. See the Sentry upload steps."
 
       # The AppImage upstream excludelist requires the X11/Wayland client
       # libraries to come from the host, never the bundle. maplibre dlopens the

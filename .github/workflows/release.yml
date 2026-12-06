@@ -179,19 +179,20 @@ jobs:
       # upload never fails the build job (which would skip the harden/latest.json
       # step and ship broken Linux auto-update).
       - name: Upload debug symbols to Sentry
+        id: sentry_symbols
         continue-on-error: true
         shell: bash
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           SENTRY_ORG: sorlie
-          SENTRY_PROJECT: rust
+          SENTRY_PROJECT: turnout
           SENTRY_URL: https://de.sentry.io
         run: |
           if [ -z "$SENTRY_AUTH_TOKEN" ]; then
             echo "SENTRY_AUTH_TOKEN not set — skipping debug symbol upload"
             exit 0
           fi
-          npm install -g @sentry/cli
+          npm install -g @sentry/cli@3
           if [ -n "${{ matrix.rust_target }}" ]; then
             DIR="target/${{ matrix.rust_target }}/release"
           else
@@ -218,12 +219,13 @@ jobs:
       # Best-effort, token-gated, per-matrix (re-upload is idempotent) — never
       # fails the job.
       - name: Upload frontend JS + wasm debug info to Sentry
+        id: sentry_frontend
         continue-on-error: true
         shell: bash
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           SENTRY_ORG: sorlie
-          SENTRY_PROJECT: rust
+          SENTRY_PROJECT: turnout
           SENTRY_URL: https://de.sentry.io
         run: |
           if [ -z "$SENTRY_AUTH_TOKEN" ]; then
@@ -234,6 +236,13 @@ jobs:
           REL="turnout-tauri@${VERSION}"
           sentry-cli sourcemaps upload --release "$REL" dist
           sentry-cli debug-files upload --include-sources dist
+
+      # continue-on-error leaves the job green, so surface a failed upload as an
+      # annotation on the run summary instead.
+      - name: Warn about failed Sentry uploads
+        if: steps.sentry_symbols.outcome == 'failure' || steps.sentry_frontend.outcome == 'failure'
+        shell: bash
+        run: echo "::warning title=Sentry upload failed::Debug symbols or frontend files did not reach Sentry; crashes from this build will not symbolicate. See the Sentry upload steps."
 
   # The bundled AppImage carries Ubuntu-22.04 libxcb*/libwayland*, which shadow
   # the host's newer copies at runtime and break the host Vulkan driver (Arch
@@ -291,19 +300,20 @@ jobs:
           fetch-depth: 0 # set-commits --auto walks history for the commit range
 
       - name: Create Sentry release + set commits
+        id: sentry_release
         continue-on-error: true
         shell: bash
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           SENTRY_ORG: sorlie
-          SENTRY_PROJECT: rust
+          SENTRY_PROJECT: turnout
           SENTRY_URL: https://de.sentry.io
         run: |
           if [ -z "$SENTRY_AUTH_TOKEN" ]; then
             echo "SENTRY_AUTH_TOKEN not set — skipping Sentry release"
             exit 0
           fi
-          npm install -g @sentry/cli
+          npm install -g @sentry/cli@3
           # Derive the release name from the crate version — the same source
           # `sentry::release_name!()` uses (turnout-tauri@$CARGO_PKG_VERSION) — so
           # it always matches what the SDK reports, even if the tag drifts.
@@ -313,3 +323,8 @@ jobs:
           sentry-cli releases set-commits "$REL" --auto
           sentry-cli releases finalize "$REL"
           sentry-cli releases deploys "$REL" new -e production
+
+      - name: Warn about a failed Sentry release
+        if: steps.sentry_release.outcome == 'failure'
+        shell: bash
+        run: echo "::warning title=Sentry release failed::The Sentry release, its commits or its deploy were not created."
