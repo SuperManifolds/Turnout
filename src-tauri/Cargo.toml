@@ -36,11 +36,12 @@ rusqlite = { version = "0.34", features = ["bundled"] }
 maplibre_native = { git = "https://github.com/SuperManifolds/maplibre-native-rs", rev = "7540980", features = ["json", "tokio"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# Crash reporting. rustls transport only — no native-tls/openssl, matching the
-# app's rustls-only reqwest. tauri-plugin-sentry re-exports sentry-rust-minidump
-# (native crash capture) and injects @sentry/browser into the webview.
-sentry = { version = "0.42", default-features = false, features = ["backtrace", "contexts", "debug-images", "panic", "reqwest", "rustls", "release-health", "tracing", "logs"] }
-tauri-plugin-sentry = "0.5"
+# Crash reporting, traces, logs and metrics. rustls transport only, with no
+# native-tls/openssl, matching the app's rustls-only reqwest. tauri-plugin-sentry
+# turns on sentry's minidump feature (native crash capture) and injects
+# @sentry/browser into the webview.
+sentry = { version = "0.49.6", default-features = false, features = ["backtrace", "contexts", "debug-images", "panic", "reqwest", "rustls", "release-health", "tracing", "logs", "metrics"] }
+tauri-plugin-sentry = "0.9"
 sysinfo = { version = "0.38.4", default-features = false, features = ["system", "disk"] }
 proj4rs = { version = "0.3.1", features = ["crs-definitions"] }
 
