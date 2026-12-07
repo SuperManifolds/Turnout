@@ -198,7 +198,10 @@ jobs:
           else
             DIR="target/release"
           fi
-          sentry-cli debug-files upload --include-sources "$DIR"
+          # --no-zips: build dependencies leave archives in the target dir that
+          # sentry-cli can't read ("File is larger than its declared uncompressed
+          # size"), and the binaries and their debug files are never zipped.
+          sentry-cli debug-files upload --include-sources --no-zips "$DIR"
 
       # Symbolicate the frontend for Sentry, from `dist/` (Trunk's output,
       # tauri.conf.json frontendDist = "../dist"), which the Tauri step above

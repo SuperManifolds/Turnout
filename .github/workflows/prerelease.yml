@@ -184,7 +184,10 @@ jobs:
             exit 0
           fi
           npm install -g @sentry/cli@3
-          sentry-cli debug-files upload --include-sources target/release
+          # --no-zips: build dependencies leave archives in the target dir that
+          # sentry-cli can't read ("File is larger than its declared uncompressed
+          # size"), and the binaries and their debug files are never zipped.
+          sentry-cli debug-files upload --include-sources --no-zips target/release
 
       # Nightly counterpart of the release frontend symbolication upload, from
       # `dist/` (built + bundled verbatim by the Tauri step above):
