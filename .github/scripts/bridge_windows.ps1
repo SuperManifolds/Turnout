@@ -42,11 +42,26 @@ function Get-MsiProducts {
     return @($installer.RelatedProducts($UpgradeCode))
 }
 
-# The DisplayVersion of an installed MSI product, from its uninstall entry
-# (per-machine install, so HKLM). Empty while the product isn't registered.
+$UninstallRoots = @(
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall',
+    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+)
+
+# Every Windows Installer uninstall entry named Turnout, in either registry view
+# and either install scope.
+function Get-MsiEntries {
+    foreach ($root in $UninstallRoots) {
+        Get-ChildItem -Path $root -ErrorAction SilentlyContinue |
+            Get-ItemProperty -ErrorAction SilentlyContinue |
+            Where-Object { $_.DisplayName -eq 'Turnout' -and $_.WindowsInstaller -eq 1 }
+    }
+}
+
+# The DisplayVersion of an installed MSI product, or empty while it isn't
+# registered.
 function Get-MsiVersion([string] $ProductCode) {
-    $key = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$ProductCode"
-    $entry = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
+    $entry = Get-MsiEntries | Where-Object { $_.PSChildName -eq $ProductCode } | Select-Object -First 1
     if ($null -eq $entry) { return '' }
     return [string] $entry.DisplayVersion
 }
@@ -127,7 +142,11 @@ if ($Kind -eq 'nsis') {
         Start-Sleep -Seconds 2
     }
     if ($products.Count -ne 1) { Fail "$($products.Count) products share the UpgradeCode, expected 1" }
-    if ($installed -ne $MsiVersion) { Fail "the MSI product is at '$installed', expected $MsiVersion" }
+    if ($installed -ne $MsiVersion) {
+        Write-Output "related products: $($products -join ', ')"
+        Get-MsiEntries | ForEach-Object { Write-Output "entry $($_.PSPath): $($_.DisplayVersion)" }
+        Fail "the MSI product is at '$installed', expected $MsiVersion"
+    }
 }
 
 if ((Get-FileHash $settings).Hash -ne $settingsBefore) { Fail 'settings.json changed' }
