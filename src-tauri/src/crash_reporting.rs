@@ -33,6 +33,10 @@ const LAST_VERSION_KEY: &str = "last_seen_version";
 /// Settings key holding how many times the app has launched (with reporting on).
 const RUN_COUNT_KEY: &str = "run_count";
 
+/// Settings key holding the last startup condition sent to Sentry, as
+/// `<version>|<condition>` (see [`first_report_of`]).
+const REPORTED_CONDITION_KEY: &str = "reported_startup_condition";
+
 /// The running app version (`tauri.conf.json` is kept in sync with this at
 /// release time). `sentry::release_name!` also carries it, but the tags below let
 /// a report be sliced by *transition* — did this crash only start after an update.
@@ -281,6 +285,34 @@ pub fn record_launch(app: &tauri::AppHandle) {
     let _ = store.save();
 }
 
+/// Whether `condition`, a machine state that persists across launches (no usable
+/// GPU, say), is new for this install and release, recording it when it is. The
+/// next launch in the same state gets `false`, so it logs a warning instead of
+/// sending the same Sentry event on every start. A changed condition or a new
+/// release reports again. A store that can't be opened counts as new.
+pub fn first_report_of(app: &tauri::AppHandle, condition: &str) -> bool {
+    use tauri_plugin_store::StoreExt;
+    let Ok(store) = app.store(crate::settings::SETTINGS_STORE) else {
+        return true;
+    };
+    if already_reported(store.get(REPORTED_CONDITION_KEY).as_ref(), condition) {
+        return false;
+    }
+    store.set(REPORTED_CONDITION_KEY, serde_json::json!(condition_marker(condition)));
+    let _ = store.save();
+    true
+}
+
+/// Whether the stored marker says this release already reported `condition`.
+fn already_reported(stored: Option<&serde_json::Value>, condition: &str) -> bool {
+    stored.and_then(serde_json::Value::as_str) == Some(condition_marker(condition).as_str())
+}
+
+/// The stored form of a reported startup condition: release plus condition text.
+fn condition_marker(condition: &str) -> String {
+    format!("{APP_VERSION}|{condition}")
+}
+
 /// Whether the store permits crash reporting. Absent key, absent store, a
 /// non-bool value, or `true` all mean enabled (opt-out, fail-open) so a
 /// first-launch or corrupt-store crash still reports.
@@ -435,7 +467,7 @@ fn sweep_stale_reporter_sockets() {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_reporter_socket_name, reporting_enabled};
+    use super::{already_reported, condition_marker, is_reporter_socket_name, reporting_enabled, APP_VERSION};
     use serde_json::json;
 
     #[test]
@@ -447,6 +479,19 @@ mod tests {
         assert!(!is_reporter_socket_name("orm-bench-cache.db"));
         assert!(!is_reporter_socket_name("settings.json"));
         assert!(!is_reporter_socket_name(""));
+    }
+
+    #[test]
+    fn a_startup_condition_reports_once_per_release() {
+        const NO_GPU: &str = "no working Vulkan GPU found";
+        assert!(!already_reported(None, NO_GPU), "first launch reports");
+        let stored = json!(condition_marker(NO_GPU));
+        assert_eq!(stored, json!(format!("{APP_VERSION}|{NO_GPU}")));
+        assert!(already_reported(Some(&stored), NO_GPU), "same state, same release");
+        assert!(!already_reported(Some(&stored), "Vulkan loader missing"), "a new condition reports");
+        let older = json!(format!("0.0.0|{NO_GPU}"));
+        assert!(!already_reported(Some(&older), NO_GPU), "a new release reports");
+        assert!(!already_reported(Some(&json!(7)), NO_GPU), "a malformed marker reports");
     }
 
     #[test]

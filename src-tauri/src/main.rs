@@ -447,8 +447,15 @@ fn main() {
                     app.manage(h);
                 }
                 Err(e) => {
-                    tracing::error!("ORM tiles failed: {e}");
-                    orm_availability.set_disabled(e.to_string());
+                    let reason = e.to_string();
+                    // A machine without a usable GPU stays that way between launches,
+                    // so it reaches Sentry once per release, not on every start.
+                    if crash_reporting::first_report_of(app.handle(), &reason) {
+                        tracing::error!("ORM tiles failed: {reason}");
+                    } else {
+                        tracing::warn!("ORM tiles failed (already reported for this release): {reason}");
+                    }
+                    orm_availability.set_disabled(reason);
                 }
             }
             app.manage(orm_availability);
