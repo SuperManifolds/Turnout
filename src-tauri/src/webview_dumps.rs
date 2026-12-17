@@ -448,9 +448,8 @@ mod tests {
     #[test]
     fn scan_of_missing_dir_is_empty() {
         let dir = TempDir::new("missing");
-        assert!(scan_dir(&dir.path().join("Crashpad"))
-            .expect("scan")
-            .is_empty());
+        let dumps = scan_dir(&dir.path().join("Crashpad")).expect("scan");
+        assert_eq!(names(&dumps), [] as [&str; 0]);
     }
 
     #[test]
