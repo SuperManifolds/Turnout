@@ -3798,7 +3798,7 @@ dependencies = [
 [[package]]
 name = "maplibre_native"
 version = "0.8.4"
-source = "git+https://github.com/SuperManifolds/maplibre-native-rs?rev=7540980#7540980454dd9d90b36da3f6f0744f6aea6f8653"
+source = "git+https://github.com/SuperManifolds/maplibre-native-rs?rev=b3f8847#b3f88473a7461bebafdd6899b7752dce9a94dd3c"
 dependencies = [
  "cmake",
  "cxx",
