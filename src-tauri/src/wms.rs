@@ -81,7 +81,7 @@ fn parse_capabilities(xml: &str) -> Result<Vec<WmsLayerInfo>, String> {
             Ok(Event::Start(ref e)) => {
                 let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if tag == "Layer" {
-                    let inherited = layer_depth.last().map(|f| f.crs.clone()).unwrap_or_default();
+                    let inherited = layer_depth.last().map_or_default(|f| f.crs.clone());
                     layer_depth.push(LayerFrame { name: None, title: None, crs: inherited });
                 }
                 path.push(tag);
