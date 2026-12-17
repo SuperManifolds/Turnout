@@ -42,9 +42,11 @@ function Get-MsiProducts {
     return @($installer.RelatedProducts($UpgradeCode))
 }
 
+# ProductInfo is a parameterized COM property, which PowerShell can only read
+# through InvokeMember.
 function Get-MsiVersion([string] $ProductCode) {
     $installer = New-Object -ComObject WindowsInstaller.Installer
-    return $installer.ProductInfo($ProductCode, 'VersionString')
+    return $installer.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $installer, @($ProductCode, 'VersionString'))
 }
 
 Write-Output "::group::install v0.8.0"
