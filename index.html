@@ -4,9 +4,12 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Turnout</title>
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-    <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
-    <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+    <!-- MapLibre GL 4.7.1 and Font Awesome Free 6.5.1 ship with the app so the map
+         and icons load without network access. -->
+    <link data-trunk rel="copy-dir" href="static/vendor" />
+    <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css">
+    <script src="vendor/maplibre-gl/maplibre-gl.js"></script>
+    <link href="vendor/maplibre-gl/maplibre-gl.css" rel="stylesheet" />
     <link data-trunk rel="copy-file" href="static/map_bridge.js" />
     <script src="map_bridge.js"></script>
     <!-- Vendored @sentry/wasm must load before sentry_bridge.js (which uses
