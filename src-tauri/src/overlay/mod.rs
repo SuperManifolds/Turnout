@@ -16,10 +16,18 @@ use crate::wmts;
 
 mod persist;
 
-use persist::{allocate_group_ids, load_saved, restore_layer, save_groups, AppleCreds};
+use persist::{
+    AppleCreds, HeldEntry, StoredGroup, StoredOverlays, load_saved, plan_group_ids, restore_layers,
+    save_groups,
+};
 
 pub struct OverlayState {
     groups: Mutex<Vec<TileGroup>>,
+    /// Stored groups this session doesn't serve (entries it can't read, groups
+    /// whose port was taken), written back unchanged where they were.
+    held_groups: Mutex<Vec<HeldEntry>>,
+    /// The id the next new group gets. Only ever grows, and is saved with the
+    /// groups, so an id (and its port) is never handed out twice.
     next_group_id: Mutex<u32>,
 }
 
@@ -27,6 +35,8 @@ struct TileGroup {
     id: u32,
     name: String,
     handle: tile_server::ServerHandle,
+    /// Stored layers this build can't read, written back unchanged where they were.
+    held_layers: Vec<HeldEntry>,
 }
 
 
@@ -63,15 +73,56 @@ impl OverlayState {
     pub fn new() -> Self {
         Self {
             groups: Mutex::new(Vec::new()),
+            held_groups: Mutex::new(Vec::new()),
             next_group_id: Mutex::new(0),
         }
     }
 
-    fn next_group_id(&self) -> u32 {
-        let mut id = self.next_group_id.lock().unpoison();
-        let val = *id;
-        *id += 1;
-        val
+    /// A new group's id and port: the next id at or above the high-water mark
+    /// that has a port, or `None` once the port range is used up.
+    fn allocate_group(&self) -> Option<(u32, u16)> {
+        let mut next = self.next_group_id.lock().unpoison();
+        while *next <= MAX_GROUP_ID {
+            let id = *next;
+            *next += 1;
+            if let Some(port) = port_for_id(id) {
+                return Some((id, port));
+            }
+        }
+        None
+    }
+
+    /// Stops every group and forgets the held entries, before a restore.
+    fn clear(&self) {
+        for g in self.groups.lock().unpoison().drain(..) {
+            let _ = g.handle.shutdown_tx.send(true);
+        }
+        self.held_groups.lock().unpoison().clear();
+    }
+
+    /// Keeps a stored group entry this session doesn't serve, to write it back.
+    fn hold_group(&self, index: usize, raw: serde_json::Value) {
+        self.held_groups
+            .lock()
+            .unpoison()
+            .push(HeldEntry::new(index, raw));
+    }
+
+    /// Serves a restored group from `handle`, with its layers rebuilt.
+    fn add_restored(
+        &self,
+        id: u32,
+        group: persist::SavedGroup,
+        handle: tile_server::ServerHandle,
+        apple: &AppleCreds,
+    ) {
+        restore_layers(&handle, &group, apple);
+        self.groups.lock().unpoison().push(TileGroup {
+            id,
+            name: group.name,
+            handle,
+            held_layers: group.held_layers,
+        });
     }
 }
 
@@ -80,14 +131,32 @@ const RESERVED_PORTS: [u16; 2] = [orm_tiles::PREFERRED_PORT, cartometro::PREFERR
 /// A group whose port would be a reserved one serves this far above it instead,
 /// so the ORM overlay keeps the port its saved NIMBY Rails URL points at.
 const RELOCATED_PORT_OFFSET: u16 = 1000;
+/// The largest group id with a port in range.
+const MAX_GROUP_ID: u32 = (u16::MAX - tile_server::PREFERRED_PORT) as u32;
 
-fn port_for_id(id: u32) -> u16 {
-    let port = tile_server::PREFERRED_PORT.saturating_add(id as u16);
+/// The port group `id` serves on: `PREFERRED_PORT + id`, moved up by
+/// [`RELOCATED_PORT_OFFSET`] when that is a reserved port. `None` when the id has
+/// no port: past the top of the port range, or on the port a relocated group
+/// moved to, which stays that group's.
+fn port_for_id(id: u32) -> Option<u16> {
+    let port = u16::try_from(id)
+        .ok()?
+        .checked_add(tile_server::PREFERRED_PORT)?;
     if RESERVED_PORTS.contains(&port) {
-        port.saturating_add(RELOCATED_PORT_OFFSET)
-    } else {
-        port
+        return port.checked_add(RELOCATED_PORT_OFFSET);
     }
+    if RESERVED_PORTS
+        .iter()
+        .any(|&reserved| reserved.checked_add(RELOCATED_PORT_OFFSET) == Some(port))
+    {
+        return None;
+    }
+    Some(port)
+}
+
+/// The error a new group gets once every id with a port has been handed out.
+fn no_group_port() -> CommandError {
+    CommandError::Server("No free tile-server port is left for a new group".into())
 }
 
 
@@ -106,15 +175,19 @@ pub async fn pick_kmz_file(app: tauri::AppHandle) -> Option<String> {
 #[tauri::command]
 pub async fn create_group(app: tauri::AppHandle, name: String) -> CommandResult<OverlayStatus> {
     let state = app.state::<OverlayState>();
-    let group_id = state.next_group_id();
-    let port = port_for_id(group_id);
+    let (group_id, port) = state.allocate_group().ok_or_else(no_group_port)?;
 
     let handle = tile_server::start(port)
         .await
         .map_err(|e| CommandError::Server(format!("Failed to start tile server: {e}")))?;
 
     let mut groups = state.groups.lock().unpoison();
-    groups.push(TileGroup { id: group_id, name, handle });
+    groups.push(TileGroup {
+        id: group_id,
+        name,
+        handle,
+        held_layers: Vec::new(),
+    });
     let status = build_status(&groups);
     drop(groups);
     save_groups(&app);
@@ -350,7 +423,7 @@ pub fn remove_overlay(app: tauri::AppHandle, group_id: u32, layer_id: u32) -> Ov
     let mut groups = state.groups.lock().unpoison();
     if let Some(group) = groups.iter().find(|g| g.id == group_id) {
         group.handle.remove_layer(layer_id);
-        if group.handle.layer_count() == 0 {
+        if group.handle.layer_count() == 0 && group.held_layers.is_empty() {
             let idx = groups.iter().position(|g| g.id == group_id).expect("just found");
             let removed = groups.remove(idx);
             let _ = removed.handle.shutdown_tx.send(true);
@@ -494,60 +567,79 @@ pub fn get_overlay_status(app: tauri::AppHandle) -> OverlayStatus {
 #[tauri::command]
 pub async fn restore_overlays(app: tauri::AppHandle) -> OverlayStatus {
     let state = app.state::<OverlayState>();
-
-    {
-        let mut groups = state.groups.lock().unpoison();
-        for g in groups.drain(..) {
-            let _ = g.handle.shutdown_tx.send(true);
-        }
-    }
-
-    let saved = load_saved(&app);
-    if saved.is_empty() {
-        return OverlayStatus { groups: Vec::new() };
-    }
-
-    let ids = allocate_group_ids(&saved.iter().map(|g| g.id).collect::<Vec<_>>());
-
-    // Reserve ids above every restored one BEFORE binding any server, so a
-    // concurrent `add_overlay`/`create_group` during the awaits below cannot hand
-    // out a colliding id — and therefore a colliding port — for a new group.
-    if let Some(max_id) = ids.iter().max() {
-        let mut next = state.next_group_id.lock().unpoison();
-        *next = (*next).max(max_id + 1);
-    }
-
+    let stored = load_saved(&app);
     let settings = settings::load(&app);
     let apple = AppleCreds {
         access_key: settings.apple_access_key,
         map_version: settings.apple_map_version,
         sat_version: settings.apple_sat_version,
     };
-
-    for (saved_group, &group_id) in saved.iter().zip(&ids) {
-        let port = port_for_id(group_id);
-        let Ok(handle) = tile_server::start(port).await else { continue };
-
-        for layer in &saved_group.layers {
-            restore_layer(&handle, layer, &apple);
-        }
-        let mut groups = state.groups.lock().unpoison();
-        groups.push(TileGroup {
-            id: group_id,
-            name: saved_group.name.clone(),
-            handle,
-        });
-    }
+    restore_groups(&state, stored, &apple, tile_server::start).await;
 
     let groups = state.groups.lock().unpoison();
     build_status(&groups)
+}
+
+/// Replaces the live groups with the stored ones, starting each group's server
+/// with `start`. A group that can't be served (an entry this build can't read,
+/// an id without a port, a port that stays taken) is held and saved back
+/// unchanged, never dropped and never moved to another port.
+async fn restore_groups<F, Fut>(
+    state: &OverlayState,
+    stored: StoredOverlays,
+    apple: &AppleCreds,
+    start: F,
+) where
+    F: Fn(u16) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<tile_server::ServerHandle, crate::server_core::BindError>,
+        >,
+{
+    state.clear();
+    let (ids, next_id) = plan_group_ids(&stored);
+
+    // Reserve ids above every restored one BEFORE binding any server, so a
+    // concurrent `add_overlay`/`create_group` during the awaits below cannot hand
+    // out a colliding id — and therefore a colliding port — for a new group.
+    {
+        let mut next = state.next_group_id.lock().unpoison();
+        *next = (*next).max(next_id);
+    }
+
+    for (index, (entry, id)) in stored.groups.into_iter().zip(ids).enumerate() {
+        let group = match entry {
+            StoredGroup::Readable(group) => group,
+            StoredGroup::Unreadable(raw) => {
+                state.hold_group(index, raw);
+                continue;
+            }
+        };
+        let Some((id, port)) = id.and_then(|id| Some((id, port_for_id(id)?))) else {
+            tracing::error!(
+                "overlay group '{}' has no free id with a port; keeping it saved, unserved",
+                group.name
+            );
+            state.hold_group(index, group.raw);
+            continue;
+        };
+        match start(port).await {
+            Ok(handle) => state.add_restored(id, group, handle, apple),
+            Err(e) => {
+                tracing::warn!(
+                    "overlay group '{}' (id {id}) isn't served this session ({e}); keeping it saved",
+                    group.name
+                );
+                state.hold_group(index, group.raw);
+            }
+        }
+    }
 }
 
 // --- Helpers ---
 
 async fn ensure_group_exists(
     state: &OverlayState,
-    _app: &tauri::AppHandle,
+    app: &tauri::AppHandle,
     group_id: Option<u32>,
 ) -> CommandResult<()> {
     let has_target = {
@@ -562,15 +654,18 @@ async fn ensure_group_exists(
         return Ok(());
     }
 
-    let gid = state.next_group_id();
-    let port = port_for_id(gid);
+    let (gid, port) = state.allocate_group().ok_or_else(no_group_port)?;
 
     let handle = tile_server::start(port)
         .await
         .map_err(|e| CommandError::Server(format!("Failed to start tile server: {e}")))?;
     let mut groups = state.groups.lock().unpoison();
     if group_id.is_none() && groups.is_empty() || group_id.is_some() && !groups.iter().any(|g| g.id == group_id.expect("checked")) {
-        groups.push(TileGroup { id: gid, name: "Default".to_string(), handle });
+        groups.push(TileGroup { id: gid, name: "Default".to_string(), handle, held_layers: Vec::new() });
+        drop(groups);
+        // Save the new group and the advanced id mark right away, so its id is
+        // never handed out again even if the add that needed it fails.
+        save_groups(app);
     } else {
         let _ = handle.shutdown_tx.send(true);
     }
@@ -662,17 +757,173 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    use persist::tests::{block_on, fixture, restore_detached, restore_into, saved_store, stored};
+    use serde_json::json;
+
+    const NEXT_ID_KEY: &str = "overlay_next_group_id";
+
+    fn group_ports(state: &OverlayState) -> Vec<(u32, u16)> {
+        state
+            .groups
+            .lock()
+            .unpoison()
+            .iter()
+            .map(|g| (g.id, g.handle.port))
+            .collect()
+    }
+
+    fn add_detached_group(state: &OverlayState) -> u32 {
+        let (id, port) = state.allocate_group().expect("a free id");
+        let group = TileGroup {
+            id,
+            name: "New".into(),
+            handle: tile_server::detached(port),
+            held_layers: Vec::new(),
+        };
+        state.groups.lock().unpoison().push(group);
+        id
+    }
+
+    fn remove_detached_group(state: &OverlayState, id: u32) {
+        state.groups.lock().unpoison().retain(|g| g.id != id);
+    }
+
     #[test]
     fn group_ports_avoid_the_fixed_servers() {
-        let ports: Vec<u16> = (0..u32::from(RELOCATED_PORT_OFFSET)).map(port_for_id).collect();
+        let ports: Vec<u16> = (0..=MAX_GROUP_ID).filter_map(port_for_id).collect();
         assert!(ports.iter().all(|p| !RESERVED_PORTS.contains(p)));
         assert_eq!(ports.iter().collect::<HashSet<_>>().len(), ports.len(), "every group gets its own port");
     }
 
     #[test]
     fn only_clashing_groups_move() {
-        assert_eq!(port_for_id(0), 17853);
-        assert_eq!(port_for_id(1), 18854, "17854 is the ORM overlay's port");
-        assert_eq!(port_for_id(2), 17855);
+        assert_eq!(port_for_id(0), Some(17853));
+        assert_eq!(
+            port_for_id(1),
+            Some(18854),
+            "17854 is the ORM overlay's port"
+        );
+        assert_eq!(port_for_id(2), Some(17855));
+        assert_eq!(port_for_id(119), Some(18972), "17972 is CartoMetro's port");
+    }
+
+    #[test]
+    fn the_relocated_ports_stay_with_groups_1_and_119() {
+        assert_eq!(port_for_id(1001), None, "18854 is group 1's");
+        assert_eq!(port_for_id(1119), None, "18972 is group 119's");
+        assert_eq!(port_for_id(MAX_GROUP_ID), Some(u16::MAX));
+        assert_eq!(port_for_id(MAX_GROUP_ID + 1), None);
+    }
+
+    #[test]
+    fn fixture_groups_1_and_119_serve_on_their_relocated_ports() {
+        let state = restore_detached(stored(&fixture()));
+        assert_eq!(
+            group_ports(&state),
+            vec![(0, 17853), (1, 18854), (2, 17855), (119, 18972), (5, 17858)]
+        );
+        let status = build_status(&state.groups.lock().unpoison());
+        let urls: Vec<&str> = status
+            .groups
+            .iter()
+            .map(|g| g.tilejson_url.as_str())
+            .collect();
+        assert_eq!(urls[1], "http://127.0.0.1:18854/tilejson.json");
+        assert_eq!(urls[3], "http://127.0.0.1:18972/tilejson.json");
+        assert_eq!(
+            status.groups[3].tile_url,
+            "http://127.0.0.1:18972/{z}/{x}/{y}"
+        );
+    }
+
+    #[test]
+    fn a_new_group_skips_the_ports_relocated_groups_use() {
+        let state = OverlayState::new();
+        *state.next_group_id.lock().unpoison() = 1001;
+        assert_eq!(state.allocate_group(), Some((1002, 18855)));
+        *state.next_group_id.lock().unpoison() = MAX_GROUP_ID + 1;
+        assert_eq!(state.allocate_group(), None, "no port left");
+    }
+
+    #[test]
+    fn the_id_mark_survives_restarts_so_a_deleted_groups_port_is_never_reused() {
+        // Session 1 opens a v0.8.0 store, adds a group, then deletes it and 119.
+        let store = fixture();
+        let state = restore_detached(stored(&store));
+        assert_eq!(add_detached_group(&state), 120);
+        remove_detached_group(&state, 120);
+        remove_detached_group(&state, 119);
+        let store = saved_store(&state, store);
+        assert_eq!(store[NEXT_ID_KEY], json!(121));
+
+        // Session 2: the newest surviving group is 5, but ids continue above 120.
+        let state = restore_detached(stored(&store));
+        assert_eq!(group_ports(&state).iter().map(|(id, _)| *id).max(), Some(5));
+        assert_eq!(add_detached_group(&state), 121);
+        let store = saved_store(&state, store);
+
+        // Session 3, after deleting everything: still no reuse.
+        let state = restore_detached(stored(&store));
+        for (id, _) in group_ports(&state) {
+            remove_detached_group(&state, id);
+        }
+        let store = saved_store(&state, store);
+        assert_eq!(store["overlay_groups"].as_array().map(Vec::len), Some(0));
+        let state = restore_detached(stored(&store));
+        assert_eq!(state.allocate_group(), Some((122, 17975)));
+    }
+
+    #[test]
+    fn a_group_whose_port_is_held_stays_saved_and_never_moves() {
+        let store = fixture();
+        let state = OverlayState::new();
+        restore_into(&state, stored(&store), |port| async move {
+            if port == 18854 {
+                let source = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+                return Err(crate::server_core::BindError { port, source });
+            }
+            Ok(tile_server::detached(port))
+        });
+        assert_eq!(
+            group_ports(&state),
+            vec![(0, 17853), (2, 17855), (119, 18972), (5, 17858)],
+            "group 1 isn't served anywhere else"
+        );
+
+        let saved = saved_store(&state, store.clone());
+        assert_eq!(
+            saved["overlay_groups"][1], store["overlay_groups"][1],
+            "group 1 is saved back unchanged, in place"
+        );
+        assert_eq!(saved["overlay_groups"].as_array().map(Vec::len), Some(5));
+        assert_eq!(
+            state.allocate_group().map(|(id, _)| id),
+            Some(120),
+            "its id stays taken"
+        );
+    }
+
+    #[test]
+    fn a_held_group_port_fails_loudly() {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+        let port = holder.local_addr().expect("local addr").port();
+        let error = block_on(tile_server::start(port))
+            .err()
+            .expect("a held port fails");
+        assert_eq!(error.port, port);
+        assert!(error.to_string().contains(&port.to_string()), "{error}");
+        drop(holder);
+    }
+
+    #[test]
+    fn a_group_with_only_unreadable_layers_keeps_them() {
+        let store = json!({ "overlay_groups": [{"id": 4, "name": "Newer", "layers": [{"kind": "pmTiles", "name": "Rail"}]}] });
+        let store = store.as_object().cloned().expect("object");
+        let state = restore_detached(stored(&store));
+        assert_eq!(group_ports(&state), vec![(4, 17857)]);
+        assert_eq!(
+            saved_store(&state, store.clone())["overlay_groups"],
+            store["overlay_groups"]
+        );
     }
 }

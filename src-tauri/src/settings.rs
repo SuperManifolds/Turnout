@@ -26,16 +26,32 @@ const ORM_THEME_OPTION: &str = "theme";
 /// before the Tauri store plugin is initialised.
 const APP_IDENTIFIER: &str = "io.sorlie.turnout";
 
+/// Where the Tauri store plugin keeps the settings store: the app data dir
+/// (`dirs::data_dir()/<identifier>`), so `~/.local/share` on Linux, Application
+/// Support on macOS and the roaming app data folder on Windows.
+fn store_path() -> Option<std::path::PathBuf> {
+    Some(
+        dirs_next::data_dir()?
+            .join(APP_IDENTIFIER)
+            .join(SETTINGS_STORE),
+    )
+}
+
 /// Read the raw settings store JSON straight off disk, for startup code that runs
 /// before the Tauri store plugin exists (crash reporting, GPU selection). `None`
 /// when the store is absent (fresh install); logs a warning and returns `None`
 /// when it is present but unreadable/corrupt, so callers fall back to defaults.
 pub(crate) fn read_store_from_disk() -> Option<serde_json::Value> {
-    let path = dirs_next::config_dir()?.join(APP_IDENTIFIER).join(SETTINGS_STORE);
+    read_store_at(&store_path()?)
+}
+
+fn read_store_at(path: &std::path::Path) -> Option<serde_json::Value> {
     if !path.exists() {
         return None;
     }
-    let parsed = std::fs::read(&path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let parsed = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     if parsed.is_none() {
         tracing::warn!("settings store at {} is unreadable; using defaults", path.display());
     }
@@ -45,7 +61,11 @@ pub(crate) fn read_store_from_disk() -> Option<serde_json::Value> {
 /// The persisted GPU-adapter preference, read directly off disk. Applied to
 /// `MLN_VULKAN_DEVICE_NAME` at the very start of `main`, before any threads spawn.
 pub(crate) fn stored_gpu_adapter() -> Option<String> {
-    read_store_from_disk()?
+    gpu_adapter_in(&read_store_from_disk()?)
+}
+
+fn gpu_adapter_in(store: &serde_json::Value) -> Option<String> {
+    store
         .get("gpu_adapter")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
@@ -370,6 +390,46 @@ mod tests {
         let saved = serde_json::json!({"theme": "dark", "tracks": "speed", "platforms": false});
         let options = migrate_orm_theme(saved.as_object().cloned().unwrap_or_default());
         assert_eq!(serde_json::Value::Object(options), serde_json::json!({"tracks": "speed", "platforms": false}));
+    }
+
+    fn fixture_path(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    #[test]
+    fn the_pre_init_reader_reads_the_file_the_store_plugin_writes() {
+        // The plugin keeps the store in the app data dir, which on Linux is not the
+        // config dir, so reading the config dir there would miss the user's choices.
+        assert_eq!(
+            store_path(),
+            dirs_next::data_dir().map(|dir| dir.join(APP_IDENTIFIER).join(SETTINGS_STORE))
+        );
+    }
+
+    #[test]
+    fn the_pre_init_reader_reads_a_v0_8_0_store() {
+        let store =
+            read_store_at(&fixture_path("settings-v0.8.0.json")).expect("the fixture reads");
+        assert_eq!(
+            gpu_adapter_in(&store).as_deref(),
+            Some("NVIDIA GeForce RTX 4070")
+        );
+        assert_eq!(
+            store.get("crash_reporting"),
+            Some(&serde_json::json!(false))
+        );
+    }
+
+    #[test]
+    fn the_pre_init_reader_reads_no_store_as_none() {
+        assert!(read_store_at(&fixture_path("no-such-store.json")).is_none());
+        assert_eq!(
+            gpu_adapter_in(&serde_json::json!({"gpu_adapter": ""})),
+            None,
+            "empty means automatic"
+        );
     }
 
     #[test]

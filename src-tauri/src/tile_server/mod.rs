@@ -13,7 +13,6 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use lru::LruCache;
 use tiny_skia::Pixmap;
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tower_http::cors::CorsLayer;
 use turnout_core::kml::OverlayData;
@@ -34,7 +33,7 @@ const REMOTE_CACHE_CAPACITY: usize = 2048;
 /// distinct `MBTiles` layers are added. Evicting closes the connection once unused.
 const MBTILES_CONN_CACHE: usize = 16;
 pub const PREFERRED_PORT: u16 = 17853;
-const MAX_ZOOM: u8 = 22;
+pub(crate) const MAX_ZOOM: u8 = 22;
 const HTTP_TIMEOUT_SECS: u64 = 15;
 /// Substring unique to Apple's satellite tile host, used to tell a satellite Apple
 /// layer from a standard-map one when a layer is added.
@@ -84,6 +83,15 @@ pub enum SourceDef {
 }
 
 impl SourceDef {
+    /// The definition of a file layer of `kind` (`Shp`, `GeoJson`, else KMZ).
+    pub fn file(kind: LayerKind, path: Option<String>) -> Self {
+        match kind {
+            LayerKind::Shp => SourceDef::Shp { path },
+            LayerKind::GeoJson => SourceDef::GeoJson { path },
+            _ => SourceDef::Kmz { path },
+        }
+    }
+
     pub fn kind(&self) -> LayerKind {
         match self {
             SourceDef::Kmz { .. } => LayerKind::Kmz,
@@ -169,11 +177,7 @@ impl ServerHandle {
         let name = data.name.clone().unwrap_or_else(|| "Overlay".to_string());
         let images = decode_images(&data);
         let id = self.next_id();
-        let source = match kind {
-            LayerKind::Shp => SourceDef::Shp { path },
-            LayerKind::GeoJson => SourceDef::GeoJson { path },
-            _ => SourceDef::Kmz { path },
-        };
+        let source = SourceDef::file(kind, path);
         self.state.runtime.write().unpoison().insert(id, RuntimeData::File { data, images });
         self.push_layer(Layer { id, name, bbox, visible: true, opacity: 1.0, source });
         Some(id)
@@ -241,6 +245,24 @@ impl ServerHandle {
             source: SourceDef::MbTiles { path, max_zoom },
         });
         Ok(id)
+    }
+
+    /// Adds a saved layer whose source couldn't be restored (a missing file, an
+    /// `MBTiles` that won't open), marked as a problem. It draws nothing, keeps
+    /// its place, name and settings, and is saved back like any other layer, so
+    /// the user can fix or remove it instead of losing it.
+    pub fn add_unavailable_layer(&self, source: SourceDef, display_name: String) -> u32 {
+        let id = self.next_id();
+        self.push_layer(Layer {
+            id,
+            name: display_name,
+            bbox: WEB_MERCATOR_EXTENT,
+            visible: true,
+            opacity: 1.0,
+            source,
+        });
+        self.state.error_layers.lock().unpoison().insert(id);
+        id
     }
 
     /// Append a layer and invalidate the render cache.
@@ -383,18 +405,42 @@ impl ServerHandle {
     }
 }
 
-pub async fn start(port_hint: u16) -> Result<ServerHandle, Box<dyn std::error::Error + Send + Sync>> {
-    let listener = if port_hint > 0 {
-        match TcpListener::bind(format!("127.0.0.1:{port_hint}")).await {
-            Ok(l) => l,
-            Err(_) => TcpListener::bind("127.0.0.1:0").await?,
-        }
-    } else {
-        TcpListener::bind("127.0.0.1:0").await?
-    };
-    let port = listener.local_addr()?.port();
+/// Starts a group server on its fixed `port`. A port that stays taken fails with
+/// the reason (see [`server_core::bind_with_retry`]); the server never moves to
+/// another port, since NIMBY Rails saved its URLs with this one.
+pub async fn start(port: u16) -> Result<ServerHandle, server_core::BindError> {
+    let listener = server_core::bind_with_retry(port).await?;
+    let state = new_state(port);
 
-    let state = Arc::new(TileState {
+    let app = Router::new()
+        .route("/tilejson.json", get(serve_tilejson))
+        .route("/{z}/{x}/{y}", get(serve_tile))
+        .layer(CorsLayer::permissive())
+        .with_state(Arc::clone(&state));
+
+    let shutdown_tx = server_core::spawn_with_shutdown(listener, app);
+
+    Ok(ServerHandle {
+        port,
+        state,
+        shutdown_tx,
+    })
+}
+
+/// A handle with layer state and no listener, for tests of the layer and
+/// persistence logic that must not bind ports.
+#[cfg(test)]
+pub(crate) fn detached(port: u16) -> ServerHandle {
+    let (shutdown_tx, _) = watch::channel(false);
+    ServerHandle {
+        port,
+        state: new_state(port),
+        shutdown_tx,
+    }
+}
+
+fn new_state(port: u16) -> Arc<TileState> {
+    Arc::new(TileState {
         layers: RwLock::new(Vec::new()),
         runtime: RwLock::new(HashMap::new()),
         render_cache: server_core::TileCache::new(RENDER_CACHE_CAPACITY, 1),
@@ -409,17 +455,7 @@ pub async fn start(port_hint: u16) -> Result<ServerHandle, Box<dyn std::error::E
             .build()
             .unwrap_or_default(),
         mbtiles_conns: server_core::lru_cache(MBTILES_CONN_CACHE),
-    });
-
-    let app = Router::new()
-        .route("/tilejson.json", get(serve_tilejson))
-        .route("/{z}/{x}/{y}", get(serve_tile))
-        .layer(CorsLayer::permissive())
-        .with_state(Arc::clone(&state));
-
-    let shutdown_tx = server_core::spawn_with_shutdown(listener, app);
-
-    Ok(ServerHandle { port, state, shutdown_tx })
+    })
 }
 
 fn decode_images(data: &OverlayData) -> Vec<DecodedImage> {
