@@ -217,8 +217,7 @@ pub async fn download_orm_offline(
             let orm_base = orm_base.clone();
             plans
                 .get(&z)
-                .map(Vec::as_slice)
-                .unwrap_or_default()
+                .map_or_default(Vec::as_slice)
                 .iter()
                 .enumerate()
                 .map(move |(gi, group)| (ti, gi, format!("{orm_base}/{group}/{z}/{x}/{y}")))

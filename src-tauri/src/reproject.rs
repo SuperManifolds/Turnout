@@ -284,7 +284,7 @@ mod tests {
             .filter(|(_, _, p)| p[0] > 200 && p[1] < 60)
             .map(|(x, y, _)| (x, y))
             .collect();
-        assert!(!red.is_empty());
+        assert_ne!(red, [] as [(u32, u32); 0]);
         let mid = f64::from(TILE_PX) / 2.0;
         assert!(red.iter().all(|&(x, y)| (f64::from(x) - mid).abs() < 6.0 && (f64::from(y) - mid).abs() < 6.0), "{red:?}");
     }

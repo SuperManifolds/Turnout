@@ -67,7 +67,7 @@ pub fn TileDownload(
 
     let resolved_url = move || {
         if let Some(idx) = selected_idx.get() {
-            sources.get().get(idx).map(|s| s.url.clone()).unwrap_or_default()
+            sources.get().get(idx).map_or_default(|s| s.url.clone())
         } else {
             custom_url.get()
         }
