@@ -1,0 +1,12 @@
+[package]
+name = "spike-soak"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace, outside the Turnout workspace members.
+[workspace]
+
+[dependencies]
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "x11"] }
+spike-probe = { path = "../probe" }

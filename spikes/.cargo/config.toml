@@ -1,0 +1,4 @@
+# Every spike shares one target directory, so gpui and its dependencies
+# compile once for all of them.
+[build]
+target-dir = "target"

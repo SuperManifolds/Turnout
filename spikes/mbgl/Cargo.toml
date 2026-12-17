@@ -1,0 +1,14 @@
+[package]
+name = "spike-mbgl"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace, outside the Turnout workspace members.
+[workspace]
+
+[dependencies]
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "x11"] }
+maplibre_native = { git = "https://github.com/SuperManifolds/maplibre-native-rs", rev = "7540980", features = ["json", "tokio"] }
+spike-probe = { path = "../probe" }
+turnout-core = { path = "../../core" }

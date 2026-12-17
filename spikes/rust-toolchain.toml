@@ -1,0 +1,5 @@
+# GPUI 0.3.0 needs Rust 1.100. The spike crates build with the toolchain the
+# plan pins for the rewrite (P0a), not the repo's current one.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
