@@ -40,6 +40,8 @@ struct Job<K> {
 /// One render worker as the watchdog sees it.
 pub(crate) struct WorkerSlot<K> {
     pub(crate) id: usize,
+    /// The worker's native thread id, where a hang dump can be taken of it.
+    thread: Option<u32>,
     job: Mutex<Option<Job<K>>>,
     abandoned: AtomicBool,
 }
@@ -68,6 +70,8 @@ pub(crate) struct Hung<K> {
     pub(crate) worker: usize,
     pub(crate) key: K,
     pub(crate) elapsed: Duration,
+    /// The hung worker's native thread id (see [`RenderWatch::register`]).
+    pub(crate) thread: Option<u32>,
 }
 
 pub(crate) struct RenderWatch<K: Hash + Eq> {
@@ -91,9 +95,11 @@ impl<K: Clone + Hash + Eq> RenderWatch<K> {
         }
     }
 
+    /// Adds worker `id`. Called on the worker's own thread, whose native id it records.
     pub(crate) fn register(&self, id: usize) -> Arc<WorkerSlot<K>> {
         let slot = Arc::new(WorkerSlot {
             id,
+            thread: crate::hang_dump::current_thread_id(),
             job: Mutex::new(None),
             abandoned: AtomicBool::new(false),
         });
@@ -121,6 +127,7 @@ impl<K: Clone + Hash + Eq> RenderWatch<K> {
                 worker: slot.id,
                 key: job.key.clone(),
                 elapsed,
+                thread: slot.thread,
             });
             false
         });
@@ -163,6 +170,7 @@ mod tests {
         assert_eq!(hung.len(), 1);
         assert_eq!((hung[0].worker, hung[0].key), (3, KEY));
         assert!(hung[0].elapsed > HUNG_RENDER);
+        assert_eq!(hung[0].thread, crate::hang_dump::current_thread_id());
         assert!(slot.abandoned());
         assert!(
             watch.take_hung(later, 0).is_empty(),
@@ -182,7 +190,10 @@ mod tests {
         assert!(watch
             .take_hung(Instant::now() + HUNG_RENDER / 2, 0)
             .is_empty());
-        assert_eq!(watch.take_hung(Instant::now() + HUNG_RENDER * 2, 0).len(), 1);
+        assert_eq!(
+            watch.take_hung(Instant::now() + HUNG_RENDER * 2, 0).len(),
+            1
+        );
         assert!(!finished.abandoned());
     }
 

@@ -7,6 +7,7 @@ mod cartometro;
 mod crash_reporting;
 mod error;
 mod gpu;
+mod hang_dump;
 mod log_tail;
 mod orm_import;
 mod mbtiles;

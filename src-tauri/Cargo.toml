@@ -48,6 +48,10 @@ proj4rs = { version = "0.3.1", features = ["crs-definitions"] }
 # Read the Vulkan driver (ICD) and implicit-layer registry for crash diagnostics.
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
+# Minidump of the live process when an ORM render hangs (`hang_dump`), and the
+# native thread id of each render worker to name in it.
+minidump-writer = "0.12"
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

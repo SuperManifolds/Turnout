@@ -7907,6 +7907,7 @@ dependencies = [
  "image",
  "lru",
  "maplibre_native",
+ "minidump-writer",
  "notify",
  "proj4rs",
  "quick-xml 0.37.5",
@@ -7931,6 +7932,7 @@ dependencies = [
  "tracing-subscriber",
  "turnout-core",
  "wgpu",
+ "windows-sys 0.61.2",
  "winreg",
 ]
 

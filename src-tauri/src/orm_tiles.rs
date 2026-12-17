@@ -131,6 +131,8 @@ const WORKER_RESTART_DELAY_SECS: u64 = 1;
 /// rather than spinning forever (each restart burns a `WORKER_RESTART_DELAY_SECS`
 /// sleep + a re-render attempt); the renderer degrades to fewer workers.
 const MAX_WORKER_RESTARTS: u32 = 10;
+/// File name of the minidump attached to a hung render's Sentry event.
+const HANG_DUMP_FILENAME: &str = "orm-render-hang.dmp";
 const CACHE_CONTROL: &str = "public, max-age=3600";
 const OFFLINE_MBTILES_FILE: &str = "tiles.mbtiles";
 /// Number of independently locked PNG cache shards. Requests are spread across
@@ -781,16 +783,21 @@ fn run_watchdog(ctx: &Arc<WorkerCtx>) {
                 || "the replacement limit is reached, so the renderer runs a worker short".to_owned(),
                 |id| format!("starting worker {id}"),
             );
+            let fetches = crate::orm_net::fetch_stats();
             let message = format!(
-                "ORM render hung: worker {} tile '{style}' z{z} x={x} y={y} ran {}s; failing the tile, {action}",
+                "ORM render hung: worker {} tile '{style}' z{z} x={x} y={y} ran {}s; failing the tile, {action}; {}; session fetches {} total, {} slow, {} failed",
                 hung.worker,
-                hung.elapsed.as_secs()
+                hung.elapsed.as_secs(),
+                crate::orm_net::pending_fetches(),
+                fetches.total,
+                fetches.slow,
+                fetches.failed,
             );
             // One Sentry event per process; later hangs are breadcrumbs.
             if reported {
                 tracing::warn!("{message}");
             } else {
-                tracing::error!("{message}");
+                report_hang(&message, hung.thread);
                 reported = true;
             }
             if let Some(id) = replacement
@@ -800,6 +807,29 @@ fn run_watchdog(ctx: &Arc<WorkerCtx>) {
             }
         }
     }
+}
+
+/// Sends a hang to Sentry as an error, with a minidump of the hung worker's
+/// thread attached where `hang_dump` can take one, so Sentry shows its stack.
+fn report_hang(message: &str, thread: Option<u32>) {
+    use sentry::protocol::{Attachment, AttachmentType};
+
+    let Some(buffer) = crate::hang_dump::dump_thread(thread) else {
+        tracing::error!("{message}");
+        return;
+    };
+    sentry::with_scope(
+        |scope| {
+            scope.set_tag("hang_dump", "yes");
+            scope.add_attachment(Attachment {
+                buffer,
+                filename: HANG_DUMP_FILENAME.into(),
+                ty: Some(AttachmentType::Minidump),
+                ..Default::default()
+            });
+        },
+        || tracing::error!("{message}"),
+    );
 }
 
 async fn run_server(state: Arc<OrmTileState>, mut shutdown_rx: watch::Receiver<bool>) {

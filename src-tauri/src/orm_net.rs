@@ -9,8 +9,9 @@
 //! need the same vector tile trigger a single upstream request.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use maplibre_native::file_source::{
@@ -91,6 +92,77 @@ pub(crate) fn fetch_stats() -> FetchStats {
         slow: FETCHES.slow.load(Ordering::Relaxed),
         failed: FETCHES.failed.load(Ordering::Relaxed),
     }
+}
+
+/// Upstream fetches in progress this process, so a hung render report can say
+/// whether it was waiting on the network (mbgl fetches a tile's sources inside its
+/// render, and one fetch with its retries can outlast the hang threshold).
+static IN_FLIGHT: LazyLock<InFlight> = LazyLock::new(InFlight::default);
+
+/// Fetches in progress by id, each with its URL and when it started.
+#[derive(Default)]
+struct InFlight {
+    next_id: AtomicU64,
+    fetches: Mutex<HashMap<u64, (String, Instant)>>,
+}
+
+impl InFlight {
+    /// Registers a fetch of `url` until the returned guard drops, which covers a
+    /// fetch that completes, fails or is cancelled.
+    fn begin(&self, url: &str) -> InFlightGuard<'_> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.fetches.lock().unpoison().insert(id, (url.to_owned(), Instant::now()));
+        InFlightGuard { registry: self, id }
+    }
+
+    /// The fetches in progress at `now`: how many, and the oldest one's URL and age.
+    fn pending_at(&self, now: Instant) -> PendingFetches {
+        let fetches = self.fetches.lock().unpoison();
+        let oldest = fetches
+            .iter()
+            .min_by_key(|&(id, (_, started))| (*started, *id))
+            .map(|(_, (url, started))| (url.clone(), now.saturating_duration_since(*started)));
+        PendingFetches { count: fetches.len(), oldest }
+    }
+}
+
+/// Keeps one fetch in [`InFlight`] while it lives.
+struct InFlightGuard<'a> {
+    registry: &'a InFlight,
+    id: u64,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.fetches.lock().unpoison().remove(&self.id);
+    }
+}
+
+/// A snapshot of the upstream fetches in progress (see [`pending_fetches`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PendingFetches {
+    pub count: usize,
+    /// The longest-running fetch's URL and how long it has run.
+    pub oldest: Option<(String, Duration)>,
+}
+
+impl fmt::Display for PendingFetches {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.oldest {
+            Some((url, age)) => write!(
+                f,
+                "{} download(s) in flight, oldest running {}s: {url}",
+                self.count,
+                age.as_secs()
+            ),
+            None => f.write_str("no downloads in flight"),
+        }
+    }
+}
+
+/// The upstream fetches in progress right now.
+pub(crate) fn pending_fetches() -> PendingFetches {
+    IN_FLIGHT.pending_at(Instant::now())
 }
 
 fn record_fetch(elapsed: Duration, response: &MlnResponse) {
@@ -260,6 +332,7 @@ impl OrmNetworkSource {
     /// tile's composite sources fails the whole tile render — in Tile mode
     /// mbgl aborts the render, and the client shows a blank tile.
     async fn fetch(&self, request: &ResourceRequest) -> MlnResponse {
+        let _in_flight = IN_FLIGHT.begin(&request.url);
         let start = Instant::now();
         let response = self.fetch_with_retries(request).await;
         record_fetch(start.elapsed(), &response);
@@ -584,6 +657,46 @@ pub(crate) fn register(handle: tokio::runtime::Handle) -> Result<(), reqwest::Er
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TILE_URL: &str = "https://orm.sorlie.io/railway_signals/16/60294/39327";
+    const GLYPH_URL: &str = "https://orm.sorlie.io/font/NotoSans-Regular/0-255.pbf";
+
+    #[test]
+    fn a_fetch_is_in_flight_until_its_guard_drops() {
+        let registry = InFlight::default();
+        let guard = registry.begin(TILE_URL);
+        let pending = registry.pending_at(Instant::now());
+        assert_eq!(pending.count, 1);
+        assert_eq!(pending.oldest.map(|(url, _)| url).as_deref(), Some(TILE_URL));
+
+        drop(guard);
+        assert_eq!(registry.pending_at(Instant::now()), PendingFetches::default());
+    }
+
+    #[test]
+    fn the_oldest_fetch_is_reported_with_its_age() {
+        let registry = InFlight::default();
+        let first = registry.begin(TILE_URL);
+        let second = registry.begin(GLYPH_URL);
+        let later = Instant::now() + Duration::from_secs(90);
+
+        let pending = registry.pending_at(later);
+        assert_eq!(pending.count, 2);
+        let (url, age) = pending.oldest.clone().expect("an oldest fetch");
+        assert_eq!(url, TILE_URL);
+        assert!(age >= Duration::from_secs(90));
+        assert!(pending.to_string().starts_with("2 download(s) in flight, oldest running 9"));
+
+        drop(first);
+        let pending = registry.pending_at(later);
+        assert_eq!((pending.count, pending.oldest.map(|(url, _)| url).as_deref()), (1, Some(GLYPH_URL)));
+        drop(second);
+    }
+
+    #[test]
+    fn no_fetches_read_as_none_in_flight() {
+        assert_eq!(PendingFetches::default().to_string(), "no downloads in flight");
+    }
 
     #[test]
     fn revalidation_waits_only_for_a_fresh_cached_copy() {
