@@ -42,11 +42,13 @@ function Get-MsiProducts {
     return @($installer.RelatedProducts($UpgradeCode))
 }
 
-# ProductInfo is a parameterized COM property, which PowerShell can only read
-# through InvokeMember.
+# The DisplayVersion of an installed MSI product, from its uninstall entry
+# (per-machine install, so HKLM). Empty while the product isn't registered.
 function Get-MsiVersion([string] $ProductCode) {
-    $installer = New-Object -ComObject WindowsInstaller.Installer
-    return $installer.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $installer, @($ProductCode, 'VersionString'))
+    $key = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$ProductCode"
+    $entry = Get-ItemProperty -Path $key -ErrorAction SilentlyContinue
+    if ($null -eq $entry) { return '' }
+    return [string] $entry.DisplayVersion
 }
 
 Write-Output "::group::install v0.8.0"
@@ -112,10 +114,20 @@ if ($Kind -eq 'nsis') {
     if ($entry.DisplayVersion -ne $Version) { Fail "the uninstall entry says $($entry.DisplayVersion)" }
     if ($entry.MainBinaryName -ne 'turnout-tauri.exe') { Fail "MainBinaryName is $($entry.MainBinaryName)" }
 } else {
-    $products = Get-MsiProducts
+    # The Windows Installer service (session 0) can still be registering the
+    # product after the files land, so poll until one product is at the version.
+    $products = @()
+    $installed = ''
+    while ((Get-Date) -lt $deadline) {
+        $products = Get-MsiProducts
+        if ($products.Count -eq 1) {
+            $installed = Get-MsiVersion $products[0]
+            if ($installed -eq $MsiVersion) { break }
+        }
+        Start-Sleep -Seconds 2
+    }
     if ($products.Count -ne 1) { Fail "$($products.Count) products share the UpgradeCode, expected 1" }
-    $installed = Get-MsiVersion $products[0]
-    if ($installed -ne $MsiVersion) { Fail "the MSI product is at $installed, expected $MsiVersion" }
+    if ($installed -ne $MsiVersion) { Fail "the MSI product is at '$installed', expected $MsiVersion" }
 }
 
 if ((Get-FileHash $settings).Hash -ne $settingsBefore) { Fail 'settings.json changed' }
