@@ -421,7 +421,7 @@ mod tests {
         assert!(cities.len() >= 55, "expected the full catalog, got {}", cities.len());
         let london = cities.get("metro-tram-london").expect("london present");
         assert_eq!(london.prefix, "carto_metrolondon");
-        assert!(!london.zoom_sizes.is_empty());
+        assert_ne!(london.zoom_sizes, [] as [[u32; 2]; 0]);
     }
 
     #[test]

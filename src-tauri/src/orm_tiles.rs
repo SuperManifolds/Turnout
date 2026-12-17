@@ -1899,7 +1899,7 @@ mod tests {
             .flatten()
             .filter_map(serde_json::Value::as_str)
             .collect();
-        assert!(!tiles.is_empty());
+        assert_ne!(tiles, [] as [&str; 0]);
         assert!(tiles.iter().all(|t| t.starts_with("https://orm.sorlie.io/")), "{tiles:?}");
         assert!(!out.contains(crate::settings::STYLE_SOURCE_BASE));
     }
@@ -2180,7 +2180,7 @@ mod tests {
             .flatten()
             .filter_map(|layer| layer["metadata"].get(turnout_core::orm_style::VISIBLE_KEY))
             .collect();
-        assert!(!gates.is_empty());
+        assert_ne!(gates, [] as [&serde_json::Value; 0]);
         for (view, _) in STYLES.iter().chain(VIEWS) {
             let state = view_state(&shared, view);
             for gate in &gates {
