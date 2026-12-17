@@ -1,4 +1,4 @@
-use leptos::{wasm_bindgen, component, view, IntoView, create_signal, create_effect, SignalGet, SignalSet, SignalUpdate, spawn_local, store_value, web_sys, CollectView};
+use leptos::{wasm_bindgen, component, view, IntoView, create_signal, create_effect, SignalGet, SignalSet, SignalUpdate, spawn_local, store_value, web_sys, CollectView, ReadSignal, WriteSignal};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -88,6 +88,8 @@ const DEFAULT_ORM_BASE: &str = "https://orm.sorlie.io";
 
 /// Settings-window auto-fit geometry: fixed width, content-height padding, and a
 /// ceiling so a long panel scrolls rather than growing off-screen.
+/// Pause after the last keystroke in the ORM base field before checking the server.
+const ORM_BASE_CHECK_DELAY_MS: i32 = 800;
 const SETTINGS_WINDOW_WIDTH: f64 = 480.0;
 const SETTINGS_WINDOW_PADDING: f64 = 40.0;
 const SETTINGS_WINDOW_MAX_HEIGHT: f64 = 900.0;
@@ -170,6 +172,38 @@ fn fit_window_to_content() {
     });
 }
 
+/// Checks the ORM base field once typing pauses and reports why the address
+/// doesn't serve `OpenRailwayMap` tiles. A blank field (the default server) and a
+/// working server clear the report; a check overtaken by newer input is dropped.
+fn watch_orm_base(orm_base: ReadSignal<Option<String>>, set_problem: WriteSignal<Option<String>>) {
+    let timer = store_value::<Option<i32>>(None);
+    let generation = store_value(0u32);
+    create_effect(move |_| {
+        let url = orm_base.get();
+        generation.update_value(|g| *g += 1);
+        let current = generation.get_value();
+        let window = web_sys::window().expect("window");
+        if let Some(handle) = timer.get_value() {
+            window.clear_timeout_with_handle(handle);
+        }
+        set_problem.set(None);
+        let Some(url) = url else { return };
+        let cb = Closure::once(move || {
+            spawn_local(async move {
+                let result = crate::tauri::check_orm_base(&url).await;
+                if generation.get_value() == current {
+                    set_problem.set(result.err());
+                }
+            });
+        });
+        let handle = window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), ORM_BASE_CHECK_DELAY_MS)
+            .unwrap_or(0);
+        cb.forget();
+        timer.set_value(Some(handle));
+    });
+}
+
 #[component]
 pub fn AppSettings() -> impl IntoView {
     let (mods_dir, set_mods_dir) = create_signal::<Option<String>>(None);
@@ -183,6 +217,7 @@ pub fn AppSettings() -> impl IntoView {
     let (apple_sat_ver, set_apple_sat_ver) = create_signal::<Option<String>>(None);
     let (apple_auto, set_apple_auto) = create_signal(true);
     let (orm_base, set_orm_base) = create_signal::<Option<String>>(None);
+    let (orm_base_problem, set_orm_base_problem) = create_signal::<Option<String>>(None);
     let (gpu_adapter, set_gpu_adapter) = create_signal::<Option<String>>(None);
     let (crash_reports, set_crash_reports) = create_signal(true);
     let (orm_controls, set_orm_controls) = create_signal(default_orm_controls());
@@ -225,6 +260,8 @@ pub fn AppSettings() -> impl IntoView {
             set_app_version.set(crate::tauri::get_app_version().await);
         });
     });
+
+    watch_orm_base(orm_base, set_orm_base_problem);
 
     // Debounced auto-save whenever any setting changes
     let save_timer = store_value::<Option<i32>>(None);
@@ -433,6 +470,7 @@ pub fn AppSettings() -> impl IntoView {
                     {DEFAULT_ORM_BASE}
                     ". Set this to your own server if you self-host the OpenRailwayMap stack."
                 </p>
+                {move || orm_base_problem.get().map(|problem| view! { <p class="error">{problem}</p> })}
             </fieldset>
 
             <fieldset>

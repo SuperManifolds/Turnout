@@ -64,6 +64,15 @@ pub const STYLE_SOURCE_BASE: &str = "https://openrailwaymap.app";
 /// reset once to unset (see [`migrate_orm_base`]) so it follows the new default.
 const PREVIOUS_DEFAULT_ORM_BASE: &str = "https://openrailwaymap.app";
 
+/// Checks a candidate ORM base URL before the user relies on it. The error says
+/// why the address doesn't serve `OpenRailwayMap` tiles.
+#[tauri::command]
+pub async fn check_orm_base(url: String) -> CommandResult<()> {
+    crate::orm_net::probe_base(&resolve_orm_base(Some(&url)))
+        .await
+        .map_err(CommandError::Invalid)
+}
+
 /// Resolves the configured ORM base URL, falling back to [`DEFAULT_ORM_BASE`] and
 /// trimming a trailing slash so callers can append `/path` without doubling it.
 pub fn resolve_orm_base(base: Option<&str>) -> String {

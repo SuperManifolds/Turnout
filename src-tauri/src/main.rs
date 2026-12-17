@@ -504,6 +504,7 @@ fn main() {
             blueprint::open_blueprint_folder,
             settings::get_settings,
             settings::set_settings,
+            settings::check_orm_base,
             settings::pick_folder,
             settings::open_external_url,
             settings::replay_tutorial,

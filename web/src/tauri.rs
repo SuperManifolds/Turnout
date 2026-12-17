@@ -66,9 +66,12 @@ fn tauri_namespace_fn(namespace: &str, method: &str) -> Option<js_sys::Function>
     js_sys::Reflect::get(&ns, &method.into()).ok()?.dyn_into().ok()
 }
 
-/// Await a JS `Promise` returned by a Tauri call.
+/// Await a JS `Promise` returned by a Tauri call. A command error arrives as a
+/// string rejection and is returned as that text; other rejections are formatted.
 async fn await_promise(promise: JsValue) -> Result<JsValue, String> {
-    JsFuture::from(js_sys::Promise::from(promise)).await.map_err(|e| format!("{e:?}"))
+    JsFuture::from(js_sys::Promise::from(promise))
+        .await
+        .map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))
 }
 
 /// Register `callback` for each named Tauri event. The callback receives the
@@ -186,6 +189,13 @@ pub async fn get_orm_options() -> Result<JsValue, String> {
 
 pub async fn list_gpu_adapters() -> Result<JsValue, String> {
     invoke("list_gpu_adapters", &JsValue::NULL).await
+}
+
+/// Checks that `url` serves `OpenRailwayMap` tiles; the error says why it doesn't.
+pub async fn check_orm_base(url: &str) -> Result<(), String> {
+    let args = js_sys::Object::new();
+    set(&args, "url", url);
+    invoke_obj("check_orm_base", args).await.map(|_| ())
 }
 
 pub async fn set_settings(settings: &JsValue) -> Result<(), String> {
