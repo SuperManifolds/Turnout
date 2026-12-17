@@ -252,6 +252,58 @@ pub(crate) fn record_hung_render(view: &str, zoom: u8) {
         .capture();
 }
 
+/// A fetch (retries included) slower than this counts as slow in [`FetchStats`].
+const SLOW_FETCH: Duration = Duration::from_secs(1);
+
+/// Process-wide upstream fetch counts, so the render workers can tell slow tile
+/// downloads from slow rendering (mbgl fetches a tile's sources inside its render).
+static FETCHES: FetchCounters = FetchCounters {
+    total: AtomicU64::new(0),
+    slow: AtomicU64::new(0),
+    failed: AtomicU64::new(0),
+};
+
+struct FetchCounters {
+    total: AtomicU64,
+    slow: AtomicU64,
+    failed: AtomicU64,
+}
+
+/// A snapshot of the process-wide fetch counts (see [`fetch_stats`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FetchStats {
+    pub total: u64,
+    pub slow: u64,
+    pub failed: u64,
+}
+
+impl FetchStats {
+    /// Whether a fetch was slow or failed between `self` and the later `after`.
+    pub fn degraded_since(self, after: Self) -> bool {
+        after.slow > self.slow || after.failed > self.failed
+    }
+}
+
+/// The upstream fetch counts so far this process.
+pub(crate) fn fetch_stats() -> FetchStats {
+    FetchStats {
+        total: FETCHES.total.load(Ordering::Relaxed),
+        slow: FETCHES.slow.load(Ordering::Relaxed),
+        failed: FETCHES.failed.load(Ordering::Relaxed),
+    }
+}
+
+/// Counts one upstream fetch (retries included) in [`fetch_stats`].
+pub(crate) fn count_fetch(elapsed: Duration, failed: bool) {
+    FETCHES.total.fetch_add(1, Ordering::Relaxed);
+    if elapsed > SLOW_FETCH {
+        FETCHES.slow.fetch_add(1, Ordering::Relaxed);
+    }
+    if failed {
+        FETCHES.failed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// One upstream download, after its retries. `kind` is the resource type
 /// (tile, glyphs, sprite).
 pub(crate) fn record_fetch(kind: &'static str, elapsed: Duration, failed: bool) {
@@ -286,13 +338,10 @@ pub(crate) fn note_first_tile() {
     if FIRST_TILE.swap(true, Ordering::Relaxed) {
         return;
     }
-    metrics::distribution(
-        "app.first_tile",
-        crate::crash_reporting::uptime().as_secs_f64() * 1000.0,
-    )
-    .unit(Unit::Millisecond)
-    .attribute("render_device", render_device())
-    .capture();
+    metrics::distribution("app.first_tile", uptime().as_secs_f64() * 1000.0)
+        .unit(Unit::Millisecond)
+        .attribute("render_device", render_device())
+        .capture();
 }
 
 /// Counts a live mbgl renderer. Every renderer holds GPU memory, so the count
@@ -307,12 +356,12 @@ pub(crate) fn renderer_dropped() {
 
 /// Starts the thread that sends counters and gauges every [`REPORT_INTERVAL`].
 /// Call only with a Sentry client bound.
-pub(crate) fn spawn_reporter() {
+pub fn spawn_reporter() {
     let spawned = std::thread::Builder::new()
         .name("telemetry".into())
         .spawn(|| {
             let mut memory = crate::process_memory::Sampler::new();
-            let mut fetches = crate::orm_net::fetch_stats();
+            let mut fetches = fetch_stats();
             loop {
                 std::thread::sleep(REPORT_INTERVAL);
                 report_counters();
@@ -359,8 +408,8 @@ fn report_counters() {
     );
 }
 
-fn report_fetch_counts(before: crate::orm_net::FetchStats) -> crate::orm_net::FetchStats {
-    let now = crate::orm_net::fetch_stats();
+fn report_fetch_counts(before: FetchStats) -> FetchStats {
+    let now = fetch_stats();
     send_count("orm.fetches", now.total - before.total, None);
     send_count("orm.fetches.slow", now.slow - before.slow, None);
     send_count("orm.fetches.failed", now.failed - before.failed, None);
@@ -395,16 +444,16 @@ fn report_gauges(memory: &mut crate::process_memory::Sampler) {
 static APP_START: Mutex<Option<sentry::Transaction>> = Mutex::new(None);
 
 /// Opens the start-up trace, backdated to process start. Call after `sentry::init`.
-pub(crate) fn start_app_trace() {
+pub fn start_app_trace() {
     let ctx = sentry::TransactionContext::new("app start", OP_START);
     let started_at = SystemTime::now()
-        .checked_sub(crate::crash_reporting::uptime())
+        .checked_sub(uptime())
         .unwrap_or_else(SystemTime::now);
     *APP_START.lock().unpoison() = Some(sentry::start_transaction_with_timestamp(ctx, started_at));
 }
 
 /// Runs `f` as a child span of the start-up trace, when one is open.
-pub(crate) fn app_start_span<T>(op: &str, description: &str, f: impl FnOnce() -> T) -> T {
+pub fn app_start_span<T>(op: &str, description: &str, f: impl FnOnce() -> T) -> T {
     let span = APP_START
         .lock()
         .unpoison()
@@ -418,10 +467,50 @@ pub(crate) fn app_start_span<T>(op: &str, description: &str, f: impl FnOnce() ->
 }
 
 /// Sends the start-up trace.
-pub(crate) fn finish_app_trace() {
+pub fn finish_app_trace() {
     if let Some(transaction) = APP_START.lock().unpoison().take() {
         transaction.set_tag("render_device", render_device());
         transaction.set_status(SpanStatus::Ok);
         transaction.finish();
+    }
+}
+
+/// Process start, stamped by the first [`uptime`] call. Lets every event carry an
+/// `uptime_s` tag, which separates startup crashes (init,
+/// GPU, config) from steady-state ones (leaks, the tile pipeline).
+static START: OnceLock<Instant> = OnceLock::new();
+
+/// Time since process start. The first call stamps the start, so `main` calls it
+/// first thing.
+pub fn uptime() -> Duration {
+    START.get_or_init(Instant::now).elapsed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FetchStats;
+
+    #[test]
+    fn degraded_only_when_slow_or_failed_downloads_grew() {
+        let before = FetchStats {
+            total: 10,
+            slow: 1,
+            failed: 0,
+        };
+        assert!(!before.degraded_since(FetchStats {
+            total: 25,
+            slow: 1,
+            failed: 0
+        }));
+        assert!(before.degraded_since(FetchStats {
+            total: 11,
+            slow: 2,
+            failed: 0
+        }));
+        assert!(before.degraded_since(FetchStats {
+            total: 11,
+            slow: 1,
+            failed: 1
+        }));
     }
 }

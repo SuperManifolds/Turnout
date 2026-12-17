@@ -14,16 +14,14 @@
 //! and a background task re-runs the flow shortly before each token expires so tiles
 //! never fail on a stale key.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use tauri::{Emitter, Manager};
-use tauri_plugin_store::StoreExt;
 
 use crate::error::{CommandError, CommandResult};
-use crate::overlay::apply_apple_credentials;
-use crate::settings;
+use crate::overlay::{OverlayState, apply_apple_credentials};
+use crate::store::SettingsStore;
 
 const TOKEN_URL: &str = "https://duckduckgo.com/local.js?get_mk_token=1";
 const BOOTSTRAP_URL: &str =
@@ -50,9 +48,15 @@ const DEFAULT_TOKEN_LIFETIME_SECS: u64 = 1800;
 const DISABLED_POLL_INTERVAL: Duration = Duration::from_mins(5);
 /// Consecutive failures before the frontend is notified so the UI can surface it.
 const FAILURE_NOTIFY_THRESHOLD: u32 = 3;
-const SETTINGS_STORE: &str = "settings.json";
-const REFRESHED_EVENT: &str = "apple-token-refreshed";
-const FAILED_EVENT: &str = "apple-token-refresh-failed";
+
+/// What the refresher reports to the UI.
+pub enum AppleEvent {
+    /// Fresh credentials are applied and stored. Carries no access key, so the
+    /// credential never leaves the backend; the UI re-reads it from the store.
+    Refreshed,
+    /// Refreshing failed [`FAILURE_NOTIFY_THRESHOLD`] times or more in a row.
+    RefreshFailed(String),
+}
 
 /// Shared coordination state for the refresher. `lock` serializes credential
 /// application so a manual "Refresh now" and the background timer never write
@@ -63,31 +67,21 @@ pub struct AppleRefresh {
     wake: Arc<tokio::sync::Notify>,
 }
 
-/// Process-global handle to the refresher's wake, so code without access to the
-/// managed `AppleRefresh` state (the tile server's fetch path) can trigger an
-/// immediate refresh — e.g. when Apple returns 403 on an expired access key.
-static REFRESH_WAKE: OnceLock<Arc<tokio::sync::Notify>> = OnceLock::new();
-
 impl AppleRefresh {
+    #[must_use]
     pub fn new() -> Self {
         let wake = Arc::new(tokio::sync::Notify::new());
-        // Publish the wake globally; first construction wins (there is only one).
-        let _ = REFRESH_WAKE.set(Arc::clone(&wake));
+        // The group servers wake the refresher when Apple returns 403 on an
+        // expired access key. Coalesced (the loop wakes once); the first
+        // construction's hook wins (there is only one).
+        let on_rejected = Arc::clone(&wake);
+        crate::tile_server::on_auth_rejected(Arc::new(move || on_rejected.notify_one()));
         Self { lock: tokio::sync::Mutex::new(()), wake }
     }
 
     /// Wakes the refresh loop out of its sleep so it re-evaluates immediately.
     pub fn wake(&self) {
         self.wake.notify_one();
-    }
-}
-
-/// Ask the background refresher to fetch a fresh token now, from anywhere in the
-/// process. Coalesced (the loop wakes once) and a no-op before the refresher is
-/// constructed. Used by the tile server when Apple rejects a stale access key.
-pub fn request_refresh() {
-    if let Some(wake) = REFRESH_WAKE.get() {
-        wake.notify_one();
     }
 }
 
@@ -213,60 +207,66 @@ fn parse_query_value(url: &str, key: &str) -> Option<String> {
     })
 }
 
-/// Applies credentials to live overlays and persists them to the settings store so
-/// newly added Apple layers and the next launch pick them up, then signals the
-/// frontend to reload. The store is the single source of truth for auto-managed
-/// credentials (`set_settings` leaves the `apple_*` keys alone while auto-refresh
-/// is on), so this is the only writer and manual saves cannot clobber it.
-fn apply_and_persist(app: &tauri::AppHandle, creds: &AppleCredentials) -> CommandResult<()> {
-    apply_apple_credentials(
-        app,
-        &creds.access_key,
-        Some(&creds.map_version),
-        Some(&creds.sat_version),
-    );
-
-    let store = app.store(SETTINGS_STORE).map_err(|e| CommandError::Io(format!("open settings store: {e}")))?;
-    store.set("apple_access_key", serde_json::json!(creds.access_key));
-    store.set("apple_map_version", serde_json::json!(creds.map_version));
-    store.set("apple_sat_version", serde_json::json!(creds.sat_version));
-    store.save().map_err(|e| CommandError::Io(format!("save settings store: {e}")))?;
-
-    // Signal only — the payload carries no access key (the frontend re-reads it
-    // from the store), so the credential never crosses the IPC boundary.
-    let _ = app.emit(REFRESHED_EVENT, ());
-    Ok(())
+/// Everything the refresher works with: the coordination state, the live
+/// overlays it rewrites, the settings store it persists credentials to, whether
+/// auto-refresh is on, and where it reports.
+#[derive(Clone)]
+pub struct AppleRefresher {
+    pub refresh: Arc<AppleRefresh>,
+    pub overlays: Arc<OverlayState>,
+    pub store: Arc<dyn SettingsStore>,
+    /// The `apple_auto_refresh` setting, read on every loop iteration.
+    pub auto_refresh_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub emit: Arc<dyn Fn(AppleEvent) + Send + Sync>,
 }
 
-/// Fetches fresh credentials and applies them, serialized against any other
-/// in-flight refresh so the timer and a manual "Refresh now" never write at once.
-/// Returns the token lifetime for scheduling the next run.
-async fn refresh_once(app: &tauri::AppHandle) -> CommandResult<Duration> {
-    let state = app.state::<AppleRefresh>();
-    let _guard = state.lock.lock().await;
-    let creds = fetch_credentials().await?;
-    let lifetime = creds.expires_in;
-    apply_and_persist(app, &creds)?;
-    Ok(lifetime)
-}
+impl AppleRefresher {
+    /// Applies credentials to live overlays and persists them to the settings store so
+    /// newly added Apple layers and the next launch pick them up, then signals the
+    /// frontend to reload. The store is the single source of truth for auto-managed
+    /// credentials (`set_settings` leaves the `apple_*` keys alone while auto-refresh
+    /// is on), so this is the only writer and manual saves cannot clobber it.
+    fn apply_and_persist(&self, creds: &AppleCredentials) -> CommandResult<()> {
+        apply_apple_credentials(
+            &self.overlays,
+            &creds.access_key,
+            Some(&creds.map_version),
+            Some(&creds.sat_version),
+        );
 
-/// Fetches fresh credentials on demand (the "Refresh now" button).
-#[tauri::command]
-pub async fn refresh_apple_token(app: tauri::AppHandle) -> CommandResult<()> {
-    refresh_once(&app).await.map(|_| ())
-}
+        self.store.set("apple_access_key", serde_json::json!(creds.access_key));
+        self.store.set("apple_map_version", serde_json::json!(creds.map_version));
+        self.store.set("apple_sat_version", serde_json::json!(creds.sat_version));
+        self.store.save().map_err(|e| CommandError::Io(format!("save settings store: {e}")))?;
 
-/// Spawns the background refresher: fetch, apply, then sleep until just before the
-/// token expires and repeat. Consecutive failures back off exponentially and are
-/// surfaced to the frontend once past a threshold. The loop honors the
-/// `apple_auto_refresh` setting and can be woken early (e.g. when the setting is
-/// toggled back on) instead of waiting out its sleep.
-pub fn spawn_auto_refresh(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
+        // Signal only — the payload carries no access key (the frontend re-reads it
+        // from the store), so the credential never crosses the IPC boundary.
+        (self.emit)(AppleEvent::Refreshed);
+        Ok(())
+    }
+
+    /// Fetches fresh credentials and applies them, serialized against any other
+    /// in-flight refresh so the timer and a manual "Refresh now" never write at once.
+    /// Returns the token lifetime for scheduling the next run.
+    pub async fn refresh_once(&self) -> CommandResult<Duration> {
+        let _guard = self.refresh.lock.lock().await;
+        let creds = fetch_credentials().await?;
+        let lifetime = creds.expires_in;
+        self.apply_and_persist(&creds)?;
+        Ok(lifetime)
+    }
+
+    /// The background refresher, to spawn on the app's runtime: fetch, apply, then
+    /// sleep until just before the token expires and repeat. Consecutive failures
+    /// back off exponentially and are surfaced to the frontend once past a
+    /// threshold. The loop honors the `apple_auto_refresh` setting and can be woken
+    /// early (e.g. when the setting is toggled back on) instead of waiting out its
+    /// sleep.
+    pub async fn run(self) {
         let mut consecutive_failures: u32 = 0;
         loop {
-            let wait = if settings::load(&app).network.apple_auto_refresh {
-                match refresh_once(&app).await {
+            let wait = if (self.auto_refresh_enabled)() {
+                match self.refresh_once().await {
                     Ok(lifetime) => {
                         consecutive_failures = 0;
                         lifetime.saturating_sub(REFRESH_LEAD).max(MIN_REFRESH_INTERVAL)
@@ -275,7 +275,7 @@ pub fn spawn_auto_refresh(app: tauri::AppHandle) {
                         consecutive_failures += 1;
                         tracing::warn!("token refresh failed (attempt {consecutive_failures}): {e}");
                         if consecutive_failures >= FAILURE_NOTIFY_THRESHOLD {
-                            let _ = app.emit(FAILED_EVENT, e.to_string());
+                            (self.emit)(AppleEvent::RefreshFailed(e.to_string()));
                         }
                         backoff(consecutive_failures)
                     }
@@ -284,10 +284,9 @@ pub fn spawn_auto_refresh(app: tauri::AppHandle) {
                 DISABLED_POLL_INTERVAL
             };
 
-            let state = app.state::<AppleRefresh>();
-            let _ = tokio::time::timeout(wait, state.wake.notified()).await;
+            let _ = tokio::time::timeout(wait, self.refresh.wake.notified()).await;
         }
-    });
+    }
 }
 
 /// Exponential backoff for the Nth consecutive failure, capped.

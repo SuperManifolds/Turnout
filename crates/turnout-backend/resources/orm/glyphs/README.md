@@ -3,7 +3,7 @@
 SDF glyph PBFs for the ORM styles. OpenRailwayMap stopped serving glyph PBFs (it
 moved to client-side TTF `font-faces`), and maplibre-native needs SDF glyphs, so
 the styles load glyphs from `https://orm.sorlie.io/glyphs/{fontstack}/{range}.pbf`
-and `orm_net` answers each request (`src-tauri/src/orm_glyphs.rs`):
+and `orm_net` answers each request (`crates/turnout-backend/src/orm_glyphs.rs`):
 
 - a range in this directory is served from the app (`build.rs` embeds every file);
 - any other range (CJK ideographs, Hangul) is fetched from orm.sorlie.io and kept
@@ -38,7 +38,7 @@ included). fontnik is a dev-time tool, installed outside the repo:
 ```
 npm install --prefix /tmp/fontnik fontnik@0.7.7
 NODE_PATH=/tmp/fontnik/node_modules node scripts/build_orm_glyphs.mjs \
-  --bundled src-tauri/resources/orm/glyphs --server /tmp/orm-glyphs
+  --bundled crates/turnout-backend/resources/orm/glyphs --server /tmp/orm-glyphs
 ```
 
 Copy the server tree to `/opt/openrailwaymap/glyphs` on the orm.sorlie.io host,

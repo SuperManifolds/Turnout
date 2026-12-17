@@ -54,8 +54,8 @@ pub(crate) fn file_path() -> PathBuf {
         .join(ATTACHMENT_NAME)
 }
 
-/// The tail as one text blob, oldest line first.
-pub(crate) fn contents() -> String {
+/// The tail as one text blob, oldest line first, for the problem report form.
+pub fn contents() -> String {
     let lines = LINES.lock().unpoison();
     let mut out = String::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
     for line in lines.iter() {
@@ -65,14 +65,9 @@ pub(crate) fn contents() -> String {
     out
 }
 
-/// The tail, for the problem report form to attach.
-#[tauri::command]
-pub fn recent_log() -> String {
-    contents()
-}
-
 /// The tail as a Sentry attachment.
-pub(crate) fn attachment() -> sentry::protocol::Attachment {
+#[must_use]
+pub fn attachment() -> sentry::protocol::Attachment {
     sentry::protocol::Attachment {
         buffer: contents().into_bytes(),
         filename: ATTACHMENT_NAME.to_owned(),
@@ -160,7 +155,7 @@ impl Visit for LineVisitor {
 }
 
 /// Records every event the subscriber's filter lets through.
-pub(crate) struct LogTailLayer;
+pub struct LogTailLayer;
 
 impl<S: tracing::Subscriber> Layer<S> for LogTailLayer {
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
@@ -171,7 +166,7 @@ impl<S: tracing::Subscriber> Layer<S> for LogTailLayer {
             .log_target
             .as_deref()
             .unwrap_or_else(|| meta.target());
-        let elapsed = crate::crash_reporting::uptime().as_secs_f64();
+        let elapsed = crate::telemetry::uptime().as_secs_f64();
         let mut line = format!(
             "[{elapsed:9.3}s {:5} {target}] {}{}",
             meta.level(),

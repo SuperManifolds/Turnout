@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::server_core::UnpoisonExt;
+use crate::store::SettingsStore;
 use crate::tile_server::{self, LayerKind, SourceDef};
 
 use super::{MAX_GROUP_ID, OverlayState, parse_overlay_file, port_for_id};
@@ -281,10 +282,10 @@ fn kind_for_saved_source(source: &SavedSource) -> LayerKind {
 
 /// The stored Apple credentials used to rebuild restored Apple layer URLs, since
 /// the short-lived token is intentionally not persisted with the layer.
-pub(super) struct AppleCreds {
-    pub(super) access_key: Option<String>,
-    pub(super) map_version: Option<String>,
-    pub(super) sat_version: Option<String>,
+pub struct AppleCreds {
+    pub access_key: Option<String>,
+    pub map_version: Option<String>,
+    pub sat_version: Option<String>,
 }
 
 impl AppleCreds {
@@ -459,29 +460,16 @@ pub(super) fn snapshot(state: &OverlayState) -> (Vec<Value>, u32) {
     (interleave(live, &held), next)
 }
 
-pub(super) fn save_groups(app: &tauri::AppHandle) {
-    use tauri::Manager;
-    use tauri_plugin_store::StoreExt;
-
-    let (groups, next_id) = snapshot(&app.state::<OverlayState>());
-    match app.store("settings.json") {
-        Ok(store) => {
-            store.set(STORE_KEY, Value::Array(groups));
-            store.set(NEXT_ID_KEY, serde_json::json!(next_id));
-            if let Err(e) = store.save() {
-                tracing::error!("failed to persist overlays: {e}");
-            }
-        }
-        Err(e) => tracing::error!("failed to open store to persist overlays: {e}"),
+pub(super) fn save_groups(state: &OverlayState, store: &dyn SettingsStore) {
+    let (groups, next_id) = snapshot(state);
+    store.set(STORE_KEY, Value::Array(groups));
+    store.set(NEXT_ID_KEY, serde_json::json!(next_id));
+    if let Err(e) = store.save() {
+        tracing::error!("failed to persist overlays: {e}");
     }
 }
 
-pub(super) fn load_saved(app: &tauri::AppHandle) -> StoredOverlays {
-    use tauri_plugin_store::StoreExt;
-
-    let Ok(store) = app.store("settings.json") else {
-        return parse_store(None, None);
-    };
+pub(super) fn load_saved(store: &dyn SettingsStore) -> StoredOverlays {
     parse_store(store.get(STORE_KEY), store.get(NEXT_ID_KEY).as_ref())
 }
 

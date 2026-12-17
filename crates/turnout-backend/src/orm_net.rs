@@ -9,7 +9,7 @@
 //! need the same vector tile trigger a single upstream request.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -51,57 +51,6 @@ const BUNDLED_GLYPH_EXPIRES: Duration = Duration::from_hours(24);
 /// How long an empty stand-in for an unavailable glyph range is kept, so a range
 /// that failed while offline is fetched again later.
 const EMPTY_GLYPH_EXPIRES: Duration = Duration::from_hours(1);
-
-/// A fetch (retries included) slower than this counts as slow in [`FetchStats`].
-const SLOW_FETCH: Duration = Duration::from_secs(1);
-
-/// Process-wide upstream fetch counts, so the render workers can tell slow tile
-/// downloads from slow rendering (mbgl fetches a tile's sources inside its render).
-static FETCHES: FetchCounters = FetchCounters {
-    total: AtomicU64::new(0),
-    slow: AtomicU64::new(0),
-    failed: AtomicU64::new(0),
-};
-
-struct FetchCounters {
-    total: AtomicU64,
-    slow: AtomicU64,
-    failed: AtomicU64,
-}
-
-/// A snapshot of the process-wide fetch counts (see [`fetch_stats`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FetchStats {
-    pub total: u64,
-    pub slow: u64,
-    pub failed: u64,
-}
-
-impl FetchStats {
-    /// Whether a fetch was slow or failed between `self` and the later `after`.
-    pub fn degraded_since(self, after: Self) -> bool {
-        after.slow > self.slow || after.failed > self.failed
-    }
-}
-
-/// The upstream fetch counts so far this process.
-pub(crate) fn fetch_stats() -> FetchStats {
-    FetchStats {
-        total: FETCHES.total.load(Ordering::Relaxed),
-        slow: FETCHES.slow.load(Ordering::Relaxed),
-        failed: FETCHES.failed.load(Ordering::Relaxed),
-    }
-}
-
-fn record_fetch(elapsed: Duration, response: &MlnResponse) {
-    FETCHES.total.fetch_add(1, Ordering::Relaxed);
-    if elapsed > SLOW_FETCH {
-        FETCHES.slow.fetch_add(1, Ordering::Relaxed);
-    }
-    if is_failure(response) {
-        FETCHES.failed.fetch_add(1, Ordering::Relaxed);
-    }
-}
 
 struct OrmNetworkSource {
     /// Preferred client: negotiates HTTP/2 over ALPN where the host offers it
@@ -262,7 +211,7 @@ impl OrmNetworkSource {
     async fn fetch(&self, request: &ResourceRequest) -> MlnResponse {
         let start = Instant::now();
         let response = self.fetch_with_retries(request).await;
-        record_fetch(start.elapsed(), &response);
+        crate::telemetry::count_fetch(start.elapsed(), is_failure(&response));
         crate::telemetry::record_fetch(resource_kind(request.kind), start.elapsed(), is_failure(&response));
         response
     }
@@ -637,14 +586,6 @@ mod tests {
         assert!(!is_failure(&MlnResponse::error(ErrorReason::NotFound, "404")));
         assert!(is_failure(&MlnResponse::error(ErrorReason::Connection, "reset")));
         assert!(is_failure(&MlnResponse::error(ErrorReason::Server, "502")));
-    }
-
-    #[test]
-    fn degraded_only_when_slow_or_failed_downloads_grew() {
-        let before = FetchStats { total: 10, slow: 1, failed: 0 };
-        assert!(!before.degraded_since(FetchStats { total: 25, slow: 1, failed: 0 }));
-        assert!(before.degraded_since(FetchStats { total: 11, slow: 2, failed: 0 }));
-        assert!(before.degraded_since(FetchStats { total: 11, slow: 1, failed: 1 }));
     }
 
     #[test]

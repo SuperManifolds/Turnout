@@ -1,33 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod apple_token;
-mod arcgis;
-mod cartometro;
-mod crash_reporting;
-mod error;
-mod gpu;
-mod log_tail;
-mod nimby_launch;
-mod orm_glyphs;
-mod orm_net;
-mod orm_tiles;
-mod orm_watchdog;
-mod overlay;
-mod process_memory;
-mod reproject;
-mod server_core;
+mod commands;
 mod settings;
-mod telemetry;
-mod tile_server;
-mod vulkan;
 #[cfg(any(windows, test))]
 mod webview_dumps;
-mod wms;
-mod wmts;
+
+use std::sync::Arc;
 
 use tauri::menu::{MenuBuilder, SubmenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use turnout_backend::apple_token::AppleRefresh;
+use turnout_backend::cartometro::{self, CartoMetroState};
+use turnout_backend::overlay::OverlayState;
+use turnout_backend::{crash_reporting, log_tail, orm_tiles, telemetry};
 
 /// Show, unminimise, and focus the main window (from the tray icon or a macOS
 /// dock reopen).
@@ -321,7 +307,7 @@ fn main() {
     use tracing::Level;
     use tracing_subscriber::prelude::*;
     // Stamp process start before anything else runs.
-    crash_reporting::uptime();
+    telemetry::uptime();
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -367,7 +353,10 @@ fn main() {
     // up to `minidump::init` runs in both the app and reporter processes. Both
     // guards must live until the app exits — dropping them stops the reporter and
     // flushes Sentry. `None` when reporting is disabled (see `crash_reporting`).
-    let reporting = crash_reporting::init();
+    let sentry_plugin = tauri_plugin_sentry::Sentry::new();
+    let reporting = crash_reporting::init(settings::read_store_from_disk, |options| {
+        options.add_integration(sentry_plugin.clone())
+    });
     if reporting.is_some() {
         telemetry::start_app_trace();
         telemetry::spawn_reporter();
@@ -385,9 +374,9 @@ fn main() {
     // breadcrumbs across the Rust and browser SDKs, and captures webview process
     // crashes on Windows and Linux.
     let _sentry_guard = match reporting {
-        Some(reporting) => {
-            builder = builder.plugin(reporting.plugin);
-            Some(reporting.guard)
+        Some(guard) => {
+            builder = builder.plugin(sentry_plugin);
+            Some(guard)
         }
         None => None,
     };
@@ -413,18 +402,20 @@ fn main() {
             setup_tray(app.handle())?;
             // Persist this launch's version + run count for the next startup's
             // install/update fingerprint (see crash_reporting::attach_release_scope).
-            crash_reporting::record_launch(app.handle());
+            crash_reporting::record_launch(&settings::AppStore::new(app.handle()));
             // WebView2 child-process crashes bypass every in-process capture path,
             // so upload the minidumps its Crashpad handler left from earlier runs.
             #[cfg(windows)]
             webview_dumps::spawn_upload(app.handle());
-            app.manage(overlay::OverlayState::new());
+            app.manage(Arc::new(OverlayState::new()));
             // Restore persisted overlays synchronously here, before the Apple-token
             // refresher is spawned below. The refresher touches live overlay state
             // at startup; restoring first makes the lifecycle deterministic (the
             // frontend then only reads via get_overlay_status, never re-restores).
             telemetry::app_start_span("overlay.restore", "restore saved overlays", || {
-                tauri::async_runtime::block_on(overlay::restore_overlays(app.handle().clone()))
+                tauri::async_runtime::block_on(commands::overlay::restore_overlays(
+                    app.handle().clone(),
+                ))
             });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(check_for_updates_on_startup(handle));
@@ -433,7 +424,7 @@ fn main() {
                 Ok(h) => {
                     tracing::info!("ORM tile server started");
                     let base = settings::resolve_orm_base(settings::load(app.handle()).orm_base_url.as_deref());
-                    if base != settings::DEFAULT_ORM_BASE {
+                    if base != orm_tiles::DEFAULT_ORM_BASE {
                         h.set_base_url(base);
                     }
                     h.set_orm_options(settings::load_orm_options(app.handle()));
@@ -445,10 +436,13 @@ fn main() {
                 }
             }
             app.manage(orm_availability);
-            app.manage(apple_token::AppleRefresh::new());
-            apple_token::spawn_auto_refresh(app.handle().clone());
-            app.manage(cartometro::CartoMetroState::default());
-            tauri::async_runtime::spawn(cartometro::autostart(app.handle().clone()));
+            app.manage(Arc::new(AppleRefresh::new()));
+            tauri::async_runtime::spawn(commands::apple::refresher(app.handle()).run());
+            app.manage(CartoMetroState::default());
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                cartometro::autostart(handle.state::<CartoMetroState>().inner()).await;
+            });
             telemetry::finish_app_trace();
             Ok(())
         })
@@ -476,45 +470,45 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            gpu::list_gpu_adapters,
+            commands::list_gpu_adapters,
             settings::get_settings,
             settings::set_settings,
             settings::open_external_url,
             settings::replay_tutorial,
-            nimby_launch::nimby_launch_setup,
-            overlay::restore_overlays,
-            overlay::pick_kmz_file,
-            overlay::create_group,
-            overlay::remove_group,
-            overlay::reorder_group,
-            overlay::rename_group,
-            overlay::rename_layer,
-            overlay::set_group_visible,
-            overlay::add_overlay,
-            overlay::fetch_wms_layers,
-            overlay::add_wms_layer,
-            overlay::fetch_arcgis_services,
-            overlay::add_arcgis_layer,
-            overlay::add_xyz_layer,
-            overlay::add_mbtiles_layer,
-            overlay::update_apple_urls,
-            apple_token::refresh_apple_token,
-            overlay::fetch_wmts_layers,
-            overlay::move_layer,
-            overlay::remove_overlay,
-            overlay::reorder_layer,
-            overlay::set_layer_visible,
-            overlay::set_layer_opacity,
-            overlay::get_overlay_status,
-            orm_tiles::set_orm_options,
-            orm_tiles::get_orm_options,
-            orm_tiles::get_orm_port,
-            orm_tiles::orm_tilejson_url,
-            orm_tiles::orm_disabled_reason,
-            nimby_launch::open_workshop_mod,
-            cartometro::start_cartometro,
-            cartometro::stop_cartometro,
-            log_tail::recent_log,
+            commands::nimby_launch_setup,
+            commands::overlay::restore_overlays,
+            commands::overlay::pick_kmz_file,
+            commands::overlay::create_group,
+            commands::overlay::remove_group,
+            commands::overlay::reorder_group,
+            commands::overlay::rename_group,
+            commands::overlay::rename_layer,
+            commands::overlay::set_group_visible,
+            commands::overlay::add_overlay,
+            commands::overlay::fetch_wms_layers,
+            commands::overlay::add_wms_layer,
+            commands::overlay::fetch_arcgis_services,
+            commands::overlay::add_arcgis_layer,
+            commands::overlay::add_xyz_layer,
+            commands::overlay::add_mbtiles_layer,
+            commands::overlay::update_apple_urls,
+            commands::apple::refresh_apple_token,
+            commands::overlay::fetch_wmts_layers,
+            commands::overlay::move_layer,
+            commands::overlay::remove_overlay,
+            commands::overlay::reorder_layer,
+            commands::overlay::set_layer_visible,
+            commands::overlay::set_layer_opacity,
+            commands::overlay::get_overlay_status,
+            commands::orm::set_orm_options,
+            commands::orm::get_orm_options,
+            commands::orm::get_orm_port,
+            commands::orm::orm_tilejson_url,
+            commands::orm::orm_disabled_reason,
+            commands::open_workshop_mod,
+            commands::cartometro::start_cartometro,
+            commands::cartometro::stop_cartometro,
+            commands::recent_log,
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

@@ -5,15 +5,17 @@
 //!   renderer during startup) via Sentry's minidump integration, which re-execs
 //!   this binary as a separate crash-reporter process so it outlives the crash.
 //! - **Rust panics**, via Sentry's default panic integration.
-//! - **Frontend/webview errors**, from the `@sentry/browser` bundle that
-//!   `tauri-plugin-sentry` injects into every webview (see [`main`]).
+//! - **UI errors**, from whatever the app shell adds to the client options in
+//!   [`init`].
 //! - **`WebView2` process crashes** (Windows), uploaded on the next launch from
 //!   the minidumps the `WebView2` runtime writes (see `webview_dumps`).
 //!
 //! The DSN is baked at build time from `TURNOUT_SENTRY_DSN`. Without it — every
-//! local dev build — reporting is a no-op. Users can opt out in Settings; that
-//! flag is read straight from the on-disk settings store here, before Tauri (and
-//! its store plugin) starts, so nothing is sent when the user has disabled it.
+//! local dev build — reporting is a no-op. Users can opt out in Settings; [`init`]
+//! takes that flag from the on-disk settings store, read before the UI starts, so
+//! nothing is sent when the user has disabled it.
+
+use crate::store::SettingsStore;
 
 /// Sentry ingest endpoint, baked at build time. `None` (or empty) in builds
 /// without `TURNOUT_SENTRY_DSN` set — all local dev builds — disabling reporting.
@@ -210,11 +212,6 @@ fn attach_gpu_scope(store: Option<&serde_json::Value>, data: &mut ScopeData) {
     });
 }
 
-/// Process start, stamped by the first [`uptime`] call. Lets every event carry an
-/// `uptime_s` tag, which separates startup crashes (init,
-/// GPU, config) from steady-state ones (leaks, the tile pipeline).
-static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-
 /// Tag events with the install/update transition, derived from the version last
 /// seen on disk versus the running one. Read-only: it runs in both the app and
 /// the re-exec'd reporter, so native crashes carry it too; the new version is
@@ -253,28 +250,18 @@ fn attach_release_scope(store: Option<&serde_json::Value>, data: &mut ScopeData)
 fn attach_uptime_processor() {
     sentry::configure_scope(|scope| {
         scope.add_event_processor(|mut event| {
-            event.tags.insert("uptime_s".to_string(), uptime().as_secs().to_string());
+            event.tags.insert("uptime_s".to_string(), crate::telemetry::uptime().as_secs().to_string());
             Some(event)
         });
     });
 }
 
-/// Time since process start. The first call stamps the start, so `main` calls it
-/// first thing.
-pub(crate) fn uptime() -> std::time::Duration {
-    START.get_or_init(std::time::Instant::now).elapsed()
-}
-
 /// Persist the running version and bump the launch counter, so the next startup
-/// can detect an update and report the run count. Uses the Tauri store plugin, so
-/// it must run in the app process **after** that plugin is initialised (the setup
-/// hook), not in [`init`] which predates Tauri. Best-effort: a store failure just
-/// means the next launch sees a slightly stale fingerprint.
-pub fn record_launch(app: &tauri::AppHandle) {
-    use tauri_plugin_store::StoreExt;
-    let Ok(store) = app.store(crate::settings::SETTINGS_STORE) else {
-        return;
-    };
+/// can detect an update and report the run count. Writes through the shared
+/// settings store, so it must run in the app process once that store is up, not
+/// in [`init`] which predates it. Best-effort: a store failure just means the
+/// next launch sees a slightly stale fingerprint.
+pub fn record_launch(store: &dyn SettingsStore) {
     let prev = store.get(RUN_COUNT_KEY).and_then(|v| v.as_u64()).unwrap_or(0);
     store.set(RUN_COUNT_KEY, serde_json::json!(prev + 1));
     store.set(LAST_VERSION_KEY, serde_json::json!(APP_VERSION));
@@ -291,24 +278,22 @@ fn reporting_enabled(store: Option<&serde_json::Value>) -> bool {
         .unwrap_or(true)
 }
 
-/// A running Sentry client and the Tauri plugin that forwards webview events to it.
-pub struct Reporting {
-    /// Must be kept alive for the whole program: dropping it flushes and shuts
-    /// down the transport.
-    pub guard: sentry::ClientInitGuard,
-    /// The Tauri half of the `tauri-plugin-sentry` integration the client holds.
-    pub plugin: tauri_plugin_sentry::Sentry,
-}
-
 /// Initialise the Sentry client, or return `None` when reporting is disabled (no
-/// DSN baked, an unparseable DSN, or the user opted out).
+/// DSN baked, an unparseable DSN, or the user opted out). `read_store` reads the
+/// settings store from disk, `None` when there is none. `configure` adds the app
+/// shell's own options (integrations) before the native crash reporter's. The
+/// returned guard must be kept alive for the whole program: dropping it flushes
+/// and shuts down the transport.
 ///
 /// Runs in **both** the app and the re-exec'd crash-reporter process. In the
 /// reporter, `sentry::init` runs the minidump server and never returns, so
 /// everything a minidump event needs is collected before it.
-pub fn init() -> Option<Reporting> {
+pub fn init(
+    read_store: impl FnOnce() -> Option<serde_json::Value>,
+    configure: impl FnOnce(sentry::ClientOptions) -> sentry::ClientOptions,
+) -> Option<sentry::ClientInitGuard> {
     let dsn = DSN.filter(|dsn| !dsn.trim().is_empty())?;
-    let store = crate::settings::read_store_from_disk();
+    let store = read_store();
     if !reporting_enabled(store.as_ref()) {
         return None;
     }
@@ -333,7 +318,6 @@ pub fn init() -> Option<Reporting> {
     if !minidump.is_crash_reporter_process() {
         sweep_stale_reporter_sockets();
     }
-    let plugin = tauri_plugin_sentry::Sentry::new();
     let options = sentry::ClientOptions::new()
         .dsn(dsn)
         .maybe_release(sentry::release_name!())
@@ -349,9 +333,8 @@ pub fn init() -> Option<Reporting> {
         .before_send_log(|mut log| {
             scrub_log(&mut log);
             Some(log)
-        })
-        .add_integration(plugin.clone())
-        .add_integration(minidump);
+        });
+    let options = configure(options).add_integration(minidump);
     // Set by the release/nightly workflows ("production"/"nightly") so nightly
     // crashes don't pollute shipped-version stats.
     let options = match option_env!("TURNOUT_SENTRY_ENVIRONMENT") {
@@ -364,7 +347,7 @@ pub fn init() -> Option<Reporting> {
     attach_uptime_processor();
     attach_log_tail_to_panics();
     crate::log_tail::spawn_writer();
-    Some(Reporting { guard, plugin })
+    Some(guard)
 }
 
 /// The native crash reporter. On a crash it attaches the scope collected before

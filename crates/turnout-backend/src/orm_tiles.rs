@@ -22,6 +22,12 @@ use crate::server_core::{self, UnpoisonExt};
 use crate::telemetry::{RenderSample, RenderTiming, TileLabel, TileOutcome, TileTrace};
 
 pub(crate) const PREFERRED_PORT: u16 = 17854;
+/// Host serving `OpenRailwayMap` vector tiles, glyphs and sprites. Overridable in
+/// the settings for users running a self-hosted `OpenRailwayMap` stack.
+pub const DEFAULT_ORM_BASE: &str = "https://orm.sorlie.io";
+/// Host baked into the tile, sprite and glyph URLs of the bundled `orm.json` by
+/// `scripts/build_orm_style.py`. The runtime replaces it with the configured base.
+pub const STYLE_SOURCE_BASE: &str = "https://openrailwaymap.app";
 const TILE_CACHE_CAPACITY: usize = 4096;
 /// Render worker threads, sized from the CPU at startup (half the logical cores,
 /// clamped). The floor is the historical default so typical 8-core machines never
@@ -450,6 +456,7 @@ impl OrmHandle {
     /// `None` while rendering works. Distinct from the preflight reason in
     /// [`OrmAvailability`]: this covers a device that passed preflight enumeration
     /// but then failed logical-device creation inside a worker.
+    #[must_use]
     pub fn render_failure(&self) -> Option<String> {
         self.shared.render_failure()
     }
@@ -501,6 +508,7 @@ impl OrmHandle {
     }
 
     /// The current ORM option state, for the UI to render its controls from.
+    #[must_use]
     pub fn orm_options(&self) -> serde_json::Map<String, serde_json::Value> {
         self.shared.orm_state.read().unpoison().clone()
     }
@@ -517,21 +525,21 @@ impl OrmAvailability {
         *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
     }
 
-    fn reason(&self) -> Option<String> {
+    pub fn reason(&self) -> Option<String> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 }
 
 /// The reason ORM rendering is disabled, or `None` when it is running.
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn orm_disabled_reason(app: tauri::AppHandle) -> Option<String> {
-    use tauri::Manager;
+pub fn disabled_reason(
+    availability: Option<&OrmAvailability>,
+    handle: Option<&OrmHandle>,
+) -> Option<String> {
     // The preflight reason (set before the handle exists) takes precedence; fall
     // back to a runtime warm-up failure recorded on the handle's shared state.
-    app.try_state::<OrmAvailability>()
-        .and_then(|s| s.reason())
-        .or_else(|| app.try_state::<OrmHandle>().and_then(|h| h.render_failure()))
+    availability
+        .and_then(OrmAvailability::reason)
+        .or_else(|| handle.and_then(OrmHandle::render_failure))
 }
 
 pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + Sync>> {
@@ -567,7 +575,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
     let _ = std::fs::create_dir_all(&cache_dir);
 
     let shared = Arc::new(OrmShared {
-        base_url: RwLock::new(crate::settings::DEFAULT_ORM_BASE.to_string()),
+        base_url: RwLock::new(DEFAULT_ORM_BASE.to_string()),
         orm_state: RwLock::new(embedded_default_state()),
         generation: AtomicU64::new(0),
         bound_port: AtomicU16::new(0),
@@ -972,9 +980,8 @@ fn resolve_style_source(style: &str, shared: &OrmShared) -> String {
 /// tiles and sprites move from the style's baked-in [`STYLE_SOURCE_BASE`] host to the
 /// configured `base`. The glyph rewrite runs first so the host swap never touches it.
 ///
-/// [`STYLE_SOURCE_BASE`]: crate::settings::STYLE_SOURCE_BASE
 fn rebase_style(json: &str, base: &str) -> String {
-    let source = crate::settings::STYLE_SOURCE_BASE;
+    let source = STYLE_SOURCE_BASE;
     let glyph_rewritten = json.replace(
         &format!("{source}/font/{{fontstack}}/{{range}}.pbf"),
         crate::orm_glyphs::GLYPHS_URL,
@@ -1290,7 +1297,7 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
 
         let start = Instant::now();
         let render_start = SystemTime::now();
-        let fetches_before = crate::orm_net::fetch_stats();
+        let fetches_before = crate::telemetry::fetch_stats();
         let parent_reuse = cached_parent.is_some();
         slot.start(key.clone(), render_key);
         let raw_result = if let Some(parent) = cached_parent {
@@ -1320,7 +1327,7 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
         render_count += 1;
         // mbgl downloads a tile's sources inside the render, so a render is only
         // GPU/CPU-bound when no download during it was slow or failed.
-        let fetches_after = crate::orm_net::fetch_stats();
+        let fetches_after = crate::telemetry::fetch_stats();
         let render_bound = !fetches_before.degraded_since(fetches_after);
         crate::telemetry::record_render(&RenderSample {
             label: tile_label(&style, z),
@@ -1337,7 +1344,7 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
                     // (render_device, render_device_software, gpu, vulkan_icds)
                     // travel with it, so a "Turnout ORM is slow" report becomes
                     // diagnosable instead of relying on the user to inspect their GPU.
-                    let net = crate::orm_net::fetch_stats();
+                    let net = crate::telemetry::fetch_stats();
                     tracing::error!(
                         "ORM rendering is persistently slow: worker {id} tile '{style}' z{z} took {render_ms}ms ({render_count} rendered) with no slow tile downloads during it. Session downloads: {} total, {} slow, {} failed. Check the render_device and render_device_software tags.",
                         net.total, net.slow, net.failed
@@ -1529,56 +1536,29 @@ fn error_tile(status: StatusCode, body: &'static [u8]) -> Response {
     (status, [("content-type", "text/plain")], Bytes::from_static(body)).into_response()
 }
 
-/// Returns the port the ORM tile server actually bound to. The server binds on a
-/// background runtime, so this polls the shared value (published at bind time)
-/// until it is set rather than assuming `PREFERRED_PORT`.
-/// Sets ORM display options and persists them. The renderers rebuild once against
-/// the new values; the frontend reloads the ORM layer afterwards to pull fresh tiles.
-#[tauri::command]
-pub async fn set_orm_options(
-    app: tauri::AppHandle,
-    handle: tauri::State<'_, OrmHandle>,
-    options: serde_json::Map<String, serde_json::Value>,
-) -> CommandResult<()> {
-    handle.set_orm_options(options);
-    crate::settings::save_orm_options(&app, &handle.orm_options());
-    Ok(())
-}
-
-/// The current ORM option values, for the UI to initialize its controls.
-#[tauri::command]
-pub async fn get_orm_options(
-    handle: tauri::State<'_, OrmHandle>,
-) -> CommandResult<serde_json::Map<String, serde_json::Value>> {
-    Ok(handle.orm_options())
-}
-
-/// The `TileJSON` URL for the current ORM options, for a NIMBY Rails map source that
-/// keeps these settings whatever the app is set to later.
-#[tauri::command]
-pub async fn orm_tilejson_url(handle: tauri::State<'_, OrmHandle>) -> CommandResult<String> {
-    let port = handle.shared.bound_port.load(Ordering::SeqCst);
-    let options = turnout_core::orm_url::encode(&handle.orm_options(), &url_base_state("orm"));
-    Ok(format!("http://127.0.0.1:{port}/orm/tilejson.json?{options}"))
-}
-
-#[tauri::command]
-pub async fn get_orm_port(app: tauri::AppHandle) -> CommandResult<u16> {
-    use tauri::Manager;
-    // No handle means the server never started (no usable GPU); say why rather
-    // than letting Tauri reject the call for unmanaged state.
-    let Some(handle) = app.try_state::<OrmHandle>() else {
-        let reason = orm_disabled_reason(app.clone()).unwrap_or_else(|| "ORM tile server not started".into());
-        return Err(CommandError::Server(reason));
-    };
-    for _ in 0..PORT_WAIT_ATTEMPTS {
-        let port = handle.shared.bound_port.load(Ordering::SeqCst);
-        if port != 0 {
-            return Ok(port);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(PORT_WAIT_INTERVAL_MS)).await;
+impl OrmHandle {
+    /// The `TileJSON` URL for the current ORM options, for a NIMBY Rails map source that
+    /// keeps these settings whatever the app is set to later.
+    #[must_use]
+    pub fn tilejson_url(&self) -> String {
+        let port = self.shared.bound_port.load(Ordering::SeqCst);
+        let options = turnout_core::orm_url::encode(&self.orm_options(), &url_base_state("orm"));
+        format!("http://127.0.0.1:{port}/orm/tilejson.json?{options}")
     }
-    Err(CommandError::Server("ORM tile server not bound".into()))
+
+    /// Returns the port the ORM tile server actually bound to. The server binds on a
+    /// background runtime, so this polls the shared value (published at bind time)
+    /// until it is set rather than assuming `PREFERRED_PORT`.
+    pub async fn bound_port(&self) -> CommandResult<u16> {
+        for _ in 0..PORT_WAIT_ATTEMPTS {
+            let port = self.shared.bound_port.load(Ordering::SeqCst);
+            if port != 0 {
+                return Ok(port);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(PORT_WAIT_INTERVAL_MS)).await;
+        }
+        Err(CommandError::Server("ORM tile server not bound".into()))
+    }
 }
 
 #[cfg(test)]
@@ -1635,7 +1615,7 @@ mod tests {
 
     fn test_shared() -> OrmShared {
         OrmShared {
-            base_url: RwLock::new(crate::settings::DEFAULT_ORM_BASE.to_string()),
+            base_url: RwLock::new(DEFAULT_ORM_BASE.to_string()),
             orm_state: RwLock::new(embedded_default_state()),
             generation: AtomicU64::new(0),
             bound_port: AtomicU16::new(0),
@@ -1672,7 +1652,7 @@ mod tests {
     #[test]
     fn rebase_style_points_glyphs_at_orm_sorlie_io() {
         let json = r#"{"glyphs":"https://openrailwaymap.app/font/{fontstack}/{range}.pbf","sprite":"https://openrailwaymap.app/sprite/symbols","sources":{"high":{"tiles":["https://openrailwaymap.app/railway_line_high,railway_text_km/{z}/{x}/{y}"]}}}"#;
-        let out = rebase_style(json, crate::settings::STYLE_SOURCE_BASE);
+        let out = rebase_style(json, STYLE_SOURCE_BASE);
         assert!(out.contains("\"glyphs\":\"https://orm.sorlie.io/glyphs/{fontstack}/{range}.pbf\""), "{out}");
         // Tiles and sprite stay on the style's own host when that is the base.
         assert!(out.contains("https://openrailwaymap.app/railway_line_high"));
@@ -1828,7 +1808,7 @@ mod tests {
 
     #[test]
     fn rebase_style_moves_bundled_style_to_default_base() {
-        let out = rebase_style(STYLES[0].1, crate::settings::DEFAULT_ORM_BASE);
+        let out = rebase_style(STYLES[0].1, DEFAULT_ORM_BASE);
         let style: serde_json::Value = serde_json::from_str(&out).expect("rebased style parses");
         assert_eq!(style["glyphs"], crate::orm_glyphs::GLYPHS_URL);
         let tiles: Vec<&str> = style["sources"]
@@ -1841,7 +1821,7 @@ mod tests {
             .collect();
         assert_ne!(tiles, [] as [&str; 0]);
         assert!(tiles.iter().all(|t| t.starts_with("https://orm.sorlie.io/")), "{tiles:?}");
-        assert!(!out.contains(crate::settings::STYLE_SOURCE_BASE));
+        assert!(!out.contains(STYLE_SOURCE_BASE));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Build Turnout's embedded ORM overlay style (src-tauri/resources/orm/orm.json)
+Build Turnout's embedded ORM overlay style (crates/turnout-backend/resources/orm/orm.json)
 from the live OpenRailwayMap style.
 
 OpenRailwayMap is one style driven by a `state` block: the track mode and every
@@ -39,14 +39,14 @@ import urllib.request
 
 BASE_URL = "https://openrailwaymap.app"
 STYLE_URL = f"{BASE_URL}/style.json"
-OUTPUT = pathlib.Path(__file__).resolve().parent.parent / "src-tauri/resources/orm/orm.json"
+OUTPUT = pathlib.Path(__file__).resolve().parent.parent / "crates/turnout-backend/resources/orm/orm.json"
 GLYPHS_URL = f"{BASE_URL}/font/{{fontstack}}/{{range}}.pbf"
 
 # Basemap source-layers Turnout does not render (it overlays its own base map).
 BASEMAP_SOURCE_LAYERS = {"landuse_areas", "transport_lines", "transport_points_centroids"}
 
 # Upstream font-face stacks → the bundled SDF glyph fontstacks (same fonts, see
-# src-tauri/resources/orm/glyphs/README.md). A fontstack with no glyph directory
+# crates/turnout-backend/resources/orm/glyphs/README.md). A fontstack with no glyph directory
 # leaves native waiting forever on the missing glyph file.
 BUNDLED_FONTS = {
     "Noto-Sans-Bold": "OpenRailwayMap-Bold",
@@ -88,7 +88,7 @@ SPEED_LABEL = ["get", "speed_label"]
 # NIMBY shows each 512 px tile at 256 to 512 screen pixels, so at 100 its overlay
 # is smaller than the website's. Turnout renders the preview map at 100. Offsets,
 # dash arrays and text widths are in units that follow these sizes. Keep in sync
-# with NIMBY_SCALE_KEY in src-tauri/src/orm_tiles.rs.
+# with NIMBY_SCALE_KEY in crates/turnout-backend/src/orm_tiles.rs.
 NIMBY_SCALE_KEY = "nimbyScale"
 NIMBY_SCALE_DEFAULT = 100
 NIMBY_SCALE_FACTOR = ["/", ["global-state", NIMBY_SCALE_KEY], 100]

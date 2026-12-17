@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Refresh Turnout's bundled CartoMetro grids (src-tauri/resources/cartometro/cities.json)
+Refresh Turnout's bundled CartoMetro grids (crates/turnout-backend/resources/cartometro/cities.json)
 from the live map pages.
 
 CartoMetro re-renders a city's map at a new size without always bumping its version,
@@ -27,7 +27,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
-CITIES = Path(__file__).resolve().parent.parent / "src-tauri/resources/cartometro/cities.json"
+CITIES = Path(__file__).resolve().parent.parent / "crates/turnout-backend/resources/cartometro/cities.json"
 PAGE_URL = "https://cartometro.com/cartes/{slug}"
 TILE_SIZE = 300
 USER_AGENT = "Mozilla/5.0 (Turnout cities.json refresh)"

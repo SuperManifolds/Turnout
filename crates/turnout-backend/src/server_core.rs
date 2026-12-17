@@ -130,6 +130,7 @@ fn bind_reusable(port: u16) -> std::io::Result<TcpListener> {
 }
 
 /// A `Mutex<LruCache>` of the given capacity.
+#[must_use]
 pub fn lru_cache<K: Hash + Eq, V>(capacity: usize) -> Mutex<LruCache<K, V>> {
     Mutex::new(LruCache::new(NonZeroUsize::new(capacity).expect("nonzero cache capacity")))
 }
@@ -146,6 +147,7 @@ pub struct TileCache<K> {
 impl<K: Hash + Eq> TileCache<K> {
     /// A cache holding up to `total_capacity` tiles, split evenly across `stripes`
     /// independently-locked shards (at least one).
+    #[must_use]
     pub fn new(total_capacity: usize, stripes: usize) -> Self {
         let stripes = stripes.max(1);
         let per_stripe = (total_capacity / stripes).max(1);

@@ -7797,6 +7797,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "turnout-backend"
+version = "0.8.0"
+dependencies = [
+ "axum",
+ "dirs-next",
+ "futures",
+ "image",
+ "lru",
+ "maplibre_native",
+ "proj4rs",
+ "quick-xml 0.37.5",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "sentry",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "tiny-skia",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "turnout-core",
+ "wgpu",
+ "winreg",
+]
+
+[[package]]
 name = "turnout-core"
 version = "0.8.0"
 dependencies = [
@@ -7812,21 +7840,10 @@ dependencies = [
 name = "turnout-tauri"
 version = "0.8.0"
 dependencies = [
- "axum",
- "base64 0.22.1",
  "dirs-next",
- "futures",
- "image",
- "lru",
- "maplibre_native",
- "proj4rs",
- "quick-xml 0.37.5",
- "reqwest 0.12.28",
- "rusqlite",
  "sentry",
  "serde",
  "serde_json",
- "sysinfo",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
@@ -7835,14 +7852,9 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-store",
  "tauri-plugin-updater",
- "tiny-skia",
- "tokio",
- "tower-http",
  "tracing",
  "tracing-subscriber",
- "turnout-core",
- "wgpu",
- "winreg",
+ "turnout-backend",
 ]
 
 [[package]]

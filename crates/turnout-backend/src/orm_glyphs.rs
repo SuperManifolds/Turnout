@@ -25,6 +25,7 @@ include!(concat!(env!("OUT_DIR"), "/orm_glyphs.rs"));
 pub const GLYPHS_URL: &str = "https://orm.sorlie.io/glyphs/{fontstack}/{range}.pbf";
 
 /// The bundled PBF for `fontstack` and `range` (e.g. `"0-255"`), if the app ships it.
+#[must_use]
 pub fn bundled(fontstack: &str, range: &str) -> Option<&'static [u8]> {
     BUNDLED
         .iter()
@@ -33,12 +34,14 @@ pub fn bundled(fontstack: &str, range: &str) -> Option<&'static [u8]> {
 }
 
 /// A glyph range PBF holding no glyphs, for a range nothing can supply.
+#[must_use]
 pub fn empty(fontstack: &str, range: &str) -> Vec<u8> {
     empty_glyph_range_pbf(fontstack, range)
 }
 
 /// The fontstack and range of a glyph request URL (`.../{fontstack}/{range}.pbf`),
 /// with the fontstack percent-decoded.
+#[must_use]
 pub fn parse_glyph_url(url: &str) -> Option<(String, String)> {
     let path = url.split(['?', '#']).next()?;
     let mut segments = path.rsplit('/');

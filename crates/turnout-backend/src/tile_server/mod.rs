@@ -41,8 +41,28 @@ pub const APPLE_SAT_MARKER: &str = "sat-cdn";
 
 const WEB_MERCATOR_EXTENT: (f64, f64, f64, f64) = (-180.0, -85.051_129, 180.0, 85.051_129);
 
+/// What a group server calls when an upstream rejects a layer's credentials
+/// (Apple's 403 on an expired access key), so a fresh key can be fetched.
+type AuthRejectedHook = Arc<dyn Fn() + Send + Sync>;
 
-pub(crate) struct DecodedImage {
+/// The process-wide [`AuthRejectedHook`]; the first one installed wins.
+static AUTH_REJECTED: std::sync::OnceLock<AuthRejectedHook> = std::sync::OnceLock::new();
+
+/// Installs the hook every group server calls when an upstream rejects a
+/// layer's credentials. Only the first call has an effect.
+pub fn on_auth_rejected(hook: AuthRejectedHook) {
+    let _ = AUTH_REJECTED.set(hook);
+}
+
+/// Runs the [`on_auth_rejected`] hook, a no-op before one is installed.
+fn auth_rejected() {
+    if let Some(hook) = AUTH_REJECTED.get() {
+        hook();
+    }
+}
+
+
+pub struct DecodedImage {
     pixmap: Pixmap,
     north: f64,
     south: f64,
@@ -84,6 +104,7 @@ pub enum SourceDef {
 
 impl SourceDef {
     /// The definition of a file layer of `kind` (`Shp`, `GeoJson`, else KMZ).
+    #[must_use]
     pub fn file(kind: LayerKind, path: Option<String>) -> Self {
         match kind {
             LayerKind::Shp => SourceDef::Shp { path },
@@ -92,6 +113,7 @@ impl SourceDef {
         }
     }
 
+    #[must_use]
     pub fn kind(&self) -> LayerKind {
         match self {
             SourceDef::Kmz { .. } => LayerKind::Kmz,
@@ -137,6 +159,7 @@ pub struct Layer {
 }
 
 impl Layer {
+    #[must_use]
     pub fn kind(&self) -> LayerKind {
         self.source.kind()
     }
@@ -172,6 +195,7 @@ pub struct ServerHandle {
 impl ServerHandle {
     /// Adds a KMZ/Shp/GeoJson layer, returning its new id, or `None` when the file
     /// carries no drawable geometry (no bounding box) and nothing was added.
+    #[must_use]
     pub fn add_kmz_layer(&self, data: OverlayData, path: Option<String>, kind: LayerKind) -> Option<u32> {
         let bbox = data.bbox()?;
         let name = data.name.clone().unwrap_or_else(|| "Overlay".to_string());
@@ -183,7 +207,7 @@ impl ServerHandle {
         Some(id)
     }
 
-    pub fn add_wms_layer(&self, base_url: String, layer_name: String, crs: String, display_name: String) -> u32 {
+    pub(crate) fn add_wms_layer(&self, base_url: String, layer_name: String, crs: String, display_name: String) -> u32 {
         let id = self.next_id();
         self.push_layer(Layer {
             id, name: display_name, bbox: WEB_MERCATOR_EXTENT, visible: true, opacity: 1.0,
@@ -192,7 +216,7 @@ impl ServerHandle {
         id
     }
 
-    pub fn add_xyz_layer_with_kind(&self, url_template: String, display_name: String, kind: LayerKind) -> u32 {
+    pub(crate) fn add_xyz_layer_with_kind(&self, url_template: String, display_name: String, kind: LayerKind) -> u32 {
         let id = self.next_id();
         let source = match kind {
             LayerKind::Wmts => SourceDef::Wmts { url_template },
@@ -210,7 +234,7 @@ impl ServerHandle {
         id
     }
 
-    pub fn add_arcgis_layer(&self, base_url: String, service_name: String, display_name: String) -> u32 {
+    pub(crate) fn add_arcgis_layer(&self, base_url: String, service_name: String, display_name: String) -> u32 {
         let id = self.next_id();
         self.push_layer(Layer {
             id, name: display_name, bbox: WEB_MERCATOR_EXTENT, visible: true, opacity: 1.0,
@@ -251,6 +275,7 @@ impl ServerHandle {
     /// `MBTiles` that won't open), marked as a problem. It draws nothing, keeps
     /// its place, name and settings, and is saved back like any other layer, so
     /// the user can fix or remove it instead of losing it.
+    #[must_use]
     pub fn add_unavailable_layer(&self, source: SourceDef, display_name: String) -> u32 {
         let id = self.next_id();
         self.push_layer(Layer {
@@ -271,7 +296,7 @@ impl ServerHandle {
         self.clear_cache();
     }
 
-    pub fn remove_layer(&self, id: u32) -> bool {
+    pub(crate) fn remove_layer(&self, id: u32) -> bool {
         let mut layers = self.state.layers.write().unpoison();
         let before = layers.len();
         layers.retain(|l| l.id != id);
@@ -287,6 +312,7 @@ impl ServerHandle {
 
     /// Remove a layer and hand back its definition plus any runtime data, so the
     /// caller can move both to another group's server.
+    #[must_use]
     pub fn take_layer(&self, id: u32) -> Option<(Layer, Option<RuntimeData>)> {
         let mut layers = self.state.layers.write().unpoison();
         let idx = layers.iter().position(|l| l.id == id)?;
@@ -297,7 +323,7 @@ impl ServerHandle {
         Some((layer, runtime))
     }
 
-    pub fn move_layer_up(&self, id: u32) -> bool {
+    pub(crate) fn move_layer_up(&self, id: u32) -> bool {
         let mut layers = self.state.layers.write().unpoison();
         let Some(idx) = layers.iter().position(|l| l.id == id) else { return false };
         if idx == 0 { return false; }
@@ -307,7 +333,7 @@ impl ServerHandle {
         true
     }
 
-    pub fn move_layer_down(&self, id: u32) -> bool {
+    pub(crate) fn move_layer_down(&self, id: u32) -> bool {
         let mut layers = self.state.layers.write().unpoison();
         let Some(idx) = layers.iter().position(|l| l.id == id) else { return false };
         if idx + 1 >= layers.len() { return false; }
@@ -345,7 +371,7 @@ impl ServerHandle {
         }
     }
 
-    pub fn set_layer_visible(&self, id: u32, visible: bool) -> bool {
+    pub(crate) fn set_layer_visible(&self, id: u32, visible: bool) -> bool {
         let mut layers = self.state.layers.write().unpoison();
         if let Some(layer) = layers.iter_mut().find(|l| l.id == id) {
             layer.visible = visible;
@@ -366,7 +392,7 @@ impl ServerHandle {
         self.clear_cache();
     }
 
-    pub fn set_layer_opacity(&self, id: u32, opacity: f32) -> bool {
+    pub(crate) fn set_layer_opacity(&self, id: u32, opacity: f32) -> bool {
         let mut layers = self.state.layers.write().unpoison();
         if let Some(layer) = layers.iter_mut().find(|l| l.id == id) {
             layer.opacity = opacity.clamp(0.0, 1.0);
@@ -378,6 +404,7 @@ impl ServerHandle {
         }
     }
 
+    #[must_use]
     pub fn layer_count(&self) -> usize {
         self.state.layers.read().unpoison().len()
     }

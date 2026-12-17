@@ -1,7 +1,9 @@
 use tauri::{Emitter, Manager};
 use tauri_plugin_store::StoreExt;
-
-use crate::error::{CommandError, CommandResult};
+use turnout_backend::apple_token::AppleRefresh;
+use turnout_backend::error::{CommandError, CommandResult};
+use turnout_backend::orm_tiles::{DEFAULT_ORM_BASE, OrmHandle};
+use turnout_backend::store::SettingsStore;
 
 pub(crate) const SETTINGS_STORE: &str = "settings.json";
 
@@ -35,6 +37,37 @@ fn store_path() -> Option<std::path::PathBuf> {
             .join(APP_IDENTIFIER)
             .join(SETTINGS_STORE),
     )
+}
+
+/// The store plugin's `settings.json` as the backend's [`SettingsStore`]. Every
+/// call goes through the plugin's one shared instance, so all writers share its
+/// cache.
+pub struct AppStore(tauri::AppHandle);
+
+impl AppStore {
+    pub fn new(app: &tauri::AppHandle) -> Self {
+        Self(app.clone())
+    }
+}
+
+impl SettingsStore for AppStore {
+    fn get(&self, key: &str) -> Option<serde_json::Value> {
+        self.0.store(SETTINGS_STORE).ok()?.get(key)
+    }
+
+    fn set(&self, key: &str, value: serde_json::Value) {
+        if let Ok(store) = self.0.store(SETTINGS_STORE) {
+            store.set(key, value);
+        }
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let store = self
+            .0
+            .store(SETTINGS_STORE)
+            .map_err(|e| format!("open settings store: {e}"))?;
+        store.save().map_err(|e| e.to_string())
+    }
 }
 
 /// Read the raw settings store JSON straight off disk, for startup code that runs
@@ -71,14 +104,6 @@ fn gpu_adapter_in(store: &serde_json::Value) -> Option<String> {
         .filter(|s| !s.is_empty())
         .map(String::from)
 }
-
-/// Host serving `OpenRailwayMap` vector tiles, glyphs and sprites. Overridable via
-/// [`Settings::orm_base_url`] for users running a self-hosted `OpenRailwayMap` stack.
-pub const DEFAULT_ORM_BASE: &str = "https://orm.sorlie.io";
-
-/// Host baked into the tile, sprite and glyph URLs of the bundled `orm.json` by
-/// `scripts/build_orm_style.py`. The runtime replaces it with the configured base.
-pub const STYLE_SOURCE_BASE: &str = "https://openrailwaymap.app";
 
 /// The default base before [`DEFAULT_ORM_BASE`]. A base saved with this value is
 /// reset once to unset (see [`migrate_orm_base`]) so it follows the new default.
@@ -150,7 +175,7 @@ pub struct NetworkSettings {
     #[serde(default = "default_true")]
     pub apple_auto_refresh: bool,
     /// Send automatic crash reports (native crashes, panics, frontend errors) to
-    /// Sentry. Opt-out; read from disk at startup by [`crate::crash_reporting`].
+    /// Sentry. Opt-out; read from disk at startup by [`turnout_backend::crash_reporting`].
     #[serde(default = "default_true")]
     pub crash_reporting: bool,
 }
@@ -335,7 +360,7 @@ pub fn set_settings(app: tauri::AppHandle, settings: Settings) -> CommandResult<
     store.save().map_err(|e| CommandError::Io(e.to_string()))?;
     // Re-point the live ORM renderer at the (possibly changed) base URL without a
     // restart; it rebuilds its renderers and clears cached tiles.
-    if let Some(handle) = app.try_state::<crate::orm_tiles::OrmHandle>() {
+    if let Some(handle) = app.try_state::<OrmHandle>() {
         handle.set_base_url(resolve_orm_base(settings.orm_base_url.as_deref()));
     }
     let _ = app.emit("settings-changed", &settings);
@@ -343,7 +368,7 @@ pub fn set_settings(app: tauri::AppHandle, settings: Settings) -> CommandResult<
     // waiting out the loop's current sleep — but only on an actual toggle, so an
     // unrelated save can't kick the refresher into the feedback loop above.
     if auto_refresh_was != settings.network.apple_auto_refresh
-        && let Some(refresh) = app.try_state::<crate::apple_token::AppleRefresh>()
+        && let Some(refresh) = app.try_state::<std::sync::Arc<AppleRefresh>>()
     {
         refresh.wake();
     }
@@ -394,7 +419,7 @@ mod tests {
 
     fn fixture_path(name: &str) -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures")
+            .join("../crates/turnout-backend/tests/fixtures")
             .join(name)
     }
 

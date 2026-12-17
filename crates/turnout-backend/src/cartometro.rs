@@ -331,7 +331,7 @@ async fn serve_tile(
     }
 }
 
-// --- Tauri commands ---
+// --- Commands ---
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -366,20 +366,16 @@ async fn ensure_running(state: &CartoMetroState) -> CommandResult<u16> {
 
 /// Starts the `CartoMetro` proxy at launch so persisted overlays (which point at
 /// its stable port) resolve immediately, without waiting for the panel to open.
-pub async fn autostart(app: tauri::AppHandle) {
-    use tauri::Manager;
-    if let Err(e) = ensure_running(app.state::<CartoMetroState>().inner()).await {
+pub async fn autostart(state: &CartoMetroState) {
+    if let Err(e) = ensure_running(state).await {
         tracing::error!("CartoMetro autostart failed: {e}");
     }
 }
 
 /// Ensures the proxy is running and returns the catalog of cities, each with the
 /// tile-URL template to add as a persistent map layer.
-#[tauri::command]
-pub async fn start_cartometro(app: tauri::AppHandle) -> CommandResult<CartoMetroInfo> {
-    use tauri::Manager;
-
-    let port = ensure_running(app.state::<CartoMetroState>().inner()).await?;
+pub async fn start_cartometro(state: &CartoMetroState) -> CommandResult<CartoMetroInfo> {
+    let port = ensure_running(state).await?;
 
     let mut cities: Vec<CityInfo> = load_cities()
         .into_iter()
@@ -401,11 +397,8 @@ pub async fn start_cartometro(app: tauri::AppHandle) -> CommandResult<CartoMetro
     Ok(CartoMetroInfo { base_url: format!("http://127.0.0.1:{port}"), cities })
 }
 
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn stop_cartometro(app: tauri::AppHandle) {
-    use tauri::Manager;
-    let state = app.state::<CartoMetroState>();
+/// Stops the proxy if it is running.
+pub fn stop_cartometro(state: &CartoMetroState) {
     if let Some(handle) = state.handle.lock().unpoison().take() {
         handle.shutdown();
     }
