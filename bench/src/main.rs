@@ -57,7 +57,7 @@ use maplibre_native::{
     Tile,
 };
 
-const STYLE: &str = include_str!("../../src-tauri/resources/orm/orm.json");
+const STYLE: &str = include_str!("../../crates/turnout-backend/resources/orm/orm.json");
 /// The host `build_orm_style.py` bakes into `STYLE` (the app's `STYLE_SOURCE_BASE`).
 const STYLE_SOURCE_BASE: &str = "https://openrailwaymap.app";
 /// The ORM host the app renders from by default (the app's `DEFAULT_ORM_BASE`).
@@ -66,7 +66,7 @@ const ORM_BASE: &str = "https://orm.sorlie.io";
 /// The bundled SDF glyphs, which the app also loads locally (upstream serves none).
 const GLYPHS_DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../src-tauri/resources/orm/glyphs"
+    "/../crates/turnout-backend/resources/orm/glyphs"
 );
 const TILE_SIZE: u32 = 512;
 const CACHE_BYTES: u64 = 512 * 1024 * 1024;

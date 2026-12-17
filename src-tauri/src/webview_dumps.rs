@@ -207,7 +207,7 @@ const LEDGER_FILE: &str = "webview_crash_dumps.json";
 const FLUSH_TIMEOUT: Duration = Duration::from_mins(1);
 
 /// Start uploading `WebView2` crash dumps from earlier runs on a background
-/// thread. A no-op when crash reporting is off: [`crate::crash_reporting::init`]
+/// thread. A no-op when crash reporting is off: [`turnout_backend::crash_reporting::init`]
 /// binds no Sentry client when the user opted out or no DSN is baked in.
 #[cfg(windows)]
 pub fn spawn_upload(app: &tauri::AppHandle) {

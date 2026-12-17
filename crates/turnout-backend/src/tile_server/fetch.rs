@@ -212,7 +212,7 @@ pub(super) async fn fetch_xyz_tile(
         // so the next render picks up a fresh key (the background timer alone
         // leaves a stale window after sleep or a missed refresh).
         Err(server_core::FetchError::Forbidden) if url.contains("apple-mapkit") => {
-            crate::apple_token::request_refresh();
+            super::auth_rejected();
             tracing::warn!("Apple tile 403 (stale access key); requested a token refresh");
             return None;
         }

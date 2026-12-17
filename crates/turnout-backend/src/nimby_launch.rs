@@ -7,12 +7,11 @@
 
 use std::path::PathBuf;
 
-use crate::error::{CommandError, CommandResult};
-
 /// NIMBY Rails' Steam application id (Weird and Wry).
 const NIMBY_APPID: &str = "1134710";
 /// Steam Workshop page for the companion "ORM Vertical Layers" styling mod.
-const WORKSHOP_MOD_URL: &str = "https://steamcommunity.com/sharedfiles/filedetails/?id=3763998309";
+pub const WORKSHOP_MOD_URL: &str =
+    "https://steamcommunity.com/sharedfiles/filedetails/?id=3763998309";
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -112,7 +111,8 @@ fn write_linux_wrapper(_exe: &str) -> Option<PathBuf> {
     None
 }
 
-#[tauri::command]
+/// The launch options to paste into Steam for this OS and install.
+#[must_use]
 pub fn nimby_launch_setup() -> NimbyLaunchSetup {
     let os = if cfg!(target_os = "windows") {
         "windows"
@@ -132,13 +132,6 @@ pub fn nimby_launch_setup() -> NimbyLaunchSetup {
     }
 }
 
-/// Open the companion styling mod's Steam Workshop page in the default browser.
-#[tauri::command]
-pub fn open_workshop_mod() -> CommandResult<()> {
-    tauri_plugin_opener::open_url(WORKSHOP_MOD_URL, None::<&str>)
-        .map_err(|e| CommandError::Other(format!("Failed to open Workshop page: {e}")))
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -153,7 +146,7 @@ mod tests {
         // layer names, or the mod silently renders nothing.
         let mod_txt = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../mods/orm-vertical-layers/mod.txt"
+            "/../../mods/orm-vertical-layers/mod.txt"
         ))
         .expect("read committed mod.txt");
         let used: BTreeSet<&str> = mod_txt

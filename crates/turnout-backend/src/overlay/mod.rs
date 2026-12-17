@@ -1,24 +1,20 @@
 use std::sync::Mutex;
 
 use serde::Serialize;
-use tauri::Manager;
-use tauri_plugin_dialog::DialogExt;
 
-use crate::arcgis;
 use crate::cartometro;
 use crate::error::{CommandError, CommandResult};
 use crate::orm_tiles;
 use crate::server_core::UnpoisonExt;
-use crate::settings;
+use crate::store::SettingsStore;
 use crate::tile_server::{self, LayerKind, SourceDef};
 use crate::wms;
-use crate::wmts;
 
 mod persist;
 
+pub use persist::AppleCreds;
 use persist::{
-    AppleCreds, HeldEntry, StoredGroup, StoredOverlays, load_saved, plan_group_ids, restore_layers,
-    save_groups,
+    HeldEntry, StoredGroup, StoredOverlays, load_saved, plan_group_ids, restore_layers, save_groups,
 };
 
 pub struct OverlayState {
@@ -70,6 +66,7 @@ pub struct OverlayStatus {
 }
 
 impl OverlayState {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             groups: Mutex::new(Vec::new()),
@@ -126,6 +123,12 @@ impl OverlayState {
     }
 }
 
+impl Default for OverlayState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Fixed ports of other servers that fall inside the group range (base + id).
 const RESERVED_PORTS: [u16; 2] = [orm_tiles::PREFERRED_PORT, cartometro::PREFERRED_PORT];
 /// A group whose port would be a reserved one serves this far above it instead,
@@ -160,21 +163,13 @@ fn no_group_port() -> CommandError {
 }
 
 
-// --- Tauri commands ---
+// --- Operations ---
 
-#[tauri::command]
-pub async fn pick_kmz_file(app: tauri::AppHandle) -> Option<String> {
-    let path = app
-        .dialog()
-        .file()
-        .add_filter("Overlay files", &["kmz", "kml", "shp", "geojson", "json", "mbtiles"])
-        .blocking_pick_file()?;
-    Some(path.to_string())
-}
-
-#[tauri::command]
-pub async fn create_group(app: tauri::AppHandle, name: String) -> CommandResult<OverlayStatus> {
-    let state = app.state::<OverlayState>();
+pub async fn create_group(
+    state: &OverlayState,
+    store: &dyn SettingsStore,
+    name: String,
+) -> CommandResult<OverlayStatus> {
     let (group_id, port) = state.allocate_group().ok_or_else(no_group_port)?;
 
     let handle = tile_server::start(port)
@@ -190,14 +185,15 @@ pub async fn create_group(app: tauri::AppHandle, name: String) -> CommandResult<
     });
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     Ok(status)
 }
 
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn remove_group(app: tauri::AppHandle, group_id: u32) -> OverlayStatus {
-    let state = app.state::<OverlayState>();
+pub fn remove_group(
+    state: &OverlayState,
+    store: &dyn SettingsStore,
+    group_id: u32,
+) -> OverlayStatus {
     let mut groups = state.groups.lock().unpoison();
     if let Some(idx) = groups.iter().position(|g| g.id == group_id) {
         let group = groups.remove(idx);
@@ -205,17 +201,19 @@ pub fn remove_group(app: tauri::AppHandle, group_id: u32) -> OverlayStatus {
     }
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     status
 }
 
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn reorder_group(app: tauri::AppHandle, group_id: u32, direction: String) -> OverlayStatus {
-    let state = app.state::<OverlayState>();
+pub fn reorder_group(
+    state: &OverlayState,
+    store: &dyn SettingsStore,
+    group_id: u32,
+    direction: &str,
+) -> OverlayStatus {
     let mut groups = state.groups.lock().unpoison();
     if let Some(idx) = groups.iter().position(|g| g.id == group_id) {
-        match direction.as_str() {
+        match direction {
             "up" if idx > 0 => { groups.swap(idx, idx - 1); }
             "down" if idx + 1 < groups.len() => { groups.swap(idx, idx + 1); }
             _ => {}
@@ -223,27 +221,29 @@ pub fn reorder_group(app: tauri::AppHandle, group_id: u32, direction: String) ->
     }
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     status
 }
 
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn rename_group(app: tauri::AppHandle, group_id: u32, name: String) -> OverlayStatus {
-    let state = app.state::<OverlayState>();
+pub fn rename_group(
+    state: &OverlayState,
+    store: &dyn SettingsStore,
+    group_id: u32,
+    name: String,
+) -> OverlayStatus {
     let mut groups = state.groups.lock().unpoison();
     if let Some(group) = groups.iter_mut().find(|g| g.id == group_id) {
         group.name = name;
     }
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     status
 }
 
-#[tauri::command]
 pub async fn add_overlay(
-    app: tauri::AppHandle,
+    state: &OverlayState,
+    store: &dyn SettingsStore,
     path: String,
     group_id: Option<u32>,
 ) -> CommandResult<OverlayStatus> {
@@ -257,7 +257,7 @@ pub async fn add_overlay(
         let display_name = std::path::Path::new(&path)
             .file_stem()
             .map_or_else(|| "MBTiles".into(), |s| s.to_string_lossy().to_string());
-        return add_mbtiles_layer(app, path, display_name, group_id).await;
+        return add_mbtiles_layer(state, store, path, display_name, group_id).await;
     }
 
     let kind = kind_for_extension(&path);
@@ -273,8 +273,7 @@ pub async fn add_overlay(
             .map(|s| s.to_string_lossy().to_string());
     }
 
-    let state = app.state::<OverlayState>();
-    ensure_group_exists(&state, &app, group_id).await?;
+    ensure_group_exists(state, store, group_id).await?;
 
     let groups = state.groups.lock().unpoison();
     let group = find_group(&groups, group_id)?;
@@ -282,18 +281,13 @@ pub async fn add_overlay(
     let _ = group.handle.add_kmz_layer(data, Some(path), kind);
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     Ok(status)
 }
 
-#[tauri::command]
-pub async fn fetch_wms_layers(url: String) -> Result<Vec<wms::WmsLayerInfo>, String> {
-    wms::get_capabilities(&url).await
-}
-
-#[tauri::command]
 pub async fn add_wms_layer(
-    app: tauri::AppHandle,
+    state: &OverlayState,
+    store: &dyn SettingsStore,
     url: String,
     layer_name: String,
     display_name: String,
@@ -303,58 +297,45 @@ pub async fn add_wms_layer(
         tracing::warn!("WMS {url} layer {layer_name}: {e}; requesting {}", wms::DEFAULT_CRS);
         wms::DEFAULT_CRS.to_owned()
     });
-    let state = app.state::<OverlayState>();
-    ensure_group_exists(&state, &app, group_id).await?;
+    ensure_group_exists(state, store, group_id).await?;
 
     let groups = state.groups.lock().unpoison();
     let group = find_group(&groups, group_id)?;
     group.handle.add_wms_layer(url, layer_name, crs, display_name);
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     Ok(status)
 }
 
-#[tauri::command]
-pub async fn fetch_arcgis_services(url: String) -> Result<Vec<arcgis::ArcGisServiceInfo>, String> {
-    arcgis::list_services(&url).await
-}
-
-#[tauri::command]
 pub async fn add_arcgis_layer(
-    app: tauri::AppHandle,
+    state: &OverlayState,
+    store: &dyn SettingsStore,
     url: String,
     service_name: String,
     display_name: String,
     group_id: Option<u32>,
 ) -> CommandResult<OverlayStatus> {
-    let state = app.state::<OverlayState>();
-    ensure_group_exists(&state, &app, group_id).await?;
+    ensure_group_exists(state, store, group_id).await?;
 
     let groups = state.groups.lock().unpoison();
     let group = find_group(&groups, group_id)?;
     group.handle.add_arcgis_layer(url, service_name, display_name);
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     Ok(status)
 }
 
-#[tauri::command]
-pub async fn fetch_wmts_layers(url: String) -> Result<Vec<wmts::WmtsLayerInfo>, String> {
-    wmts::get_capabilities(&url).await
-}
-
-#[tauri::command]
 pub async fn add_xyz_layer(
-    app: tauri::AppHandle,
+    state: &OverlayState,
+    store: &dyn SettingsStore,
     url_template: String,
     display_name: String,
     group_id: Option<u32>,
     kind: Option<String>,
 ) -> CommandResult<OverlayStatus> {
-    let state = app.state::<OverlayState>();
-    ensure_group_exists(&state, &app, group_id).await?;
+    ensure_group_exists(state, store, group_id).await?;
 
     let layer_kind = match kind.as_deref() {
         Some("wmts") => LayerKind::Wmts,
@@ -367,38 +348,35 @@ pub async fn add_xyz_layer(
     group.handle.add_xyz_layer_with_kind(url_template, display_name, layer_kind);
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     Ok(status)
 }
 
-#[tauri::command]
 pub async fn add_mbtiles_layer(
-    app: tauri::AppHandle,
+    state: &OverlayState,
+    store: &dyn SettingsStore,
     path: String,
     display_name: String,
     group_id: Option<u32>,
 ) -> CommandResult<OverlayStatus> {
-    let state = app.state::<OverlayState>();
-    ensure_group_exists(&state, &app, group_id).await?;
+    ensure_group_exists(state, store, group_id).await?;
 
     let groups = state.groups.lock().unpoison();
     let group = find_group(&groups, group_id)?;
     group.handle.add_mbtiles_layer(path, display_name)?;
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     Ok(status)
 }
 
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
 pub fn move_layer(
-    app: tauri::AppHandle,
+    state: &OverlayState,
+    store: &dyn SettingsStore,
     layer_id: u32,
     from_group_id: u32,
     to_group_id: u32,
 ) -> CommandResult<OverlayStatus> {
-    let state = app.state::<OverlayState>();
     let groups = state.groups.lock().unpoison();
 
     let from = groups.iter().find(|g| g.id == from_group_id)
@@ -412,14 +390,16 @@ pub fn move_layer(
 
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     Ok(status)
 }
 
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn remove_overlay(app: tauri::AppHandle, group_id: u32, layer_id: u32) -> OverlayStatus {
-    let state = app.state::<OverlayState>();
+pub fn remove_overlay(
+    state: &OverlayState,
+    store: &dyn SettingsStore,
+    group_id: u32,
+    layer_id: u32,
+) -> OverlayStatus {
     let mut groups = state.groups.lock().unpoison();
     if let Some(group) = groups.iter().find(|g| g.id == group_id) {
         group.handle.remove_layer(layer_id);
@@ -431,45 +411,53 @@ pub fn remove_overlay(app: tauri::AppHandle, group_id: u32, layer_id: u32) -> Ov
     }
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     status
 }
 
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn rename_layer(app: tauri::AppHandle, group_id: u32, layer_id: u32, name: String) -> OverlayStatus {
-    let state = app.state::<OverlayState>();
+pub fn rename_layer(
+    state: &OverlayState,
+    store: &dyn SettingsStore,
+    group_id: u32,
+    layer_id: u32,
+    name: String,
+) -> OverlayStatus {
     let groups = state.groups.lock().unpoison();
     if let Some(group) = groups.iter().find(|g| g.id == group_id) {
         group.handle.rename_layer(layer_id, name);
     }
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     status
 }
 
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn set_group_visible(app: tauri::AppHandle, group_id: u32, visible: bool) -> OverlayStatus {
-    let state = app.state::<OverlayState>();
+pub fn set_group_visible(
+    state: &OverlayState,
+    store: &dyn SettingsStore,
+    group_id: u32,
+    visible: bool,
+) -> OverlayStatus {
     let groups = state.groups.lock().unpoison();
     if let Some(group) = groups.iter().find(|g| g.id == group_id) {
         group.handle.set_all_visible(visible);
     }
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     status
 }
 
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn reorder_layer(app: tauri::AppHandle, group_id: u32, layer_id: u32, direction: String) -> OverlayStatus {
-    let state = app.state::<OverlayState>();
+pub fn reorder_layer(
+    state: &OverlayState,
+    store: &dyn SettingsStore,
+    group_id: u32,
+    layer_id: u32,
+    direction: &str,
+) -> OverlayStatus {
     let groups = state.groups.lock().unpoison();
     if let Some(group) = groups.iter().find(|g| g.id == group_id) {
-        match direction.as_str() {
+        match direction {
             "up" => { group.handle.move_layer_up(layer_id); }
             "down" => { group.handle.move_layer_down(layer_id); }
             _ => {}
@@ -477,47 +465,42 @@ pub fn reorder_layer(app: tauri::AppHandle, group_id: u32, layer_id: u32, direct
     }
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     status
 }
 
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn set_layer_visible(app: tauri::AppHandle, group_id: u32, layer_id: u32, visible: bool) -> OverlayStatus {
-    let state = app.state::<OverlayState>();
+pub fn set_layer_visible(
+    state: &OverlayState,
+    store: &dyn SettingsStore,
+    group_id: u32,
+    layer_id: u32,
+    visible: bool,
+) -> OverlayStatus {
     let groups = state.groups.lock().unpoison();
     if let Some(group) = groups.iter().find(|g| g.id == group_id) {
         group.handle.set_layer_visible(layer_id, visible);
     }
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     status
 }
 
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn set_layer_opacity(app: tauri::AppHandle, group_id: u32, layer_id: u32, opacity: f32) -> OverlayStatus {
-    let state = app.state::<OverlayState>();
+pub fn set_layer_opacity(
+    state: &OverlayState,
+    store: &dyn SettingsStore,
+    group_id: u32,
+    layer_id: u32,
+    opacity: f32,
+) -> OverlayStatus {
     let groups = state.groups.lock().unpoison();
     if let Some(group) = groups.iter().find(|g| g.id == group_id) {
         group.handle.set_layer_opacity(layer_id, opacity);
     }
     let status = build_status(&groups);
     drop(groups);
-    save_groups(&app);
+    save_groups(state, store);
     status
-}
-
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn update_apple_urls(
-    app: tauri::AppHandle,
-    access_key: String,
-    map_version: Option<String>,
-    sat_version: Option<String>,
-) -> OverlayStatus {
-    apply_apple_credentials(&app, &access_key, map_version.as_deref(), sat_version.as_deref())
 }
 
 /// Rewrites every live Apple layer's tile URL with a fresh access key and per-kind
@@ -526,13 +509,12 @@ pub fn update_apple_urls(
 /// (only the `sat` flag is), so there is nothing new to write — and the refresher
 /// runs at startup before the overlays are restored, so a save here would persist
 /// the still-empty group set over the saved overlays and wipe them.
-pub(crate) fn apply_apple_credentials(
-    app: &tauri::AppHandle,
+pub fn apply_apple_credentials(
+    state: &OverlayState,
     access_key: &str,
     map_version: Option<&str>,
     sat_version: Option<&str>,
 ) -> OverlayStatus {
-    let state = app.state::<OverlayState>();
     let groups = state.groups.lock().unpoison();
     for group in groups.iter() {
         let layers = group.handle.state.layers.read().unpoison();
@@ -556,25 +538,20 @@ pub(crate) fn apply_apple_credentials(
     status
 }
 
-#[tauri::command]
-#[allow(clippy::needless_pass_by_value)]
-pub fn get_overlay_status(app: tauri::AppHandle) -> OverlayStatus {
-    let state = app.state::<OverlayState>();
+pub fn get_overlay_status(state: &OverlayState) -> OverlayStatus {
     let groups = state.groups.lock().unpoison();
     build_status(&groups)
 }
 
-#[tauri::command]
-pub async fn restore_overlays(app: tauri::AppHandle) -> OverlayStatus {
-    let state = app.state::<OverlayState>();
-    let stored = load_saved(&app);
-    let settings = settings::load(&app);
-    let apple = AppleCreds {
-        access_key: settings.apple_access_key,
-        map_version: settings.apple_map_version,
-        sat_version: settings.apple_sat_version,
-    };
-    restore_groups(&state, stored, &apple, tile_server::start).await;
+/// Replaces the live groups with the ones saved in `store`, rebuilding Apple
+/// layer URLs from `apple`.
+pub async fn restore_overlays(
+    state: &OverlayState,
+    store: &dyn SettingsStore,
+    apple: &AppleCreds,
+) -> OverlayStatus {
+    let stored = load_saved(store);
+    restore_groups(state, stored, apple, tile_server::start).await;
 
     let groups = state.groups.lock().unpoison();
     build_status(&groups)
@@ -639,7 +616,7 @@ async fn restore_groups<F, Fut>(
 
 async fn ensure_group_exists(
     state: &OverlayState,
-    app: &tauri::AppHandle,
+    store: &dyn SettingsStore,
     group_id: Option<u32>,
 ) -> CommandResult<()> {
     let has_target = {
@@ -665,7 +642,7 @@ async fn ensure_group_exists(
         drop(groups);
         // Save the new group and the advanced id mark right away, so its id is
         // never handed out again even if the add that needed it fails.
-        save_groups(app);
+        save_groups(state, store);
     } else {
         let _ = handle.shutdown_tx.send(true);
     }

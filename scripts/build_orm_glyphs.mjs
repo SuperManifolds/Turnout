@@ -3,7 +3,7 @@
 //
 // Writes two trees of `<fontstack>/<start>-<end>.pbf`:
 //   --bundled <dir>  every range the non-CJK fonts cover, embedded in the app
-//                    (src-tauri/resources/orm/glyphs)
+//                    (crates/turnout-backend/resources/orm/glyphs)
 //   --server <dir>   every one of the 256 ranges of every fontstack, CJK included,
 //                    empty where no font has glyphs; served at orm.sorlie.io/glyphs/
 //
@@ -11,7 +11,7 @@
 // and point NODE_PATH at it:
 //   npm install --prefix /tmp/fontnik fontnik@0.7.7
 //   NODE_PATH=/tmp/fontnik/node_modules node scripts/build_orm_glyphs.mjs \
-//     --bundled src-tauri/resources/orm/glyphs --server /tmp/orm-font
+//     --bundled crates/turnout-backend/resources/orm/glyphs --server /tmp/orm-font
 //
 // Fonts are downloaded once into --fonts (default: a cache dir in the system temp).
 

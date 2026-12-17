@@ -218,12 +218,6 @@ fn sort_best_first(mut ranked: Vec<(u8, GpuInfo)>) -> Vec<GpuInfo> {
     ranked.into_iter().map(|(_, g)| g).collect()
 }
 
-/// Lists the available GPUs for the settings picker, best-hardware-first.
-#[tauri::command]
-pub fn list_gpu_adapters() -> Vec<GpuInfo> {
-    list_gpus()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{is_software_type, list_gpus, rank};

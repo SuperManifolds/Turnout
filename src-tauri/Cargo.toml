@@ -7,7 +7,7 @@ edition = "2024"
 workspace = true
 
 [dependencies]
-turnout-core = { path = "../core" }
+turnout-backend = { path = "../crates/turnout-backend" }
 tauri = { version = "2", features = ["devtools", "tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
@@ -17,36 +17,13 @@ tauri-plugin-single-instance = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 dirs-next = "2.0"
-reqwest = { version = "0.12", features = ["rustls-tls", "http2"], default-features = false }
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
-base64 = "0.22.1"
-axum = "0.8"
-tower-http = { version = "0.6", features = ["cors"] }
-tiny-skia = "0.11"
-futures = "0.3"
-# Used only to enumerate the machine's GPUs for the settings picker (list_gpus).
-# NOT the maplibre `wgpu` backend feature (that upstream backend does not build);
-# the wgpu crate on its own reads adapter names fine.
-wgpu = "29.0.0"
-lru = "0.16.3"
-quick-xml = "0.37"
-tokio = { version = "1", features = ["net"] }
-rusqlite = { version = "0.34", features = ["bundled"] }
-maplibre_native = { git = "https://github.com/SuperManifolds/maplibre-native-rs", rev = "7540980", features = ["json", "tokio"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# Crash reporting, traces, logs and metrics. rustls transport only, with no
-# native-tls/openssl, matching the app's rustls-only reqwest. tauri-plugin-sentry
-# turns on sentry's minidump feature (native crash capture) and injects
-# @sentry/browser into the webview.
-sentry = { version = "0.49.6", default-features = false, features = ["backtrace", "contexts", "debug-images", "panic", "reqwest", "rustls", "release-health", "tracing", "logs", "metrics"] }
+# Error, log and breadcrumb layers for `tracing`; the client itself starts in
+# `turnout_backend::crash_reporting`. tauri-plugin-sentry injects @sentry/browser
+# into the webview.
+sentry = { version = "0.49.6", default-features = false, features = ["tracing"] }
 tauri-plugin-sentry = "0.9"
-sysinfo = { version = "0.38.4", default-features = false, features = ["system", "disk"] }
-proj4rs = { version = "0.3.1", features = ["crs-definitions"] }
-
-# Read the Vulkan driver (ICD) and implicit-layer registry for crash diagnostics.
-[target.'cfg(windows)'.dependencies]
-winreg = "0.55"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
