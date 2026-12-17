@@ -34,6 +34,9 @@
 //! unless every render succeeds, 140 draws more than 100 and the two 100 renders
 //! match. With `OUT_DIR` it saves the renders as PNGs there.
 //!
+//! `orm-bench workers TILES_FILE N [HOLD_SECS]` measures N render workers on a
+//! tile list, for the memory and throughput budget (see `workers.rs`).
+//!
 //! `orm-bench visibility [OUT_DIR] [--2x]` checks that one renderer switched
 //! between option sets with `global-state`, as the app's workers do, draws what a
 //! renderer of each set's specialized style draws (see `visibility.rs`), and
@@ -42,6 +45,7 @@
 
 mod visibility;
 mod visibility_impact;
+mod workers;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
@@ -238,7 +242,12 @@ struct Drawn {
 impl Drawn {
     fn of(img: &Image) -> Self {
         let raw = img.as_image().as_raw();
-        let pixels = raw.chunks_exact(4).filter(|px| px[3] != 0).count();
+        let pixels = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] != 0)
+            .count();
         Self {
             pixels,
             hash: fnv1a(FNV_OFFSET, raw),
@@ -635,12 +644,13 @@ fn missing_glyph_file(error: &RenderingError) -> Option<PathBuf> {
 
 /// `stack/range` of a glyph range file path.
 fn stack_range(path: &Path) -> String {
-    let range = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let range = path
+        .file_stem()
+        .map_or_default(|s| s.to_string_lossy().into_owned());
     let stack = path
         .parent()
         .and_then(Path::file_name)
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|s| s.to_string_lossy().into_owned());
     format!("{stack}/{range}")
 }
 
@@ -740,6 +750,19 @@ fn glyphs_check() -> bool {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("workers") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let (Some(tiles), Some(Ok(workers))) = (args.first(), args.get(1).map(|n| n.parse()))
+        else {
+            eprintln!("usage: orm-bench workers TILES_FILE N [HOLD_SECS]");
+            std::process::exit(2);
+        };
+        let hold = args.get(2).and_then(|s| s.parse().ok());
+        if !workers::workers_bench(Path::new(tiles), workers, hold) {
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("visibility") {
         let args: Vec<String> = std::env::args().skip(2).collect();
         let pixel_ratio = if args.iter().any(|a| a == "--2x") { 2.0 } else { 1.0 };

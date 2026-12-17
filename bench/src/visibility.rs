@@ -152,8 +152,10 @@ fn differing_pixels(a: &Image, b: &Image) -> usize {
     if a.len() != b.len() {
         return a.len().max(b.len()) / 4;
     }
-    a.chunks_exact(4)
-        .zip(b.chunks_exact(4))
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
         .filter(|(p, q)| p != q)
         .count()
 }
