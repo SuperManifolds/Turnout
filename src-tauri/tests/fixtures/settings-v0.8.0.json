@@ -1,0 +1,214 @@
+{
+  "apple_access_key": "fixture-apple-access-key",
+  "apple_auto_refresh": true,
+  "apple_map_version": "12707",
+  "apple_sat_version": "10153",
+  "check_for_updates": true,
+  "crash_reporting": false,
+  "gpu_adapter": "NVIDIA GeForce RTX 4070",
+  "last_seen_version": "0.8.0",
+  "map_labels_language": "nb",
+  "map_theme": "dark",
+  "mods_dir_override": null,
+  "orm_base_default_v2": true,
+  "orm_base_url": null,
+  "orm_controls": "presets",
+  "orm_options": {
+    "allDates": false,
+    "bearing": null,
+    "boxes": "none",
+    "catenaries": "none",
+    "date": 2026,
+    "hillshade": false,
+    "levels": [
+      "-5",
+      "-4",
+      "-3",
+      "-2",
+      "-1",
+      "0",
+      "1",
+      "2",
+      "3",
+      "4",
+      "5"
+    ],
+    "nimbyScale": 120,
+    "openHistoricalMap": false,
+    "pitched": false,
+    "platforms": "plain",
+    "pois": [
+      "radio",
+      "facility",
+      "equipment",
+      "level_crossing",
+      "train_protection"
+    ],
+    "showAbandonedInfrastructure": false,
+    "showConstructionInfrastructure": true,
+    "showProposedInfrastructure": true,
+    "showRazedInfrastructure": false,
+    "signals": [
+      "speed"
+    ],
+    "speedUnit": "tagged",
+    "stationLowZoomLabel": "label",
+    "stations": "station",
+    "substations": "none",
+    "switches": "plain",
+    "theme": "dark",
+    "tracks": "speed"
+  },
+  "orm_theme_chosen_v1": true,
+  "overlay_groups": [
+    {
+      "id": 0,
+      "layers": [
+        {
+          "kind": "kmz",
+          "name": "Bergen tram 2030",
+          "opacity": 1.0,
+          "path": "/Users/ingrid/Documents/NIMBY/bybanen-2030.kmz",
+          "visible": true
+        },
+        {
+          "kind": "shp",
+          "name": "Kommunegrenser",
+          "opacity": 0.5,
+          "path": "/Users/ingrid/Documents/NIMBY/kommuner/kommuner.shp",
+          "visible": false
+        },
+        {
+          "kind": "geoJson",
+          "name": "Stations",
+          "opacity": 0.800000011920929,
+          "path": "/Users/ingrid/Documents/NIMBY/stations.geojson",
+          "visible": true
+        }
+      ],
+      "name": "Reference"
+    },
+    {
+      "id": 1,
+      "layers": [
+        {
+          "kind": "wms",
+          "name": "Ortofoto",
+          "opacity": 0.75,
+          "visible": true,
+          "wms_crs": "EPSG:3301",
+          "wms_layer": "EESTIFOTO",
+          "wms_url": "https://kaart.maaamet.ee/wms/fotokaart"
+        },
+        {
+          "kind": "wms",
+          "name": "Raudtee",
+          "opacity": 1.0,
+          "visible": true,
+          "wms_layer": "raudtee",
+          "wms_url": "https://kaart.maaamet.ee/wms/alus"
+        },
+        {
+          "arcgis_service": "RailNetwork",
+          "arcgis_url": "https://services.arcgis.com/rail/ArcGIS/rest/services",
+          "kind": "arcGis",
+          "name": "Railway network",
+          "opacity": 0.6000000238418579,
+          "visible": true
+        }
+      ],
+      "name": "Maa-amet"
+    },
+    {
+      "id": 2,
+      "layers": [
+        {
+          "kind": "xyz",
+          "name": "CartoMetro Oslo",
+          "opacity": 1.0,
+          "visible": true,
+          "xyz_url": "http://127.0.0.1:17972/oslo/{z}/{x}/{y}.png"
+        },
+        {
+          "kind": "wmts",
+          "name": "Topo",
+          "opacity": 0.4000000059604645,
+          "visible": true,
+          "xyz_url": "https://cache.kartverket.no/v1/wmts/1.0.0/topo/default/webmercator/{z}/{y}/{x}.png"
+        }
+      ],
+      "name": "Metro maps"
+    },
+    {
+      "id": 119,
+      "layers": [
+        {
+          "kind": "apple",
+          "name": "Apple map",
+          "opacity": 1.0,
+          "sat": false,
+          "visible": true
+        },
+        {
+          "kind": "apple",
+          "name": "Apple satellite",
+          "opacity": 1.0,
+          "visible": false,
+          "xyz_url": "https://sat-cdn.apple-mapkit.com/tile?style=7&size=1&scale=1&z={z}&x={x}&y={y}&v=10153&accessKey=fixture-tile-access-key"
+        },
+        {
+          "kind": "bing",
+          "name": "Bing aerial",
+          "opacity": 0.8999999761581421,
+          "visible": true,
+          "xyz_url": "https://ecn.t0.tiles.virtualearth.net/tiles/a{q}?g=1&mkt=en"
+        },
+        {
+          "kind": "mbTiles",
+          "name": "Bergen 2019",
+          "opacity": 1.0,
+          "path": "/Volumes/Archive/tiles/bergen-2019.mbtiles",
+          "visible": true
+        }
+      ],
+      "name": "Imagery"
+    },
+    {
+      "id": 5,
+      "layers": [
+        {
+          "kind": "xyz",
+          "name": "OSM",
+          "opacity": 1.0,
+          "visible": true,
+          "xyz_url": "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+        },
+        {
+          "kind": "pmTiles",
+          "name": "Vector rail",
+          "opacity": 1.0,
+          "pmtiles_layer": "rail",
+          "pmtiles_url": "https://orm.sorlie.io/pmtiles/rail.pmtiles",
+          "visible": true
+        },
+        {
+          "kind": "xyz",
+          "name": "OpenTopoMap",
+          "opacity": 0.5,
+          "visible": false,
+          "xyz_url": "https://a.tile.opentopomap.org/{z}/{x}/{y}.png"
+        }
+      ],
+      "name": "Newer build"
+    }
+  ],
+  "overpass_timeout": 90,
+  "run_count": 37,
+  "tutorial_completed": true,
+  "tutorial_completed_v2": true,
+  "type_speed_overrides": {
+    "light_rail": 70,
+    "rail": 160,
+    "subway": 80
+  }
+}
