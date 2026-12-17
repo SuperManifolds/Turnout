@@ -1,0 +1,251 @@
+{
+  "orm_defaults": {
+    "date": 2026,
+    "allDates": false,
+    "theme": "light",
+    "bearing": null,
+    "pitched": false,
+    "stationLowZoomLabel": "label",
+    "showConstructionInfrastructure": true,
+    "showProposedInfrastructure": true,
+    "showAbandonedInfrastructure": false,
+    "showRazedInfrastructure": false,
+    "openHistoricalMap": false,
+    "hillshade": false,
+    "stations": "station",
+    "pois": [
+      "radio",
+      "facility",
+      "equipment",
+      "level_crossing",
+      "train_protection"
+    ],
+    "platforms": "plain",
+    "substations": "none",
+    "boxes": "none",
+    "catenaries": "none",
+    "switches": "plain",
+    "signals": [],
+    "tracks": "usage",
+    "levels": [
+      "-5",
+      "-4",
+      "-3",
+      "-2",
+      "-1",
+      "0",
+      "1",
+      "2",
+      "3",
+      "4",
+      "5"
+    ],
+    "speedUnit": "tagged",
+    "nimbyScale": 100
+  },
+  "details_off": [
+    [
+      "stations",
+      "none"
+    ],
+    [
+      "platforms",
+      "none"
+    ],
+    [
+      "switches",
+      "none"
+    ],
+    [
+      "signals",
+      []
+    ],
+    [
+      "catenaries",
+      "none"
+    ],
+    [
+      "boxes",
+      "none"
+    ],
+    [
+      "substations",
+      "none"
+    ],
+    [
+      "pois",
+      []
+    ]
+  ],
+  "classic_presets": [
+    [
+      "Infrastructure",
+      [
+        [
+          "tracks",
+          "usage"
+        ],
+        [
+          "stations",
+          "station"
+        ],
+        [
+          "platforms",
+          "plain"
+        ],
+        [
+          "switches",
+          "plain"
+        ],
+        [
+          "pois",
+          [
+            "radio",
+            "facility",
+            "equipment",
+            "level_crossing",
+            "train_protection"
+          ]
+        ]
+      ]
+    ],
+    [
+      "Speed",
+      [
+        [
+          "tracks",
+          "speed"
+        ],
+        [
+          "signals",
+          [
+            "speed"
+          ]
+        ]
+      ]
+    ],
+    [
+      "Signals",
+      [
+        [
+          "tracks",
+          "train_protection"
+        ],
+        [
+          "signals",
+          [
+            "main",
+            "distant",
+            "train_protection",
+            "station",
+            "radio",
+            "shunting",
+            "other"
+          ]
+        ],
+        [
+          "boxes",
+          "plain"
+        ],
+        [
+          "pois",
+          [
+            "train_protection"
+          ]
+        ]
+      ]
+    ],
+    [
+      "Electrification",
+      [
+        [
+          "tracks",
+          "voltage_frequency"
+        ],
+        [
+          "signals",
+          [
+            "electricity"
+          ]
+        ],
+        [
+          "catenaries",
+          "plain"
+        ],
+        [
+          "substations",
+          "plain"
+        ]
+      ]
+    ],
+    [
+      "Track",
+      [
+        [
+          "tracks",
+          "gauge"
+        ]
+      ]
+    ],
+    [
+      "Operator",
+      [
+        [
+          "tracks",
+          "operator"
+        ],
+        [
+          "stations",
+          "operator"
+        ],
+        [
+          "boxes",
+          "operator"
+        ]
+      ]
+    ],
+    [
+      "Route",
+      [
+        [
+          "tracks",
+          "routes"
+        ],
+        [
+          "stations",
+          "station"
+        ]
+      ]
+    ]
+  ],
+  "views": [
+    [
+      "standard",
+      "Infrastructure"
+    ],
+    [
+      "speed",
+      "Speed"
+    ],
+    [
+      "signals",
+      "Signals"
+    ],
+    [
+      "electrification",
+      "Electrification"
+    ],
+    [
+      "track",
+      "Track"
+    ],
+    [
+      "operator",
+      "Operator"
+    ],
+    [
+      "route",
+      "Route"
+    ]
+  ]
+}

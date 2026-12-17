@@ -33,8 +33,6 @@ const OUT_TILE: u32 = 256;
 const CM_BASE: &str = "https://cartometro.com/images-maps";
 const CM_TILE: u32 = 300;
 pub(crate) const PREFERRED_PORT: u16 = 17972;
-const BIND_ATTEMPTS: u32 = 10;
-const BIND_RETRY_DELAY: Duration = Duration::from_millis(50);
 const OUT_CACHE_CAPACITY: usize = 512;
 const SRC_CACHE_CAPACITY: usize = 512;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -272,10 +270,10 @@ pub struct CartoMetroState {
 }
 
 async fn start() -> CommandResult<ServerHandle> {
-    let listener = server_core::bind_with_retry(PREFERRED_PORT, BIND_ATTEMPTS, BIND_RETRY_DELAY)
+    let listener = server_core::bind_with_retry(PREFERRED_PORT)
         .await
-        .map_err(CommandError::Server)?;
-    let port = listener.local_addr().map_err(|e| CommandError::Server(e.to_string()))?.port();
+        .map_err(|e| CommandError::Server(e.to_string()))?;
+    let port = PREFERRED_PORT;
     let client = server_core::http_client(HTTP_TIMEOUT).map_err(|e| CommandError::Server(e.to_string()))?;
 
     let data = Arc::new(ServerData {
