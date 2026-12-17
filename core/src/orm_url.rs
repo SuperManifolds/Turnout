@@ -63,6 +63,23 @@ pub fn canonical(query: &str, defaults: &Map<String, Value>) -> String {
     encode(&decode(query, defaults), defaults)
 }
 
+/// The `(zoom, lat, lng)` of an `OpenRailwayMap` link such as
+/// `https://openrailwaymap.app/#view=17.33/55.86/-4.25&style=speed`, read from
+/// the `view` part of its fragment.
+#[must_use]
+pub fn parse_orm_link(text: &str) -> Option<(f64, f64, f64)> {
+    let url = url::Url::parse(text.trim()).ok()?;
+    let fragment = url.fragment()?;
+    let view = fragment
+        .split('&')
+        .find_map(|part| part.strip_prefix("view="))?;
+    let parts: Vec<&str> = view.split('/').collect();
+    let zoom = parts.first()?.parse::<f64>().ok()?;
+    let lat = parts.get(1)?.parse::<f64>().ok()?;
+    let lng = parts.get(2)?.parse::<f64>().ok()?;
+    Some((zoom, lat, lng))
+}
+
 fn to_text(value: &Value) -> Option<String> {
     match value {
         Value::String(s) => Some(s.clone()),
@@ -169,5 +186,19 @@ mod tests {
         let b = canonical("date=1990&tracks=maxspeed&signals=electricity", &defaults());
         assert_eq!(a, b);
         assert_eq!(encode(&decode(&a, &defaults()), &defaults()), a);
+    }
+
+    #[test]
+    fn reads_the_view_of_an_orm_link() {
+        assert_eq!(
+            parse_orm_link(" https://openrailwaymap.app/#view=17.33/55.86/-4.25&style=speed "),
+            Some((17.33, 55.86, -4.25))
+        );
+        assert_eq!(
+            parse_orm_link("https://openrailwaymap.app/#style=speed&view=9/34.2/-117.3"),
+            Some((9.0, 34.2, -117.3))
+        );
+        assert_eq!(parse_orm_link("https://openrailwaymap.app/"), None);
+        assert_eq!(parse_orm_link("not a url"), None);
     }
 }

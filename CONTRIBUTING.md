@@ -41,15 +41,7 @@ cd turnout
 cargo tauri dev
 ```
 
-4. **Run CLI tools**
-
-```bash
-# Import ORM tracks
-cargo run --bin import_orm -- data/san_bernardino_tracks.json output.nrclip
-
-# Generate test blueprints
-cargo run --bin generate -- --simple --count=20
-```
+The `.nrclip` CLI tools live on the `archive/nrclip-tools` branch.
 
 ## Development Workflow
 
@@ -121,29 +113,21 @@ git push origin yourname/123-your-branch-name
 turnout/
 ├── core/               # Core library (no I/O, no UI)
 │   └── src/
-│       ├── types/      # NrclipRead/NrclipWrite data types (track, signal, etc.)
-│       ├── import.rs   # ORM Overpass JSON → .nrclip pipeline
-│       ├── geojson.rs  # OSM JSON → GeoJSON for map preview
-│       ├── wire.rs     # Binary wire format (PayloadReader/PayloadWriter)
-│       ├── nrc1.rs     # NRC1 container (header + zstd + checksum)
-│       ├── hobby.rs    # Game's spline algorithm (reverse engineered)
-│       └── wyhash_nrc1.rs  # Custom wyhash checksum
-├── cli/                # CLI tools (import_orm, generate, compare_orm, etc.)
+│       ├── geo.rs      # Tile and Web Mercator math
+│       ├── kml.rs      # KML/KMZ overlays
+│       └── orm_*.rs    # OpenRailwayMap style, URL options, presets, levels
 ├── web/                # Leptos WASM frontend
 │   └── src/
 │       └── components/ # UI components (map, search, settings, etc.)
 ├── src-tauri/          # Tauri desktop wrapper
 ├── static/             # JS bridge, HTML template
-├── style/              # SCSS stylesheets
-├── data/               # Test track data (Overpass JSON)
-└── test_blueprints/    # Reference .nrclip files for verification
+└── style/              # SCSS stylesheets
 ```
 
 ## Reporting Issues
 
 - Include as much detail as possible
-- For blueprint issues, include the ORM link and a screenshot
-- For import issues, include the Overpass JSON if possible
+- For overlay issues, include the ORM link and a screenshot
 
 ## Questions?
 
