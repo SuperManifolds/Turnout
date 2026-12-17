@@ -7846,6 +7846,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "turnout-updater"
+version = "0.8.0"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "minisign-verify",
+ "reqwest 0.12.28",
+ "semver",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.19",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "turnout-web"
 version = "0.8.0"
 dependencies = [

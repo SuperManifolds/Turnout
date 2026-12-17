@@ -1,0 +1,33 @@
+[package]
+name = "turnout-updater"
+version = "0.8.0"
+edition = "2024"
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# Exposes `test_support::FakeServer` and `UpdaterConfig::allow_http_loopback`
+# for tests in other crates.
+test-support = []
+
+[dependencies]
+base64 = "0.22.1"
+minisign-verify = "0.3"
+reqwest = { version = "0.12", features = ["rustls-tls", "http2"], default-features = false }
+semver = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.20"
+thiserror = "2"
+
+[target.'cfg(unix)'.dependencies]
+flate2 = "1"
+tar = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
