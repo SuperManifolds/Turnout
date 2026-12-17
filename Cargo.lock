@@ -7881,7 +7881,6 @@ name = "turnout-cli"
 version = "0.8.0"
 dependencies = [
  "anyhow",
- "dirs-next",
  "image",
  "serde_json",
  "turnout-core",

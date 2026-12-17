@@ -28,8 +28,7 @@ fn main() -> Result<()> {
                 }
             }
 
-            for ti in 0..clip.tracks.len().min(3) {
-                let t = &clip.tracks[ti];
+            for (ti, t) in clip.tracks.iter().enumerate().take(3) {
                 eprintln!("  track[{ti}]: id={} type={} pos=({:.1},{:.1})", t.node_id, t.track_type, t.x, t.y);
             }
         }

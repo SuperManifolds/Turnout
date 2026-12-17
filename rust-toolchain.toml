@@ -8,7 +8,7 @@
 # Bump this deliberately, as a reviewed one-line change; everyone then picks it up
 # automatically on their next cargo invocation.
 [toolchain]
-channel = "1.97.1"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
 # Every target any workflow builds for. The release cross-compiles both macOS
 # arches (x86 on the arm64 runner needs x86_64-apple-darwin explicitly); the
