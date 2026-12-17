@@ -135,7 +135,7 @@ mod tests {
             expand_bands(["elevated", "ground"]),
             ["0", "1", "2", "3", "4", "5"]
         );
-        assert!(expand_bands([]).is_empty());
+        assert_eq!(expand_bands([]), [] as [&str; 0]);
     }
 
     #[test]
