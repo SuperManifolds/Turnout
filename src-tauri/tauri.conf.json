@@ -33,13 +33,13 @@
       "minimumSystemVersion": "14.3"
     },
     "icon": [
-      "icons/32x32.png",
-      "icons/64x64.png",
-      "icons/128x128.png",
-      "icons/128x128@2x.png",
-      "icons/icon.icns",
-      "icons/icon.ico",
-      "icons/icon.png"
+      "../crates/turnout-app/icons/32x32.png",
+      "../crates/turnout-app/icons/64x64.png",
+      "../crates/turnout-app/icons/128x128.png",
+      "../crates/turnout-app/icons/128x128@2x.png",
+      "../crates/turnout-app/icons/icon.icns",
+      "../crates/turnout-app/icons/icon.ico",
+      "../crates/turnout-app/icons/icon.png"
     ]
   },
   "plugins": {

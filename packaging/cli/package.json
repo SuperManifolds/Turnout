@@ -1,0 +1,8 @@
+{
+  "name": "turnout-packaging-cli",
+  "private": true,
+  "description": "Pins the Tauri CLI that bundles and signs Turnout's release artifacts.",
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
+  }
+}

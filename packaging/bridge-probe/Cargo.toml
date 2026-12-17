@@ -1,0 +1,19 @@
+[package]
+name = "turnout-tauri"
+version = "0.8.0"
+edition = "2024"
+publish = false
+description = "Bridge-test probe: v0.8.0's updater pointed at a loopback latest.json"
+
+# A workspace of its own, so the probe keeps the Tauri versions v0.8.0 shipped
+# with in its own lockfile.
+[workspace]
+
+[dependencies]
+tauri = "=2.12.5"
+tauri-plugin-updater = "=2.14.1"
+# generate_context! emits the plugin config as serde_json values.
+serde_json = "1"
+
+[build-dependencies]
+tauri-build = "=2.7.4"

@@ -1,0 +1,38 @@
+{
+  "check_for_updates": true,
+  "map_theme": "system",
+  "orm_base_url": "https://orm.sorlie.io",
+  "orm_options": {
+    "theme": "light",
+    "view": "standard",
+    "nimbyScale": 1.0
+  },
+  "tutorial_completed_v2": true,
+  "apple_auto_refresh": true,
+  "crash_reporting": true,
+  "gpu_adapter": null,
+  "overlay_groups": [
+    {
+      "id": 1,
+      "name": "Bergen",
+      "layers": [
+        {
+          "name": "CartoMetro Oslo",
+          "visible": true,
+          "opacity": 0.8,
+          "kind": "xyz",
+          "xyz_url": "http://127.0.0.1:17972/oslo/{z}/{x}/{y}.png"
+        },
+        {
+          "name": "Kartverket topo",
+          "visible": true,
+          "opacity": 0.6,
+          "kind": "wms",
+          "wms_url": "https://wms.geonorge.no/skwms1/wms.topo",
+          "wms_layer": "topo",
+          "wms_crs": "EPSG:3857"
+        }
+      ]
+    }
+  ]
+}

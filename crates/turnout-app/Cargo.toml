@@ -1,0 +1,53 @@
+[package]
+name = "turnout-app"
+version = "1.0.0-rc.1"
+edition = "2024"
+description = "Turnout serves map overlays to NIMBY Rails"
+default-run = "turnout-tauri"
+
+[lints]
+workspace = true
+
+# The binary keeps the Tauri-era name: Steam launch options, the NSIS
+# uninstall entry and the Linux desktop file all name `turnout-tauri`.
+[[bin]]
+name = "turnout-tauri"
+path = "src/main.rs"
+
+# Linux packages built by `.github/scripts/package_linux.sh` (cargo-deb and
+# cargo-generate-rpm with `--no-build`). Names and paths match the v0.8.0
+# packages so `dpkg -i` and `rpm -U` upgrade them in place. Depends come from the
+# binary's linked libraries only, which a v0.8.0 install already has.
+[package.metadata.deb]
+name = "turnout"
+maintainer = "sorlie"
+copyright = "sorlie"
+license-file = ["../../LICENSE", "0"]
+revision = ""
+section = "misc"
+priority = "optional"
+depends = "$auto"
+extended-description = "Serves map overlays to NIMBY Rails."
+assets = [
+    ["target/release/turnout-tauri", "usr/bin/", "755"],
+    ["../../packaging/linux/Turnout.desktop", "usr/share/applications/", "644"],
+    ["icons/32x32.png", "usr/share/icons/hicolor/32x32/apps/turnout-tauri.png", "644"],
+    ["icons/64x64.png", "usr/share/icons/hicolor/64x64/apps/turnout-tauri.png", "644"],
+    ["icons/128x128.png", "usr/share/icons/hicolor/128x128/apps/turnout-tauri.png", "644"],
+    ["icons/128x128@2x.png", "usr/share/icons/hicolor/256x256@2/apps/turnout-tauri.png", "644"],
+    ["icons/icon.png", "usr/share/icons/hicolor/512x512/apps/turnout-tauri.png", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "turnout"
+license = "MIT"
+summary = "Serves map overlays to NIMBY Rails"
+assets = [
+    { source = "target/release/turnout-tauri", dest = "/usr/bin/turnout-tauri", mode = "755" },
+    { source = "../../packaging/linux/Turnout.desktop", dest = "/usr/share/applications/Turnout.desktop", mode = "644" },
+    { source = "icons/32x32.png", dest = "/usr/share/icons/hicolor/32x32/apps/turnout-tauri.png", mode = "644" },
+    { source = "icons/64x64.png", dest = "/usr/share/icons/hicolor/64x64/apps/turnout-tauri.png", mode = "644" },
+    { source = "icons/128x128.png", dest = "/usr/share/icons/hicolor/128x128/apps/turnout-tauri.png", mode = "644" },
+    { source = "icons/128x128@2x.png", dest = "/usr/share/icons/hicolor/256x256@2/apps/turnout-tauri.png", mode = "644" },
+    { source = "icons/icon.png", dest = "/usr/share/icons/hicolor/512x512/apps/turnout-tauri.png", mode = "644" },
+]

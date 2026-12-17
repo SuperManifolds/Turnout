@@ -7873,6 +7873,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
+name = "turnout-app"
+version = "1.0.0-rc.1"
+
+[[package]]
 name = "turnout-cli"
 version = "0.8.0"
 dependencies = [
