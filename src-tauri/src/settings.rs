@@ -143,12 +143,7 @@ impl Default for NetworkSettings {
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct Settings {
-    pub mods_dir_override: Option<String>,
     pub map_theme: String,
-    #[serde(default = "default_overpass_timeout")]
-    pub overpass_timeout: u32,
-    #[serde(default)]
-    pub type_speed_overrides: std::collections::HashMap<String, u32>,
     #[serde(default)]
     pub apple_access_key: Option<String>,
     #[serde(default)]
@@ -185,22 +180,10 @@ fn default_orm_controls() -> String {
     ORM_CONTROLS[0].to_string()
 }
 
-fn default_overpass_timeout() -> u32 {
-    60
-}
-
-/// Sane bounds for the Overpass query timeout (seconds). A stored 0 would make
-/// every query fail instantly; an absurd value would hang the UI on a bad server.
-const OVERPASS_TIMEOUT_MIN: u32 = 5;
-const OVERPASS_TIMEOUT_MAX: u32 = 600;
-
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            mods_dir_override: None,
             map_theme: "system".to_string(),
-            overpass_timeout: 60,
-            type_speed_overrides: std::collections::HashMap::new(),
             apple_access_key: None,
             apple_map_version: None,
             apple_sat_version: None,
@@ -218,18 +201,9 @@ pub fn load(app: &tauri::AppHandle) -> Settings {
         return Settings::default();
     };
     Settings {
-        mods_dir_override: store.get("mods_dir_override")
-            .and_then(|v| v.as_str().map(String::from)),
         map_theme: store.get("map_theme")
             .and_then(|v| v.as_str().map(String::from))
             .unwrap_or_else(|| "system".to_string()),
-        overpass_timeout: store.get("overpass_timeout")
-            .and_then(|v| u32::try_from(v.as_u64()?).ok())
-            .unwrap_or(60)
-            .clamp(OVERPASS_TIMEOUT_MIN, OVERPASS_TIMEOUT_MAX),
-        type_speed_overrides: store.get("type_speed_overrides")
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default(),
         apple_access_key: store.get("apple_access_key")
             .and_then(|v| v.as_str().map(String::from)),
         apple_map_version: store.get("apple_map_version")
@@ -317,11 +291,8 @@ pub fn set_settings(app: tauri::AppHandle, settings: Settings) -> CommandResult<
             "GPU adapter changed",
         );
     }
-    store.set("mods_dir_override", serde_json::json!(settings.mods_dir_override));
     store.set("check_for_updates", serde_json::json!(settings.network.check_for_updates));
     store.set("map_theme", serde_json::json!(settings.map_theme));
-    store.set("overpass_timeout", serde_json::json!(settings.overpass_timeout));
-    store.set("type_speed_overrides", serde_json::json!(settings.type_speed_overrides));
     store.set("apple_auto_refresh", serde_json::json!(settings.network.apple_auto_refresh));
     store.set("orm_base_url", serde_json::json!(settings.orm_base_url));
     store.set("gpu_adapter", serde_json::json!(settings.gpu_adapter));
@@ -373,13 +344,6 @@ pub fn open_external_url(url: String) -> CommandResult<()> {
 pub fn replay_tutorial(app: tauri::AppHandle) -> CommandResult<()> {
     app.emit("start-tutorial", ()).map_err(|e| CommandError::Other(e.to_string()))?;
     Ok(())
-}
-
-#[tauri::command]
-pub async fn pick_folder(app: tauri::AppHandle) -> Option<String> {
-    use tauri_plugin_dialog::DialogExt;
-    let path = app.dialog().file().blocking_pick_folder()?;
-    Some(path.to_string())
 }
 
 #[cfg(test)]

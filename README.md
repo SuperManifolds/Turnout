@@ -5,7 +5,7 @@
 <h1 align="center">Turnout</h1>
 
 <p align="center">
-  A companion app for <a href="https://store.steampowered.com/app/1134710/NIMBY_Rails/">NIMBY Rails</a> — overlay real-world railway and map data live on the in-game map, and import real railways as ready-to-place blueprints.
+  A companion app for <a href="https://store.steampowered.com/app/1134710/NIMBY_Rails/">NIMBY Rails</a>: overlay real-world railway and map data live on the in-game map.
 </p>
 
 <p align="center">
@@ -39,25 +39,19 @@ different settings, as separate map sources to switch between them in the game.
   appear, and subscribe to the
   [ORM Vertical Layers](https://steamcommunity.com/sharedfiles/filedetails/?id=3763998309)
   Workshop mod, which styles it. On Turnout's own map, the Levels tool in the ORM
-  toolbar filters the overlay by level from zoom 8. Offline bundles saved before
-  Turnout had the Levels tool need re-downloading for it to filter them.
+  toolbar filters the overlay by level from zoom 8.
 - **Bring your own maps** — Load **KMZ/KML** (ground overlays and vector geometry
   with styling), **Shapefiles** (automatic SLD/QML styling), and **GeoJSON**.
 - **Online tile sources** — Add **WMS**, **WMTS**, **ArcGIS MapServer**, and any
   **XYZ/TMS** source, with automatic layer discovery — plus **Apple Maps** /
   Satellite, **Bing** aerial & road, and **CartoMetro's** detailed metro & tram
   maps for 59 cities.
-- **Offline maps** — Save an area's tiles to disk and use them without a
-  connection.
 
-### Import real railways as blueprints
+### nrclip tools
 
-- **Real-world tracks → NIMBY Rails blueprints** — Import tracks from
-  OpenRailwayMap / OpenStreetMap as blueprints you can drop into the game, placed
-  accurately at any latitude, with correct **junctions**, **station platforms**,
-  and **per-track-type speed limits** (including directional limits). Choose which
-  track types to include. Blueprints are written straight to your NIMBY Rails mods
-  folder.
+The NIMBY Rails blueprint (`.nrclip`) import and tools live on the
+[`archive/nrclip-tools`](https://github.com/SuperManifolds/Turnout/tree/archive/nrclip-tools)
+branch.
 
 ### Layers & workflow
 

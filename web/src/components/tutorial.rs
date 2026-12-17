@@ -37,7 +37,6 @@ const MEASURE_DELAY_LATE: Duration = Duration::from_millis(360);
 #[derive(Clone, Copy, PartialEq)]
 enum Panel {
     None,
-    Blueprints,
     Overlays,
 }
 
@@ -45,7 +44,6 @@ enum Panel {
 #[derive(Clone, Copy)]
 enum Placement {
     Center,
-    Above,
     Left,
     Right,
 }
@@ -68,19 +66,8 @@ const STEPS: &[Step] = &[
         icon: "fa-solid fa-train-tram",
         title: "Welcome to Turnout",
         body: &[
-            "Turnout imports real-world railways from OpenRailwayMap into NIMBY Rails as ready-to-use blueprints, and overlays live rail data on the map while you plan.",
+            "Turnout overlays live rail and map data on the NIMBY Rails map while you plan.",
             "This short tour points out the main features. You can replay it any time from Settings.",
-        ],
-    },
-    Step {
-        target: Some("#map-controls"),
-        panel: Panel::None,
-        placement: Placement::Above,
-        icon: "fa-solid fa-vector-square",
-        title: "Import real railways",
-        body: &[
-            "Pan and zoom to a place, click Select Area, then drag a box on the map. Turnout pulls the railways inside it from OpenRailwayMap.",
-            "Once an area is selected, more tools appear here: Import Tracks turns it into a blueprint, plus Download Tiles.",
         ],
     },
     Step {
@@ -107,17 +94,6 @@ const STEPS: &[Step] = &[
         ],
     },
     Step {
-        target: Some("#blueprint-drawer"),
-        panel: Panel::Blueprints,
-        placement: Placement::Left,
-        icon: "fa-solid fa-clipboard-list",
-        title: "Your blueprints",
-        body: &[
-            "Every import is saved here as a NIMBY Rails blueprint, dropped straight into your mods folder.",
-            "Click a blueprint to fly to it, or open its folder, rename, or delete it. In-game, load it from the blueprint browser.",
-        ],
-    },
-    Step {
         target: None,
         panel: Panel::None,
         placement: Placement::Center,
@@ -133,7 +109,7 @@ const STEPS: &[Step] = &[
         icon: "fa-solid fa-circle-exclamation",
         title: "Reporting problems",
         body: &[
-            "Turnout is not made by the NIMBY Rails developer. If something is wrong with a blueprint's tracks or the rail overlay, it's a Turnout issue.",
+            "Turnout is not made by the NIMBY Rails developer. If something is wrong with the rail overlay, it's a Turnout issue.",
             "Please report those to me, the Turnout developer — the game's developer can't help with them.",
             "Open an issue on GitHub, or message me on Discord: @supermanifolds (I'm \"Alex\" in the NIMBY Rails Discord).",
         ],
@@ -182,14 +158,6 @@ fn callout_style(rect: Option<Rect>, placement: Placement) -> String {
     let Some(r) = rect else { return String::new() };
     match placement {
         Placement::Center => String::new(),
-        // Anchor the callout's bottom edge just above the target; the CSS
-        // translate lifts it by its own height so a bottom toolbar's callout
-        // stays on-screen.
-        Placement::Above => format!(
-            "top:{}px;left:{}px;transform:translateY(-100%)",
-            r.y - CALLOUT_GAP,
-            r.x.max(CALLOUT_GAP),
-        ),
         // Anchor the callout's right edge just left of the target; the CSS
         // translate keeps it fully on-screen for right-hand panels.
         Placement::Left => format!(
@@ -210,7 +178,6 @@ fn callout_style(rect: Option<Rect>, placement: Placement) -> String {
 pub fn Tutorial(
     set_active: WriteSignal<bool>,
     replay: ReadSignal<bool>,
-    set_drawer_open: WriteSignal<bool>,
     set_overlay_open: WriteSignal<bool>,
 ) -> impl IntoView {
     let (step, set_step) = create_signal(0usize);
@@ -230,7 +197,6 @@ pub fn Tutorial(
 
     // Keep exactly the panel the current step needs open.
     let apply_panel = move |panel: Panel| {
-        set_drawer_open.set(panel == Panel::Blueprints);
         set_overlay_open.set(panel == Panel::Overlays);
     };
 
@@ -367,7 +333,7 @@ pub fn Tutorial(
                         prop:checked=accepted
                         on:change=move |ev| set_accepted.set(event_target_checked(&ev))
                     />
-                    <span>"I understand that issues with Turnout's blueprinted tracks and layers go to the Turnout developer, not the NIMBY Rails developer."</span>
+                    <span>"I understand that issues with Turnout's layers go to the Turnout developer, not the NIMBY Rails developer."</span>
                 </label>
             </Show>
 

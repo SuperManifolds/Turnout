@@ -1,11 +1,9 @@
-use leptos::{wasm_bindgen, component, view, mount_to_body, IntoView, create_signal, create_effect, Callback, SignalSet, SignalGet, Show, spawn_local};
+use leptos::{wasm_bindgen, component, view, mount_to_body, IntoView, create_signal, SignalSet, SignalGet, Show, spawn_local};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
 mod components;
-mod geo;
 pub mod tauri;
-mod tiles;
 mod utils;
 
 #[wasm_bindgen]
@@ -69,42 +67,6 @@ fn App() -> impl IntoView {
         setup_theme_handling();
     }
 
-    // Restore persisted session state
-    let (available_types, set_available_types) = create_signal::<Vec<String>>(vec![]);
-    let (enabled_types, set_enabled_types) = create_signal(
-        utils::load_string_vec("enabled_types")
-            .unwrap_or_else(components::track_filter::default_enabled_types)
-    );
-    let (has_selection, set_has_selection) = create_signal(false);
-    let (apply_speed_limits, set_apply_speed_limits) = create_signal(
-        utils::load_bool("apply_speed_limits", true)
-    );
-    let (clip_to_selection, set_clip_to_selection) = create_signal(
-        utils::load_bool("clip_to_selection", false)
-    );
-    let (tangent_mode, set_tangent_mode) = create_signal(
-        utils::load_bool("tangent_mode", false)
-    );
-    // Persist on change
-    create_effect(move |_| {
-        utils::save_bool("apply_speed_limits", apply_speed_limits.get());
-    });
-    create_effect(move |_| {
-        utils::save_bool("clip_to_selection", clip_to_selection.get());
-    });
-    create_effect(move |_| {
-        utils::save_bool("tangent_mode", tangent_mode.get());
-    });
-    create_effect(move |_| {
-        let types = enabled_types.get();
-        utils::save_string_vec("enabled_types", &types);
-    });
-
-    let on_filter_change = Callback::new(move |types: Vec<String>| {
-        set_enabled_types.set(types);
-    });
-
-    let (drawer_open, set_drawer_open) = create_signal(false);
     let (overlay_open, set_overlay_open) = create_signal(false);
     // Shared ORM overlay state: the switcher owns the active mode, the overlay
     // drawer owns visibility, and each reads the other's signal.
@@ -134,36 +96,12 @@ fn App() -> impl IntoView {
         <Show when=move || !is_settings>
             <main>
                 <section id="map-container">
-                    <components::Map
-                        set_available_types=set_available_types
-                        enabled_types=enabled_types
-                        set_has_selection=set_has_selection
-                        apply_speed_limits=apply_speed_limits
-                        clip_to_selection=clip_to_selection
-                        tangent_mode=tangent_mode
-                        set_drawer_open=set_drawer_open
-                    />
+                    <components::Map />
                     <components::Search />
                     <components::LayerSwitcher set_orm_tracks=set_orm_tracks />
                     <button id="overlay-toggle" on:click=move |_| set_overlay_open.set(!overlay_open.get()) title="Overlays">
                         <i class="fa-solid fa-layer-group"></i>
                     </button>
-                    <Show when=move || has_selection.get()>
-                        <aside id="sidebar">
-                            <components::TrackFilter
-                                available=available_types
-                                on_change=on_filter_change
-                            />
-                            <components::Settings
-                                apply_speed_limits=apply_speed_limits
-                                set_apply_speed_limits=set_apply_speed_limits
-                                clip_to_selection=clip_to_selection
-                                set_clip_to_selection=set_clip_to_selection
-                                tangent_mode=tangent_mode
-                                set_tangent_mode=set_tangent_mode
-                            />
-                        </aside>
-                    </Show>
                     <components::OverlayDrawer
                         open=overlay_open
                         set_open=set_overlay_open
@@ -171,15 +109,10 @@ fn App() -> impl IntoView {
                         orm_visible=orm_visible
                         set_orm_visible=set_orm_visible
                     />
-                    <components::BlueprintDrawer
-                        open=drawer_open
-                        set_open=set_drawer_open
-                    />
                     <Show when=move || tour_active.get()>
                         <components::Tutorial
                             set_active=set_tour_active
                             replay=tour_replay
-                            set_drawer_open=set_drawer_open
                             set_overlay_open=set_overlay_open
                         />
                     </Show>

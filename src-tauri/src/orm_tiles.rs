@@ -132,7 +132,6 @@ const WORKER_RESTART_DELAY_SECS: u64 = 1;
 /// sleep + a re-render attempt); the renderer degrades to fewer workers.
 const MAX_WORKER_RESTARTS: u32 = 10;
 const CACHE_CONTROL: &str = "public, max-age=3600";
-const OFFLINE_MBTILES_FILE: &str = "tiles.mbtiles";
 /// Number of independently locked PNG cache shards. Requests are spread across
 /// shards by key hash so lookups and inserts rarely contend on a single lock.
 const CACHE_STRIPES: usize = 8;
@@ -159,7 +158,7 @@ type RawImage = ImageBuffer<Rgba<u8>, Vec<u8>>;
 type Waiters = HashMap<Key, Vec<oneshot::Sender<TileResult>>>;
 /// Shared cache of rendered z19 parent images for overzoom reuse, keyed by
 /// `(style, parent_x, parent_y)`. Each entry carries the render generation so a
-/// parent left over from before an offline/base-URL change is treated as a miss
+/// parent left over from before a base URL or option change is treated as a miss
 /// rather than cropped into a stale child (the same guard the encoder applies).
 type ParentKey = (Arc<str>, u32, u32);
 type ParentCache = Mutex<LruCache<ParentKey, (u64, Arc<RawImage>)>>;
@@ -237,11 +236,6 @@ fn url_base_state(view: &str) -> serde_json::Map<String, serde_json::Value> {
 fn source_entry(name: &str) -> &'static (&'static str, &'static str) {
     let (base, _) = split_style_key(name);
     STYLES.iter().find(|(n, _)| *n == base).unwrap_or(&STYLES[0])
-}
-
-/// The name of `name`'s [`source_entry`].
-fn source_style(name: &str) -> &'static str {
-    source_entry(name).0
 }
 
 /// The style JSON of `name`'s [`source_entry`].
@@ -343,10 +337,10 @@ struct Dispatch {
 }
 
 /// State shared across the render workers, PNG encoders, the HTTP layer, and the
-/// `OrmHandle`. `generation` is bumped on every offline-mode change so workers can
-/// lazily rebuild their renderers and encoders can drop stale cache inserts.
+/// `OrmHandle`. `generation` is bumped on every base URL or option change so
+/// workers can lazily rebuild their renderers and encoders can drop stale cache
+/// inserts.
 struct OrmShared {
-    offline_dir: RwLock<Option<PathBuf>>,
     /// Base URL for online tile/glyph/sprite requests. Substituted into the
     /// embedded styles at load, so the default host or a self-hosted
     /// `OpenRailwayMap` serves them.
@@ -464,26 +458,12 @@ impl OrmHandle {
         self.shared.render_failure()
     }
 
-    /// Switches the renderer between offline (`Some`) and online (`None`) mode.
-    ///
-    /// Ordering is load-bearing: the directory is published first so any worker
-    /// that observes the new generation rebuilds against it, then the generation
-    /// is bumped, and only then is the cache cleared. Clearing after the bump
-    /// guarantees an in-flight encode tagged with the old generation cannot
-    /// re-populate the cache with a stale tile (the encoder drops such inserts).
-    pub fn set_offline_dir(&self, dir: Option<PathBuf>) {
-        *self.shared.offline_dir.write().unpoison() = dir;
-        // Bump before clearing so the pair is serialized against the encoder's
-        // compare-then-insert (which loads the generation under its stripe lock):
-        // an in-flight encode either inserts before this clear reaches its stripe
-        // (and is then wiped) or observes the new generation and skips.
-        self.shared.generation.fetch_add(1, Ordering::SeqCst);
-        self.cache.clear();
-    }
-
-    /// Points online rendering at a different ORM base URL. Like `set_offline_dir`,
-    /// this bumps the render generation (so workers rebuild against the new host)
-    /// and clears the tile cache. A no-op when the URL is unchanged.
+    /// Points rendering at a different ORM base URL. The URL is published first
+    /// so any worker that observes the new generation rebuilds against it, then
+    /// the render generation is bumped, and only then is the tile cache cleared.
+    /// Clearing after the bump guarantees an in-flight encode tagged with the old
+    /// generation cannot re-populate the cache with a stale tile (the encoder drops
+    /// such inserts). A no-op when the URL is unchanged.
     pub fn set_base_url(&self, base: String) {
         {
             let mut current = self.shared.base_url.write().unpoison();
@@ -492,6 +472,10 @@ impl OrmHandle {
             }
             *current = base;
         }
+        // Bump before clearing so the pair is serialized against the encoder's
+        // compare-then-insert (which loads the generation under its stripe lock):
+        // an in-flight encode either inserts before this clear reaches its stripe
+        // (and is then wiped) or observes the new generation and skips.
         self.shared.generation.fetch_add(1, Ordering::SeqCst);
         self.cache.clear();
     }
@@ -587,7 +571,6 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
     let _ = std::fs::create_dir_all(&cache_dir);
 
     let shared = Arc::new(OrmShared {
-        offline_dir: RwLock::new(None),
         base_url: RwLock::new(crate::settings::DEFAULT_ORM_BASE.to_string()),
         orm_state: RwLock::new(embedded_default_state()),
         generation: AtomicU64::new(0),
@@ -618,7 +601,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
 
     // Shared across all workers so a sibling rendered by any worker reuses the
     // parent instead of re-rendering it. Generation-tagged entries make clearing
-    // on an offline/base-URL change unnecessary — stale parents miss and re-render.
+    // on a base URL or option change unnecessary: stale parents miss and re-render.
     let parent_cache: Arc<ParentCache> = Arc::new(Mutex::new(LruCache::new(
         NonZeroUsize::new(PARENT_CACHE_CAPACITY).expect("nonzero"),
     )));
@@ -663,9 +646,9 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
                 // Lock order: waiters → cache stripe (matches serve_tile double-check order).
                 let mut waiters = dispatch.waiters.lock().unpoison();
                 // Insert only if the render's generation still matches, evaluated
-                // under the stripe lock so a concurrent offline toggle (which bumps
-                // the generation then clears every stripe) can't let a stale tile
-                // survive the clear.
+                // under the stripe lock so a concurrent base URL or option change
+                // (which bumps the generation then clears every stripe) can't let a
+                // stale tile survive the clear.
                 if let TileResult::Png(ref png, _) = outcome {
                     cache.put_if(key.clone(), png.clone(), || {
                         generation == shared.generation.load(Ordering::SeqCst)
@@ -978,30 +961,13 @@ fn apply_global_state<'a>(
     }
 }
 
-/// Returns the style JSON to load: the on-disk offline variant when offline mode is
-/// active and readable, otherwise the embedded style. Offline styles reference their
-/// tiles via an `mbtiles://<abs path>` source url that mbgl reads directly.
-///
-/// The embedded (online) style is rewritten to the configured base URL so a
-/// self-hosted ORM replaces the default host; offline styles are used verbatim.
+/// Returns the style JSON to load: the embedded style, rewritten to the configured
+/// base URL so a self-hosted ORM replaces the default host.
 fn resolve_style_source(style: &str, shared: &OrmShared) -> String {
-    let embedded = || {
-        let base = shared.base_url.read().unpoison();
-        // Keep the style's `global-state` expressions intact; they are applied to the
-        // renderer natively via `apply_global_state` rather than rewritten here.
-        rebase_style(style_json(style), &base)
-    };
-    let dir = shared.offline_dir.read().unpoison().clone();
-    let Some(dir) = dir else {
-        return embedded();
-    };
-    match offline_style_source(&dir, style) {
-        Ok(source) => source,
-        Err(e) => {
-            tracing::warn!("offline style '{style}' unavailable ({e}); using embedded style");
-            embedded()
-        }
-    }
+    let base = shared.base_url.read().unpoison();
+    // Keep the style's `global-state` expressions intact; they are applied to the
+    // renderer natively via `apply_global_state` rather than rewritten here.
+    rebase_style(style_json(style), &base)
 }
 
 /// Rewrites an embedded style for runtime use: glyphs move to
@@ -1022,13 +988,6 @@ fn rebase_style(json: &str, base: &str) -> String {
     } else {
         glyph_rewritten.replace(source, base)
     }
-}
-
-/// Reads `<dir>/styles/{source}_offline.json`, where `source` is `style`'s
-/// [`source_style`].
-fn offline_style_source(dir: &std::path::Path, style: &str) -> std::io::Result<String> {
-    let path = dir.join("styles").join(format!("{}_offline.json", source_style(style)));
-    std::fs::read_to_string(path)
 }
 
 /// Blocks until a key is available, returning `(key, is_prefetch)`. Real requests
@@ -1105,8 +1064,8 @@ fn fail_waiters(dispatch: &Dispatch, key: &Key) {
 /// A worker's renderers, one per [`PIXEL_RATIOS`] entry, each built on first use.
 type Renderers = [Option<StyleRenderer>; PIXEL_RATIOS.len()];
 
-/// Rebuilds every renderer when a generation bump (an offline, base URL or option
-/// change) is observed.
+/// Rebuilds every renderer when a generation bump (a base URL or option change) is
+/// observed.
 fn refresh_generation(renderers: &mut Renderers, shared: &OrmShared, current_gen: &mut u64) {
     let generation = shared.generation.load(Ordering::SeqCst);
     if generation != *current_gen {
@@ -1255,8 +1214,8 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
         let style = Arc::clone(&key.0);
         let (z, x, y) = (key.1, key.2, key.3);
 
-        // An offline-mode toggle bumps the generation; drop every renderer so they
-        // rebuild lazily against the current style source.
+        // A base URL or option change bumps the generation; drop every renderer so
+        // they rebuild lazily against the current style source.
         refresh_generation(&mut renderers, shared, &mut current_gen);
 
         // Already rendered (a duplicate queue entry, or produced by another worker /
@@ -1574,24 +1533,6 @@ fn error_tile(status: StatusCode, body: &'static [u8]) -> Response {
     (status, [("content-type", "text/plain")], Bytes::from_static(body)).into_response()
 }
 
-/// Enables offline rendering from `dir` (`Some`) or restores online rendering
-/// (`None`). Bumps the render generation and clears the tile cache.
-#[tauri::command]
-pub async fn set_orm_offline(
-    handle: tauri::State<'_, OrmHandle>,
-    dir: Option<String>,
-) -> CommandResult<()> {
-    let dir = dir.map(PathBuf::from);
-    if let Some(d) = &dir {
-        let mbtiles = d.join(OFFLINE_MBTILES_FILE);
-        if !mbtiles.is_file() {
-            return Err(CommandError::NotFound(format!("no offline tile store at {}", mbtiles.display())));
-        }
-    }
-    handle.set_offline_dir(dir);
-    Ok(())
-}
-
 /// Returns the port the ORM tile server actually bound to. The server binds on a
 /// background runtime, so this polls the shared value (published at bind time)
 /// until it is set rather than assuming `PREFERRED_PORT`.
@@ -1698,7 +1639,6 @@ mod tests {
 
     fn test_shared() -> OrmShared {
         OrmShared {
-            offline_dir: RwLock::new(None),
             base_url: RwLock::new(crate::settings::DEFAULT_ORM_BASE.to_string()),
             orm_state: RwLock::new(embedded_default_state()),
             generation: AtomicU64::new(0),
@@ -1917,9 +1857,8 @@ mod tests {
 
     #[test]
     fn views_render_from_the_orm_style() {
-        assert_eq!(source_style("speed"), "orm");
-        assert_eq!(source_style("nope"), "orm");
         assert_eq!(style_json("speed"), STYLES[0].1);
+        assert_eq!(style_json("nope"), STYLES[0].1);
     }
 
     #[test]
@@ -1978,7 +1917,7 @@ mod tests {
         let b = style_key("orm", Some("signals=electricity&tracks=maxspeed&unknown=1"));
         assert_eq!(a, b);
         assert_eq!(&*style_key("orm", Some("")), "orm", "an empty query is the live style");
-        assert_eq!(source_style(&a), "orm");
+        assert_eq!(style_json(&a), STYLES[0].1);
         assert_eq!(&*style_key("speed", Some("tracks=usage")), "speed?tracks=usage", "a view keeps its name");
     }
 
@@ -2143,16 +2082,6 @@ mod tests {
         let mut shared = embedded_default_state();
         shared.insert("tracks".to_owned(), serde_json::json!("gauge"));
         assert_eq!(view_state(&shared, "orm"), shared);
-    }
-
-    #[test]
-    fn offline_views_read_the_orm_offline_style() {
-        let dir = std::env::temp_dir().join(format!("turnout-orm-views-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("styles")).expect("styles dir");
-        std::fs::write(dir.join("styles").join("orm_offline.json"), "{}").expect("offline style");
-        let source = offline_style_source(&dir, "electrification");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(source.expect("view reads the orm offline style"), "{}");
     }
 
     #[test]

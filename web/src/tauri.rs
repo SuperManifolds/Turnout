@@ -89,82 +89,6 @@ pub fn listen_to_events(events: &[&str], callback: impl Fn(JsValue) + 'static) {
     });
 }
 
-fn build_bbox_args(clip_bbox: Option<(f64, f64, f64, f64)>) -> JsValue {
-    match clip_bbox {
-        Some((s, w, n, e)) => {
-            let arr = js_sys::Array::new();
-            arr.push(&JsValue::from_f64(s));
-            arr.push(&JsValue::from_f64(w));
-            arr.push(&JsValue::from_f64(n));
-            arr.push(&JsValue::from_f64(e));
-            arr.into()
-        }
-        None => JsValue::NULL,
-    }
-}
-
-fn build_railway_types_array(railway_types: &[String]) -> js_sys::Array {
-    let arr = js_sys::Array::new();
-    for t in railway_types {
-        arr.push(&JsValue::from_str(t));
-    }
-    arr
-}
-
-pub async fn fetch_overpass(query: &str) -> Result<String, String> {
-    let args = js_sys::Object::new();
-    set(&args, "query", query);
-    invoke_obj("fetch_overpass", args).await?
-        .as_string()
-        .ok_or("unexpected response".into())
-}
-
-pub async fn import_orm(
-    json: &str, name: &str, railway_types: &[String],
-    apply_speed_limits: bool, clip_bbox: Option<(f64, f64, f64, f64)>,
-    tangent_mode: bool, type_speed_overrides: &std::collections::HashMap<String, u32>,
-) -> Result<(Vec<u8>, usize), String> {
-    let args = js_sys::Object::new();
-    set(&args, "json", json);
-    set(&args, "name", name);
-    set(&args, "railwayTypes", build_railway_types_array(railway_types));
-    set(&args, "applySpeedLimits", apply_speed_limits);
-    set(&args, "clipBbox", build_bbox_args(clip_bbox));
-    set(&args, "tangentMode", tangent_mode);
-    let overrides_obj = js_sys::Object::new();
-    for (k, v) in type_speed_overrides {
-        set(&overrides_obj, k, f64::from(*v));
-    }
-    set(&args, "typeSpeedOverrides", overrides_obj);
-    let result = invoke_obj("import_orm", args).await?;
-    let tuple = js_sys::Array::from(&result);
-    let bytes = js_sys::Uint8Array::new(&tuple.get(0)).to_vec();
-    let node_count = tuple.get(1).as_f64().unwrap_or(0.0) as usize;
-    Ok((bytes, node_count))
-}
-
-pub async fn count_track_nodes(
-    json: &str, railway_types: &[String], clip_bbox: Option<(f64, f64, f64, f64)>,
-    tangent_mode: bool,
-) -> Result<usize, String> {
-    let args = js_sys::Object::new();
-    set(&args, "json", json);
-    set(&args, "railwayTypes", build_railway_types_array(railway_types));
-    set(&args, "clipBbox", build_bbox_args(clip_bbox));
-    set(&args, "tangentMode", tangent_mode);
-    let result = invoke_obj("count_track_nodes", args).await?;
-    Ok(result.as_f64().unwrap_or(0.0) as usize)
-}
-
-pub async fn save_blueprint(name: &str, data: &[u8]) -> Result<String, String> {
-    let args = js_sys::Object::new();
-    set(&args, "name", name);
-    set(&args, "data", js_sys::Uint8Array::from(data));
-    invoke_obj("save_blueprint", args).await?
-        .as_string()
-        .ok_or("unexpected response".into())
-}
-
 pub async fn get_settings() -> Result<JsValue, String> {
     invoke("get_settings", &JsValue::NULL).await
 }
@@ -194,11 +118,6 @@ pub async fn set_settings(settings: &JsValue) -> Result<(), String> {
     invoke_obj("set_settings", wrapper).await.map(|_| ())
 }
 
-pub async fn pick_folder() -> Option<String> {
-    let result = invoke("pick_folder", &JsValue::NULL).await.ok()?;
-    result.as_string()
-}
-
 pub async fn open_external_url(url: &str) -> Result<(), String> {
     let wrapper = js_sys::Object::new();
     set(&wrapper, "url", url);
@@ -224,15 +143,6 @@ pub struct NimbyLaunchSetup {
 pub async fn nimby_launch_setup() -> Option<NimbyLaunchSetup> {
     let result = invoke("nimby_launch_setup", &JsValue::NULL).await.ok()?;
     from_js(result)
-}
-
-pub async fn blueprint_exists(name: &str) -> bool {
-    let args = js_sys::Object::new();
-    set(&args, "name", name);
-    invoke_obj("blueprint_exists", args).await
-        .ok()
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
 }
 
 pub async fn get_app_version() -> String {
@@ -266,11 +176,6 @@ pub async fn download_and_install_update() -> Result<(), String> {
     await_promise(promise).await.map(|_| ())
 }
 
-pub async fn get_mods_dir() -> Option<String> {
-    let result = invoke("get_mods_dir", &JsValue::NULL).await.ok()?;
-    result.as_string()
-}
-
 /// Resize the current webview window to `(width, height)` logical pixels via the
 /// Tauri window API. A no-op if any part of the API is unavailable.
 pub fn set_window_logical_size(width: f64, height: f64) {
@@ -290,58 +195,6 @@ pub fn set_window_logical_size(width: f64, height: f64) {
         return;
     };
     let _ = set_size.call1(&win, &size);
-}
-
-#[derive(Clone, Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BlueprintInfo {
-    pub folder_name: String,
-    #[serde(default)]
-    pub clip_index: usize,
-    #[serde(default)]
-    pub clip_name: String,
-    pub track_count: usize,
-    pub file_size: u64,
-    pub modified: u64,
-    #[serde(default)]
-    pub center_lat: f64,
-    #[serde(default)]
-    pub center_lon: f64,
-    #[serde(default)]
-    pub has_thumbnail: bool,
-}
-
-pub async fn list_blueprints() -> Result<Vec<BlueprintInfo>, String> {
-    let result = invoke("list_blueprints", &JsValue::NULL).await?;
-    from_js(result).ok_or_else(|| "unexpected response".into())
-}
-
-pub async fn generate_thumbnail(folder_name: &str, clip_index: usize) -> Result<String, String> {
-    let args = js_sys::Object::new();
-    set(&args, "folderName", folder_name);
-    set(&args, "clipIndex", clip_index as f64);
-    invoke_obj("generate_thumbnail", args).await?
-        .as_string()
-        .ok_or("unexpected response".into())
-}
-
-pub async fn delete_blueprint(folder_name: &str) -> Result<(), String> {
-    let args = js_sys::Object::new();
-    set(&args, "folderName", folder_name);
-    invoke_obj("delete_blueprint", args).await.map(|_| ())
-}
-
-pub async fn rename_blueprint(old_name: &str, new_name: &str) -> Result<(), String> {
-    let args = js_sys::Object::new();
-    set(&args, "oldName", old_name);
-    set(&args, "newName", new_name);
-    invoke_obj("rename_blueprint", args).await.map(|_| ())
-}
-
-pub async fn open_blueprint_folder(folder_name: &str) -> Result<(), String> {
-    let args = js_sys::Object::new();
-    set(&args, "folderName", folder_name);
-    invoke_obj("open_blueprint_folder", args).await.map(|_| ())
 }
 
 fn default_true() -> bool {
@@ -606,38 +459,6 @@ pub async fn set_layer_opacity(group_id: u32, layer_id: u32, opacity: f32) -> Ov
     overlay_command("set_layer_opacity", args).await
 }
 
-// --- Tile Download ---
-
-pub async fn count_tiles(south: f64, west: f64, north: f64, east: f64, z_min: u8, z_max: u8) -> Result<u64, String> {
-    let args = js_sys::Object::new();
-    set(&args, "south", south);
-    set(&args, "west", west);
-    set(&args, "north", north);
-    set(&args, "east", east);
-    set(&args, "zMin", f64::from(z_min));
-    set(&args, "zMax", f64::from(z_max));
-    let result = invoke_obj("count_tiles", args).await?;
-    result.as_f64().map(|v| v as u64).ok_or_else(|| "unexpected response".into())
-}
-
-pub async fn start_tile_download(
-    url: &str, name: &str,
-    south: f64, west: f64, north: f64, east: f64,
-    z_min: u8, z_max: u8,
-) -> Result<String, String> {
-    let args = js_sys::Object::new();
-    set(&args, "url", url);
-    set(&args, "name", name);
-    set(&args, "south", south);
-    set(&args, "west", west);
-    set(&args, "north", north);
-    set(&args, "east", east);
-    set(&args, "zMin", f64::from(z_min));
-    set(&args, "zMax", f64::from(z_max));
-    let result = invoke_obj("start_tile_download", args).await?;
-    result.as_string().ok_or_else(|| "unexpected response".into())
-}
-
 pub async fn add_mbtiles_layer(path: &str, name: &str, group_id: Option<u32>) -> Result<OverlayStatus, String> {
     let args = js_sys::Object::new();
     set(&args, "path", path);
@@ -648,34 +469,8 @@ pub async fn add_mbtiles_layer(path: &str, name: &str, group_id: Option<u32>) ->
     overlay_command_result("add_mbtiles_layer", args).await
 }
 
-pub async fn cancel_tile_download() -> Result<(), String> {
-    invoke("cancel_tile_download", &JsValue::NULL).await?;
-    Ok(())
-}
-
-pub async fn set_tile_download_paused(paused: bool) -> Result<(), String> {
-    let args = js_sys::Object::new();
-    set(&args, "paused", paused);
-    invoke_obj("set_tile_download_paused", args).await.map(|_| ())
-}
-
 pub async fn open_workshop_mod() -> Result<(), String> {
     invoke("open_workshop_mod", &JsValue::NULL).await.map(|_| ())
-}
-
-pub async fn download_orm_tiles(
-    south: f64, west: f64, north: f64, east: f64,
-    z_min: u8, z_max: u8,
-) -> Result<String, String> {
-    let args = js_sys::Object::new();
-    set(&args, "south", south);
-    set(&args, "west", west);
-    set(&args, "north", north);
-    set(&args, "east", east);
-    set(&args, "zMin", f64::from(z_min));
-    set(&args, "zMax", f64::from(z_max));
-    let result = invoke_obj("download_orm_tiles", args).await?;
-    result.as_string().ok_or_else(|| "unexpected response".into())
 }
 
 /// The `TileJSON` URL for the current ORM options (see `orm_tiles::orm_tilejson_url`).
@@ -692,15 +487,6 @@ pub async fn get_orm_port() -> Result<u16, String> {
 /// The reason ORM (rail overlay) rendering is disabled, or `None` when running.
 pub async fn orm_disabled_reason() -> Option<String> {
     invoke("orm_disabled_reason", &JsValue::NULL).await.ok().and_then(|v| v.as_string())
-}
-
-pub async fn set_orm_offline(dir: Option<&str>) -> Result<(), String> {
-    let args = js_sys::Object::new();
-    match dir {
-        Some(d) => set(&args, "dir", d),
-        None => set(&args, "dir", JsValue::NULL),
-    }
-    invoke_obj("set_orm_offline", args).await.map(|_| ())
 }
 
 #[derive(Clone, serde::Deserialize)]
