@@ -1,0 +1,3 @@
+# Signed fixtures must stay byte-identical on every OS, so git never
+# converts line endings here.
+* -text

@@ -1,0 +1,67 @@
+{
+  "version": "0.8.0",
+  "notes": "",
+  "pub_date": "2026-12-05T18:33:14.909Z",
+  "platforms": {
+    "darwin-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ1RGeHhNYUx4bTVEc09JV0J1WXZFb1BHMHE5VUtOR05VSnJtcm1Bc3J2MU1aa2RJeUJUNElTRWdIWGVnRWhOSjJ5WEp6YzVPaEdoT1lsQnpkTTZqSkFBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk0MTY4CWZpbGU6VHVybm91dC5hcHAudGFyLmd6CXZlcnNpb246MC44LjAKUmcvWXlGTGFjZDgwaDdDeVNlRktBcW5rV2JLd0FTQXd3ck52M1lqMU40Z0MxYzVhVUFaT3pKK0lNb0NkOGxaTEtteGFCYnhIMlc1SG5Yc3B4UTdHRHc9PQo=",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_x64.app.tar.gz"
+    },
+    "darwin-x86_64-app": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ1RGeHhNYUx4bTVEc09JV0J1WXZFb1BHMHE5VUtOR05VSnJtcm1Bc3J2MU1aa2RJeUJUNElTRWdIWGVnRWhOSjJ5WEp6YzVPaEdoT1lsQnpkTTZqSkFBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk0MTY4CWZpbGU6VHVybm91dC5hcHAudGFyLmd6CXZlcnNpb246MC44LjAKUmcvWXlGTGFjZDgwaDdDeVNlRktBcW5rV2JLd0FTQXd3ck52M1lqMU40Z0MxYzVhVUFaT3pKK0lNb0NkOGxaTEtteGFCYnhIMlc1SG5Yc3B4UTdHRHc9PQo=",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_x64.app.tar.gz"
+    },
+    "linux-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ2VnK2FhOEhCbG85WkY2VFI1K1doaHdCSWNwS2RuVG5NR2ZZMVZBcU01MzVuNVlVbEkzSXIvRk1PUmdRWjJ0dStodDZZUGtwQkRHZGpVZkp6YkJZS1FFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk1NjU2CWZpbGU6VHVybm91dF9hbWQ2NC5BcHBJbWFnZQovUi83OHkwSDFWQlkvUkV1Z29JRDU2Z2RUcFh2a29UWXRHbkora3IwYkRtZFFidnkrTGRvb21nT2ROc1ZWazZjeXdDUGRGdWY4ZTZ0QWpJSVdZQWdBUT09Cg==",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_amd64.AppImage"
+    },
+    "linux-x86_64-appimage": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ2VnK2FhOEhCbG85WkY2VFI1K1doaHdCSWNwS2RuVG5NR2ZZMVZBcU01MzVuNVlVbEkzSXIvRk1PUmdRWjJ0dStodDZZUGtwQkRHZGpVZkp6YkJZS1FFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk1NjU2CWZpbGU6VHVybm91dF9hbWQ2NC5BcHBJbWFnZQovUi83OHkwSDFWQlkvUkV1Z29JRDU2Z2RUcFh2a29UWXRHbkora3IwYkRtZFFidnkrTGRvb21nT2ROc1ZWazZjeXdDUGRGdWY4ZTZ0QWpJSVdZQWdBUT09Cg==",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_amd64.AppImage"
+    },
+    "linux-x86_64-deb": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ2FrQUl3enhzdW1TNllZVFlObFNHT1g0dGUrQ243bVBrSER0KzRPOVUwV2hvR3RvVmlldi9YTDl4dEowNWRlbWFhZEVtZ2VYa3ZIWmQyNmRoSlJYcnc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk0MjQ4CWZpbGU6VHVybm91dF8wLjguMF9hbWQ2NC5kZWIJdmVyc2lvbjowLjguMApRNU5OYjBmMFJwaGRZSGJJQWtMWG5zTnBDMVkrUXR1eU5na1N0RTlLZUFOTEVwUWVXcUJXeDNoZ2VFZ1F1dFFISm96VWZjdVFGem9TZWErQytJc0ZBdz09Cg==",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_amd64.deb"
+    },
+    "linux-x86_64-rpm": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ1Z3N2RYOFNqTDBUMmo3ZWhVUUxnemdHQnZZaGxaWTVmazVoV3FKZzFJQmR1Y1ZsS3RQcXBWYVpEc0dEd1JSSjRnODB3bXU3ajgzRkxNK1NRdHZVand3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk0MjQ4CWZpbGU6VHVybm91dC0wLjguMC0xLng4Nl82NC5ycG0JdmVyc2lvbjowLjguMApIT3VFSnpJdFBoYXk4V24ybUVmVE42Z295R1BNRjZJK2I1RXJRektpc3RMRlJKOUplOUNkVDFEbGRINlBIc2x6Vk04T3pxRldWOEpmYWlBcXJ6LzBBZz09Cg==",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_x86_64.rpm"
+    },
+    "linux-aarch64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ1k1a0lSM1FBMWZ4d0VVbG0rTGV2WGRlRTdWWDI5aG5XMXRGR1BBczllQXFBSzk2dnRGcWUrVjdFL29vS0xrSjBacGVQditvOG5IOTNrQkdkNHlPRUE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk1NjkzCWZpbGU6VHVybm91dF9hYXJjaDY0LkFwcEltYWdlCmFNNmtKczJDMCtlcDczRlpHcUFXbkt3dEFNSElxNjlpZ0M1UGVpbmV0MWV5NjRyZEI0bzJvSStKcEtPNXpMS1pDSm56TVhNNWNTSGhzeHl2T3dSSkRRPT0K",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_aarch64.AppImage"
+    },
+    "linux-aarch64-appimage": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ1k1a0lSM1FBMWZ4d0VVbG0rTGV2WGRlRTdWWDI5aG5XMXRGR1BBczllQXFBSzk2dnRGcWUrVjdFL29vS0xrSjBacGVQditvOG5IOTNrQkdkNHlPRUE0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk1NjkzCWZpbGU6VHVybm91dF9hYXJjaDY0LkFwcEltYWdlCmFNNmtKczJDMCtlcDczRlpHcUFXbkt3dEFNSElxNjlpZ0M1UGVpbmV0MWV5NjRyZEI0bzJvSStKcEtPNXpMS1pDSm56TVhNNWNTSGhzeHl2T3dSSkRRPT0K",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_aarch64.AppImage"
+    },
+    "linux-aarch64-deb": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ1IvWEh5NE1YektIcWFNQlh3MDZGZkZFWWtQZ3lUUGpvemhYQ3NoRkRWVVVBRjN1azBJYnAzNjF4VGFmNHIrc3Z5SVJ4cmxnWm9PbW1PT3ZwV2lCNmdZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk0NDA3CWZpbGU6VHVybm91dF8wLjguMF9hcm02NC5kZWIJdmVyc2lvbjowLjguMApuMlJUbHhpTEVLWHdEcmpLWU54OFFpVGFZTlNGRWlTMUNITk5NckhYZ1NrZXVjaW82VDBsTE9uS0xkajh2YkFoZStrZEJJT1lJTnEwd1RHNlpSMXhDUT09Cg==",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_arm64.deb"
+    },
+    "linux-aarch64-rpm": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ1MyMWx1NEpDa3IxMnZpMHNVMTYrOThVaHNKOU1teW50WHJqZGlra09MVjlLOWhKWGFiSjV2VG8vWnFyOEtnbGVCamE2c3Brc1IyQy9sSTUxaXN5M0FnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk0NDA3CWZpbGU6VHVybm91dC0wLjguMC0xLmFhcmNoNjQucnBtCXZlcnNpb246MC44LjAKTkJlQXZLaC9MeDZoempLejF1NHRwM3BGWDIvcnRhVFFsTXdVMEFPeFdTdzNleTRyTEFkMWtGRGNIa3pRTzVaUktnRi9PU0xMY1FRK3Y4TTlJY2hCQ0E9PQo=",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_aarch64.rpm"
+    },
+    "darwin-aarch64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ2FqTnpqTmVlS0xjYkRPSE5qR2JXSUthbDcrVVpNdGNack93Ty92cU5qNWwvdG94RkxHL0VxaVAyUUNaZmx1UU1JTlFDSG5ONEU0SmtFRVJrZk1xS3dRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk0NjIyCWZpbGU6VHVybm91dC5hcHAudGFyLmd6CXZlcnNpb246MC44LjAKemxQSDV2a0RSZHJPeW5hT2QyOFBqd2o0QkdkbldGWmJUa1BNbktDSGtJWVhoZTJqSFJzNFR2Vi9zZ2lxQTd3bG9FMUJRN0lqRDVtZ3lzNXpaVUhkQ0E9PQo=",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_aarch64.app.tar.gz"
+    },
+    "darwin-aarch64-app": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ2FqTnpqTmVlS0xjYkRPSE5qR2JXSUthbDcrVVpNdGNack93Ty92cU5qNWwvdG94RkxHL0VxaVAyUUNaZmx1UU1JTlFDSG5ONEU0SmtFRVJrZk1xS3dRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk0NjIyCWZpbGU6VHVybm91dC5hcHAudGFyLmd6CXZlcnNpb246MC44LjAKemxQSDV2a0RSZHJPeW5hT2QyOFBqd2o0QkdkbldGWmJUa1BNbktDSGtJWVhoZTJqSFJzNFR2Vi9zZ2lxQTd3bG9FMUJRN0lqRDVtZ3lzNXpaVUhkQ0E9PQo=",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_aarch64.app.tar.gz"
+    },
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ1JYenBPcml5RTk5MmVsNW1VOVgzZ09kMGFyQXFMRVFVMnFKMWpnNzI4UGprVmFuWENBTXVxUDNHdWt5YVFGTzNNWjQ1bmZoZjlCQ2pyaStQSE1KR2dvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk1NTg4CWZpbGU6VHVybm91dF8wLjguMF94NjRfZW4tVVMubXNpCXZlcnNpb246MC44LjAKWHI5V3J6SVFOcldSLzZwdmlwaGdnb1NPR0VTbjVxOUhqUmtLK1hJMUJoQzN5a3hJcHdzdUpDTGk1Ymk0TEZnVXo0WEU5bklpUG14aHNEMmxVQWZrQnc9PQo=",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_x64.msi"
+    },
+    "windows-x86_64-msi": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ1JYenBPcml5RTk5MmVsNW1VOVgzZ09kMGFyQXFMRVFVMnFKMWpnNzI4UGprVmFuWENBTXVxUDNHdWt5YVFGTzNNWjQ1bmZoZjlCQ2pyaStQSE1KR2dvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk1NTg4CWZpbGU6VHVybm91dF8wLjguMF94NjRfZW4tVVMubXNpCXZlcnNpb246MC44LjAKWHI5V3J6SVFOcldSLzZwdmlwaGdnb1NPR0VTbjVxOUhqUmtLK1hJMUJoQzN5a3hJcHdzdUpDTGk1Ymk0TEZnVXo0WEU5bklpUG14aHNEMmxVQWZrQnc9PQo=",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_x64.msi"
+    },
+    "windows-x86_64-nsis": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRSWFBOXRJdGJuQ1IxdEljbkJGeG1uNk1FeUhGcHN0c3NjVTMvSVRLSDFvOTFlWmxUMElzaDBXajB0d2pEMHdpZjcxUUhQd0R6UW01SDRCcHAwbzZvRUpWQzk2cXZ5clFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDk1NTg4CWZpbGU6VHVybm91dF8wLjguMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MC44LjAKZjh0Z1lNSzdwUktlVElJU1phOGpqNGFua2NEMkp0Z1NEZTdCMGdwc3dWNlNRNDJ0SGpRM3o0a1RBdVJRbnpUa3NJd0tWZzF5Q0tHWGJFcGpuQjN0RGc9PQo=",
+      "url": "https://github.com/SuperManifolds/Turnout/releases/download/v0.8.0/Turnout_x64_setup.exe"
+    }
+  }
+}

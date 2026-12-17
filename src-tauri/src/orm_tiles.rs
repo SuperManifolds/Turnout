@@ -22,10 +22,6 @@ use crate::server_core::{self, UnpoisonExt};
 use crate::telemetry::{RenderSample, RenderTiming, TileLabel, TileOutcome, TileTrace};
 
 pub(crate) const PREFERRED_PORT: u16 = 17854;
-/// A just-stopped server can hold the preferred port briefly; retry before
-/// falling back to an ephemeral port so the tile URL stays stable across restarts.
-const BIND_ATTEMPTS: u32 = 10;
-const BIND_RETRY_DELAY: Duration = Duration::from_millis(50);
 const TILE_CACHE_CAPACITY: usize = 4096;
 /// Render worker threads, sized from the CPU at startup (half the logical cores,
 /// clamped). The floor is the historical default so typical 8-core machines never
@@ -610,6 +606,13 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
         .worker_threads(HTTP_WORKER_THREADS)
         .enable_all()
         .build()?;
+    // Bind before any worker starts, so a taken port fails start-up with its
+    // reason instead of leaving renderers that nothing can reach.
+    let listener = rt.block_on(server_core::bind_with_retry(PREFERRED_PORT))?;
+    shared.bound_port.store(PREFERRED_PORT, Ordering::SeqCst);
+    tracing::info!(
+        "tile renderer at http://127.0.0.1:{PREFERRED_PORT}/{{style}}/{{z}}/{{y}}/{{x}}.png"
+    );
     if let Err(e) = crate::orm_net::register(rt.handle().clone()) {
         tracing::warn!("shared network source unavailable ({e}); using mbgl default");
     }
@@ -712,7 +715,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
     std::thread::Builder::new()
         .name("orm-http".into())
         .spawn(move || {
-            rt.block_on(run_server(state2, shutdown_rx));
+            rt.block_on(run_server(listener, state2, shutdown_rx));
         })?;
 
     Ok(OrmHandle { _shutdown_tx: shutdown_tx, shared, cache })
@@ -802,18 +805,11 @@ fn run_watchdog(ctx: &Arc<WorkerCtx>) {
     }
 }
 
-async fn run_server(state: Arc<OrmTileState>, mut shutdown_rx: watch::Receiver<bool>) {
-    let listener = match server_core::bind_with_retry(PREFERRED_PORT, BIND_ATTEMPTS, BIND_RETRY_DELAY).await {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!("failed to bind: {e}");
-            return;
-        }
-    };
-    let port = listener.local_addr().map_or(0, |a| a.port());
-    state.shared.bound_port.store(port, Ordering::SeqCst);
-    tracing::info!("tile renderer at http://127.0.0.1:{port}/{{style}}/{{z}}/{{y}}/{{x}}.png");
-
+async fn run_server(
+    listener: tokio::net::TcpListener,
+    state: Arc<OrmTileState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let router = Router::new()
         .route("/tilejson.json", get(serve_tilejson))
         .route("/{style}/tilejson.json", get(serve_style_tilejson))
@@ -2082,6 +2078,88 @@ mod tests {
         assert_eq!(state.get("signals"), Some(&json!([])));
         // Turnout serves no OpenHistoricalMap source.
         assert_eq!(state.get("openHistoricalMap"), Some(&json!(false)));
+    }
+
+    /// Saved NIMBY Rails URLs carry only the options that differ from the bundled
+    /// defaults, and the legacy view URLs render the classic presets, so these
+    /// values are part of every saved URL's meaning (INV-U5, INV-U7). Change the
+    /// golden file only together with a migration for URLs already saved.
+    const ORM_GOLDEN: &str = include_str!("../tests/fixtures/orm-golden.json");
+
+    fn orm_golden() -> serde_json::Value {
+        serde_json::from_str(ORM_GOLDEN).expect("the golden file parses")
+    }
+
+    fn option_pairs(options: &[(&str, turnout_core::orm_presets::Literal)]) -> serde_json::Value {
+        options
+            .iter()
+            .map(|(key, value)| serde_json::json!([key, value.to_value()]))
+            .collect()
+    }
+
+    #[test]
+    fn golden_orm_style_defaults() {
+        assert_eq!(
+            serde_json::Value::Object(embedded_default_state()),
+            orm_golden()["orm_defaults"]
+        );
+        assert_eq!(
+            serde_json::Value::Object(url_base_state("orm")),
+            orm_golden()["orm_defaults"]
+        );
+    }
+
+    #[test]
+    fn golden_classic_presets() {
+        use turnout_core::orm_presets::{CLASSIC_PRESETS, DETAILS_OFF};
+        let presets: serde_json::Value = CLASSIC_PRESETS
+            .iter()
+            .map(|(name, options)| serde_json::json!([name, option_pairs(options)]))
+            .collect();
+        assert_eq!(option_pairs(DETAILS_OFF), orm_golden()["details_off"]);
+        assert_eq!(presets, orm_golden()["classic_presets"]);
+    }
+
+    #[test]
+    fn golden_legacy_view_names() {
+        let views: serde_json::Value = VIEWS
+            .iter()
+            .map(|(view, preset)| serde_json::json!([view, preset]))
+            .collect();
+        assert_eq!(views, orm_golden()["views"]);
+        for (view, _) in VIEWS {
+            assert_eq!(
+                &*canonical_style(view),
+                *view,
+                "{view} keeps its own renders"
+            );
+        }
+    }
+
+    #[test]
+    fn a_url_without_a_query_follows_the_live_options() {
+        use serde_json::json;
+        let mut live = embedded_default_state();
+        live.insert("tracks".to_owned(), json!("electrification"));
+        live.insert("theme".to_owned(), json!("dark"));
+        live.insert(NIMBY_SCALE_KEY.to_owned(), json!(140));
+        for style in std::iter::once("orm").chain(VIEWS.iter().map(|(view, _)| *view)) {
+            let key = style_key(style, None);
+            assert_eq!(&*key, style, "no query, no URL options");
+            let state = render_state(&live, &key);
+            assert_eq!(state.get("theme"), Some(&json!("dark")), "{style}");
+            assert_eq!(state.get(NIMBY_SCALE_KEY), Some(&json!(140)), "{style}");
+        }
+        assert_eq!(
+            render_state(&live, "orm").get("tracks"),
+            Some(&json!("electrification"))
+        );
+        live.insert("tracks".to_owned(), json!("gauge"));
+        assert_eq!(
+            render_state(&live, "orm").get("tracks"),
+            Some(&json!("gauge")),
+            "a later change applies too"
+        );
     }
 
     #[test]

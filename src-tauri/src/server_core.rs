@@ -30,6 +30,11 @@ const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(500);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
 /// Fallback pause when a `429`/`503` response omits a parseable `Retry-After`.
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// Fixed-port bind policy shared by every local server: how many times the port
+/// is tried and how long apart. A server that just stopped can hold its port for
+/// a moment, so a few quick retries cover a restart.
+const BIND_ATTEMPTS: u32 = 10;
+const BIND_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Recover a poisoned lock guard instead of panicking: a worker that panicked
 /// mid-update must not wedge every later request, so we take the (possibly stale)
@@ -60,25 +65,59 @@ impl<'a, T> UnpoisonExt<RwLockWriteGuard<'a, T>>
     }
 }
 
-/// Bind `127.0.0.1:port`, retrying briefly (a just-stopped server can hold the
-/// port for a moment), then fall back to an ephemeral port so startup always
-/// succeeds. The fixed port matters: NIMBY Rails saves the overlay URL (with the
-/// port) once, so a fallback to a random port silently breaks it — hence the
-/// `SO_REUSEADDR` reclaim below and the single-instance guard in `main`.
-pub async fn bind_with_retry(port: u16, attempts: u32, delay: Duration) -> Result<TcpListener, String> {
-    for _ in 0..attempts {
-        if let Ok(listener) = bind_reusable(port) {
-            return Ok(listener);
+/// A fixed port that stayed unavailable through every bind attempt.
+#[derive(Debug)]
+pub struct BindError {
+    pub port: u16,
+    pub source: std::io::Error,
+}
+
+impl std::fmt::Display for BindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let port = self.port;
+        if self.source.kind() == std::io::ErrorKind::AddrInUse {
+            write!(
+                f,
+                "port {port} is already in use by another program, so its tile URLs can't be served"
+            )
+        } else {
+            write!(f, "could not listen on port {port}: {}", self.source)
         }
-        tokio::time::sleep(delay).await;
     }
-    // Last resort so startup never fails; the port won't match NIMBY's saved URL.
-    TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())
+}
+
+impl std::error::Error for BindError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Bind `127.0.0.1:port`, retrying briefly (a just-stopped server can hold the
+/// port for a moment). When the port stays taken this fails with the reason,
+/// logged at error, and never binds another port: NIMBY Rails saves each URL
+/// with its port once, so a server on a different port would silently break
+/// every saved URL. The `SO_REUSEADDR` reclaim below and the single-instance
+/// guard in `main` keep the port ours in the normal case.
+pub async fn bind_with_retry(port: u16) -> Result<TcpListener, BindError> {
+    let mut attempt = 1;
+    loop {
+        match bind_reusable(port) {
+            Ok(listener) => return Ok(listener),
+            Err(source) if attempt >= BIND_ATTEMPTS => {
+                let error = BindError { port, source };
+                tracing::error!("{error}");
+                return Err(error);
+            }
+            Err(_) => {}
+        }
+        attempt += 1;
+        tokio::time::sleep(BIND_RETRY_DELAY).await;
+    }
 }
 
 /// Bind the fixed port with `SO_REUSEADDR` so a just-restarted server reclaims it
-/// even while a prior client connection lingers in `TIME_WAIT` — otherwise the
-/// bind fails and we drop to a random port that breaks NIMBY Rails' saved URL.
+/// even while a prior client connection lingers in `TIME_WAIT`, which would
+/// otherwise fail the bind and leave NIMBY Rails' saved URL unserved.
 /// Unix-only: on Windows `SO_REUSEADDR` lets an unrelated socket steal the port,
 /// and Windows frees a closed listener's port promptly anyway (the single-instance
 /// guard covers the duplicate-launch case there).
@@ -287,5 +326,92 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(RETRY_AFTER, HeaderValue::from_static("Wed, 21 Oct 2025 07:28:00 GMT"));
         assert_eq!(parse_retry_after(&headers), None);
+    }
+
+    /// Records each event's level and message.
+    #[derive(Clone, Default)]
+    struct CapturedEvents(std::sync::Arc<Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CapturedEvents {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut message = String::new();
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "message" {
+                        message = format!("{value:?}");
+                    }
+                },
+            );
+            self.0
+                .lock()
+                .unpoison()
+                .push((*event.metadata().level(), message));
+        }
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+    }
+
+    fn hold_a_port() -> (std::net::TcpListener, u16) {
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+        let port = holder.local_addr().expect("local addr").port();
+        (holder, port)
+    }
+
+    #[test]
+    fn a_held_port_fails_loudly_and_is_never_swapped_for_another() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let (holder, port) = hold_a_port();
+        let events = CapturedEvents::default();
+        let capture = tracing::Dispatch::new(tracing_subscriber::registry().with(events.clone()));
+        // With one live dispatcher, tracing caches a callsite's interest from
+        // whichever thread reaches it first, so another test hitting the same
+        // log line without a subscriber would switch it off for this one. A
+        // second live dispatcher makes tracing combine every dispatcher's interest.
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let result = tracing::dispatcher::with_default(&capture, || {
+            runtime().block_on(bind_with_retry(port))
+        });
+
+        let error = result.expect_err("the bind fails instead of moving to another port");
+        assert_eq!(error.port, port);
+        assert_eq!(error.source.kind(), std::io::ErrorKind::AddrInUse);
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("port {port} is already in use")),
+            "{error}"
+        );
+        let logged = events.0.lock().unpoison().clone();
+        assert_eq!(
+            logged,
+            vec![(tracing::Level::ERROR, error.to_string())],
+            "one error-level report"
+        );
+        drop(holder);
+    }
+
+    #[test]
+    fn a_port_freed_while_retrying_is_bound() {
+        let (holder, port) = hold_a_port();
+        runtime().block_on(async move {
+            let mut bind = std::pin::pin!(bind_with_retry(port));
+            assert!(
+                futures::poll!(bind.as_mut()).is_pending(),
+                "the first attempt finds the port taken"
+            );
+            drop(holder);
+            let listener = bind.await.expect("the retry binds the freed port");
+            assert_eq!(listener.local_addr().expect("local addr").port(), port);
+        });
     }
 }
