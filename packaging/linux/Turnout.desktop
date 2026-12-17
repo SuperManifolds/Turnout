@@ -1,0 +1,8 @@
+[Desktop Entry]
+Categories=
+Exec=turnout-tauri
+StartupWMClass=turnout-tauri
+Icon=turnout-tauri
+Name=Turnout
+Terminal=false
+Type=Application

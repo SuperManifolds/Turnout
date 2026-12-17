@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v*"
+      # GPUI release candidates build in release-gpui.yml.
+      - "!v1.0.0-rc*"
 
 permissions:
   contents: write

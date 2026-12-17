@@ -1,0 +1,462 @@
+name: Release (GPUI)
+
+# Builds, packages and signs the GPUI app for every platform, proves that an
+# installed v0.8.0 updates into the candidate through its own Tauri updater (the
+# bridge test), and uploads the artifacts and latest.json to a draft release.
+# Drafts are invisible to `releases/latest`, so no install sees them until the
+# draft is published by hand.
+#
+# Pull requests that touch the pipeline run everything except the upload, with
+# an ephemeral updater key and no Apple signing.
+
+on:
+  push:
+    tags:
+      - "v1.0.0-rc*"
+  pull_request:
+    branches: [gpui-1.0]
+    paths:
+      - ".github/workflows/release-gpui.yml"
+      - ".github/scripts/**"
+      - "crates/turnout-app/**"
+      - "packaging/**"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag for the draft release (v1.0.0-rc.N)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-gpui-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  TAG: ${{ github.event_name == 'pull_request' && 'v0.0.0-pr' || inputs.tag || github.ref_name }}
+  RELEASE_RUN: ${{ github.event_name != 'pull_request' }}
+  TAURI: ${{ github.workspace }}/packaging/cli/node_modules/.bin/tauri
+  BRIDGE_PORT: "8787"
+  CARGO_DEB_VERSION: "3.8.0"
+  CARGO_GENERATE_RPM_VERSION: "0.21.1"
+  MINISIGN_VERSION: "0.11"
+
+jobs:
+  # The updater key pair. Release runs sign with the real key (secrets) and
+  # verify against the pubkey in the app's tauri.conf.json. Pull requests get a
+  # throwaway pair, so they never touch the release key.
+  keys:
+    runs-on: ubuntu-22.04
+    outputs:
+      pubkey: ${{ steps.key.outputs.pubkey }}
+      private_key: ${{ steps.key.outputs.private_key }}
+      version: ${{ steps.key.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - run: npm ci --prefix packaging/cli
+
+      - name: Updater key and app version
+        id: key
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/turnout-app/Cargo.toml | head -1)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$RELEASE_RUN" = true ]; then
+            [ "$TAG" = "v$version" ] || { echo "::error::tag $TAG doesn't match turnout-app $version"; exit 1; }
+            echo "pubkey=$(jq -r .plugins.updater.pubkey crates/turnout-app/tauri.conf.json)" >> "$GITHUB_OUTPUT"
+          else
+            "$TAURI" signer generate --ci -w "$RUNNER_TEMP/updater.key" >/dev/null
+            echo "pubkey=$(cat "$RUNNER_TEMP/updater.key.pub")" >> "$GITHUB_OUTPUT"
+            echo "private_key=$(cat "$RUNNER_TEMP/updater.key")" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: keys
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-aarch64
+            runner: macos-latest
+            rust_target: aarch64-apple-darwin
+            asset_arch: aarch64
+          - platform: macos-x86
+            runner: macos-latest
+            rust_target: x86_64-apple-darwin
+            asset_arch: x64
+          - platform: linux-x86
+            runner: ubuntu-22.04
+            arch: x86_64
+          - platform: linux-arm64
+            runner: ubuntu-22.04-arm
+            arch: aarch64
+          - platform: windows
+            # windows-latest breaks mbgl's vcpkg bootstrap (see ci.yml); the
+            # app links mbgl from P4 on, so the lane matches ci.yml's now.
+            runner: windows-2022
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.keys.outputs.version }}
+      UPDATER_PUBKEY: ${{ needs.keys.outputs.pubkey }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - run: npm ci --prefix packaging/cli
+
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p turnout-app ${{ matrix.rust_target && format('--target {0}', matrix.rust_target) }}
+
+      # The updater artifacts are signed with the real key on release runs and
+      # the throwaway one on pull requests. Apple signing and notarization run
+      # only on release runs: tauri bundle tries to sign whenever an APPLE_
+      # variable is set, even to an empty string.
+      - name: Bundle (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        working-directory: crates/turnout-app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || needs.keys.outputs.private_key }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          SECRET_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          SECRET_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SECRET_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          SECRET_APPLE_ID: ${{ secrets.APPLE_ID }}
+          SECRET_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          SECRET_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_RUN" = true ]; then
+            for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+              secret="SECRET_$name"
+              export "$name=${!secret}"
+            done
+          fi
+          "$TAURI" bundle --bundles app,dmg --target ${{ matrix.rust_target }}
+          bundle="$GITHUB_WORKSPACE/target/${{ matrix.rust_target }}/release/bundle"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$bundle/macos/Turnout.app.tar.gz" "$GITHUB_WORKSPACE/dist/Turnout_${{ matrix.asset_arch }}.app.tar.gz"
+          cp "$bundle/macos/Turnout.app.tar.gz.sig" "$GITHUB_WORKSPACE/dist/Turnout_${{ matrix.asset_arch }}.app.tar.gz.sig"
+          cp "$bundle"/dmg/*.dmg "$GITHUB_WORKSPACE/dist/Turnout_${{ matrix.asset_arch }}.dmg"
+
+      # WiX needs a numeric ProductVersion: a pre-release X.Y.Z-label.N becomes
+      # X.Y.Z.N. Windows Installer compares only X.Y.Z, so it upgrades 0.8.x.
+      - name: Bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        working-directory: crates/turnout-app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || needs.keys.outputs.private_key }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: |
+          set -euo pipefail
+          args=(--bundles "nsis,msi")
+          if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-[A-Za-z]+\.([0-9]+)$ ]]; then
+            args+=(--config "{\"bundle\":{\"windows\":{\"wix\":{\"version\":\"${BASH_REMATCH[1]}.${BASH_REMATCH[2]}\"}}}}")
+          fi
+          "$TAURI" bundle "${args[@]}"
+          bundle="$GITHUB_WORKSPACE/target/release/bundle"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$bundle"/nsis/*-setup.exe "$GITHUB_WORKSPACE/dist/Turnout_x64_setup.exe"
+          cp "$bundle"/nsis/*-setup.exe.sig "$GITHUB_WORKSPACE/dist/Turnout_x64_setup.exe.sig"
+          cp "$bundle"/msi/*.msi "$GITHUB_WORKSPACE/dist/Turnout_x64.msi"
+          cp "$bundle"/msi/*.msi.sig "$GITHUB_WORKSPACE/dist/Turnout_x64.msi.sig"
+
+      - name: Install packaging tools (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev libarchive-tools squashfs-tools
+          cargo install --locked "cargo-deb@$CARGO_DEB_VERSION" "cargo-generate-rpm@$CARGO_GENERATE_RPM_VERSION"
+          bash .github/scripts/install_minisign.sh
+
+      - name: Package and sign (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || needs.keys.outputs.private_key }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/package_linux.sh ${{ matrix.arch }} dist
+          bash .github/scripts/sign_artifacts.sh dist "$VERSION"
+
+      - name: Check bundle markers
+        shell: bash
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} .github/scripts/marker_grep.py --dir dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+  # The probe: a Tauri 2.12.5 app with tauri-plugin-updater 2.14.1 (v0.8.0's
+  # versions) that runs v0.8.0's update flow against a loopback latest.json.
+  probe:
+    needs: keys
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: linux-x86_64
+            runner: ubuntu-22.04
+          - lane: linux-aarch64
+            runner: ubuntu-22.04-arm
+          - lane: windows-x86_64
+            runner: windows-2022
+          - lane: macos-aarch64
+            runner: macos-latest
+          - lane: macos-x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install WebKitGTK (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            packaging/bridge-probe/target
+          key: probe-${{ matrix.lane }}-${{ hashFiles('packaging/bridge-probe/Cargo.lock') }}
+
+      # The probe verifies with the same pubkey the artifacts are signed for.
+      - name: Build the probe
+        shell: bash
+        env:
+          TAURI_CONFIG: '{"plugins":{"updater":{"pubkey":"${{ needs.keys.outputs.pubkey }}"}}}'
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path packaging/bridge-probe/Cargo.toml
+          mkdir -p probe
+          cp packaging/bridge-probe/target/release/turnout-tauri* probe/
+          rm -f probe/*.d probe/*.pdb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe-${{ matrix.lane }}
+          path: probe/
+          if-no-files-found: error
+
+  bridge:
+    needs: [keys, build, probe]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - bundle: deb
+            arch: amd64
+            runner: ubuntu-22.04
+            probe: linux-x86_64
+            old: Turnout_amd64.deb
+            new: Turnout_amd64.deb
+            image: ubuntu:22.04
+          - bundle: deb
+            arch: arm64
+            runner: ubuntu-22.04-arm
+            probe: linux-aarch64
+            old: Turnout_arm64.deb
+            new: Turnout_arm64.deb
+            image: ubuntu:22.04
+          - bundle: rpm
+            arch: x86_64
+            runner: ubuntu-22.04
+            probe: linux-x86_64
+            old: Turnout_x86_64.rpm
+            new: Turnout_x86_64.rpm
+            # Fedora 45's rpm 6.1 rejects unsigned packages (%_pkgverify_level
+            # all), so v0.8.0's `rpm -U` can't install any unsigned update there.
+            # 44 is the newest Fedora whose installs can update in place.
+            image: fedora:44
+          - bundle: rpm
+            arch: aarch64
+            runner: ubuntu-22.04-arm
+            probe: linux-aarch64
+            old: Turnout_aarch64.rpm
+            new: Turnout_aarch64.rpm
+            image: fedora:44
+          - bundle: appimage
+            arch: amd64
+            runner: ubuntu-22.04
+            probe: linux-x86_64
+            old: Turnout_amd64.AppImage
+            new: Turnout_amd64.AppImage
+          - bundle: appimage
+            arch: aarch64
+            runner: ubuntu-22.04-arm
+            probe: linux-aarch64
+            old: Turnout_aarch64.AppImage
+            new: Turnout_aarch64.AppImage
+          - bundle: nsis
+            arch: x64
+            runner: windows-2022
+            probe: windows-x86_64
+            old: Turnout_x64_setup.exe
+          - bundle: msi
+            arch: x64
+            runner: windows-2022
+            probe: windows-x86_64
+            old: Turnout_x64.msi
+          - bundle: app
+            arch: aarch64
+            runner: macos-latest
+            probe: macos-aarch64
+            old: Turnout_aarch64.app.tar.gz
+          - bundle: app
+            arch: x86_64
+            runner: macos-15-intel
+            probe: macos-x86_64
+            old: Turnout_x64.app.tar.gz
+    name: bridge (${{ matrix.bundle }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.keys.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      FIXTURE: packaging/bridge-probe/settings.json
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: probe-${{ matrix.probe }}
+          path: probe
+
+      # Artifacts lose their mode bits in transit.
+      - name: Serve the candidate on loopback
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x probe/* dist/*.AppImage
+          python3 .github/scripts/make_latest_json.py --version "$VERSION" --tag "$TAG" \
+            --dist dist --base-url "http://127.0.0.1:$BRIDGE_PORT" -o dist/latest.json
+          cat dist/latest.json
+          nohup python3 -m http.server "$BRIDGE_PORT" --bind 127.0.0.1 --directory dist > "$RUNNER_TEMP/http.log" 2>&1 &
+          for _ in $(seq 30); do curl -fsS "http://127.0.0.1:$BRIDGE_PORT/latest.json" >/dev/null && exit 0; sleep 1; done
+          echo "::error::the loopback server did not start"; cat "$RUNNER_TEMP/http.log"; exit 1
+
+      - name: Download v0.8.0
+        shell: bash
+        run: gh release download v0.8.0 -R "$GITHUB_REPOSITORY" -p "${{ matrix.old }}" -D old
+
+      - name: Bridge (deb, rpm)
+        if: matrix.bundle == 'deb' || matrix.bundle == 'rpm'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          python3 .github/scripts/patch_bundle_kind.py probe/turnout-tauri ${{ matrix.bundle }} --out probe/turnout-tauri.patched
+          Xvfb :99 -ac -screen 0 1280x800x24 >/dev/null 2>&1 &
+          docker run --rm --network host \
+            -e DISPLAY=:99 -v /tmp/.X11-unix:/tmp/.X11-unix \
+            -v "$GITHUB_WORKSPACE:/w" -w /w \
+            ${{ matrix.image }} \
+            bash .github/scripts/bridge_pkg.sh ${{ matrix.bundle }} "/w/old/${{ matrix.old }}" "/w/dist/${{ matrix.new }}" \
+              /w/probe/turnout-tauri.patched "/w/$FIXTURE" "$VERSION"
+
+      - name: Bridge (AppImage)
+        if: matrix.bundle == 'appimage'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2 xvfb
+          python3 .github/scripts/patch_bundle_kind.py probe/turnout-tauri appimage --out probe/turnout-tauri.patched
+          xvfb-run -a bash .github/scripts/bridge_appimage.sh "old/${{ matrix.old }}" "dist/${{ matrix.new }}" \
+            probe/turnout-tauri.patched "$FIXTURE" "$VERSION"
+
+      - name: Bridge (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python .github/scripts/patch_bundle_kind.py probe/turnout-tauri.exe ${{ matrix.bundle }} --out probe/turnout-tauri.patched.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $msiVersion = $env:VERSION
+          if ($env:VERSION -match '^(\d+\.\d+\.\d+)-[A-Za-z]+\.(\d+)$') { $msiVersion = "$($Matches[1]).$($Matches[2])" }
+          ./.github/scripts/bridge_windows.ps1 -Kind ${{ matrix.bundle }} `
+            -OldInstaller (Resolve-Path "old/${{ matrix.old }}") `
+            -Probe (Resolve-Path probe/turnout-tauri.patched.exe) `
+            -Fixture (Resolve-Path $env:FIXTURE) -Version $env:VERSION -MsiVersion $msiVersion
+
+      - name: Bridge (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x probe/turnout-tauri
+          SIGNED=$([ "$RELEASE_RUN" = true ] && echo 1 || echo 0) \
+            bash .github/scripts/bridge_macos.sh "old/${{ matrix.old }}" probe/turnout-tauri "$FIXTURE" "$VERSION"
+
+  publish-to-draft:
+    if: github.event_name != 'pull_request'
+    needs: [keys, build, bridge]
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.keys.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools squashfs-tools p7zip-full
+          bash .github/scripts/install_minisign.sh
+
+      - name: Write and verify latest.json
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/make_latest_json.py --version "$VERSION" --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" --dist dist -o dist/latest.json
+          python3 .github/scripts/verify_release.py dist/latest.json --dist dist \
+            --config crates/turnout-app/tauri.conf.json --version "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" --tag "$TAG"
+          python3 .github/scripts/marker_grep.py --dir dist
+
+      # A draft only: publishing stays a manual step, and drafts are invisible
+      # to releases/latest/download/latest.json.
+      - name: Upload to the draft release
+        run: |
+          set -euo pipefail
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" | head -n 1)"
+          if [ -z "$id" ]; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+              --title "Turnout $TAG" --notes "GPUI release candidate $VERSION, built by release-gpui.yml."
+          fi
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*

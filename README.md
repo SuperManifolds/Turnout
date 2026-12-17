@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="src-tauri/icons/128x128@2x.png" width="128" height="128" alt="Turnout icon">
+  <img src="crates/turnout-app/icons/128x128@2x.png" width="128" height="128" alt="Turnout icon">
 </p>
 
 <h1 align="center">Turnout</h1>
