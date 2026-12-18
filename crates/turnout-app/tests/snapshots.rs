@@ -47,6 +47,8 @@ mod snapshots {
     pub fn run() {
         quadrant_tiles_land_where_their_ids_say();
         println!("snapshots: quadrant_tiles_land_where_their_ids_say ok");
+        magnified_tile_boundaries_match_the_interior();
+        println!("snapshots: magnified_tile_boundaries_match_the_interior ok");
         fractional_zoom_shows_no_seams_and_applies_opacity();
         println!("snapshots: fractional_zoom_shows_no_seams_and_applies_opacity ok");
     }
@@ -183,22 +185,63 @@ mod snapshots {
         assert_eq!(wrong, 0, "{wrong} pixels off, first {first:?}");
     }
 
+    fn solid_tiles() -> FixtureTiles {
+        FixtureTiles::default()
+            .with(Kind::Base, 1, BASE_SOLID.to_vec())
+            .with(Kind::Base, 2, BASE_SOLID.to_vec())
+            .with(Kind::Orm, 1, ORM_SOLID.to_vec())
+            .with(Kind::Orm, 2, ORM_SOLID.to_vec())
+    }
+
+    /// Centre a 3 x 3 cover on the middle of a level-4 tile. The shared
+    /// edges fall between device pixels, and linear filtering reaches
+    /// beyond each tile unless its atlas neighbours are kept out.
+    fn magnified_tile_boundaries_match_the_interior() {
+        use turnout_core::web_mercator::{WorldPoint, unproject};
+
+        let centre = 8.5 / 16.0;
+        let point = unproject(WorldPoint {
+            x: centre,
+            y: centre,
+        });
+        let view = MapView {
+            lng: point.lng,
+            lat: point.lat,
+            zoom: 3.1,
+        };
+        let (image, scale) = render(solid_tiles(), view, true);
+        let middle = f64::from(image.width()) / 2.0;
+        let half_tile = view.camera().world_size() / 16.0 * scale / 2.0;
+        let expected = pixel(&image, middle as u32, middle as u32);
+        for edge in [middle - half_tile, middle + half_tile] {
+            let boundary = edge.round() as u32;
+            for i in boundary - EDGE_MARGIN..boundary + EDGE_MARGIN {
+                for x in 0..image.width() {
+                    assert!(close(pixel(&image, x, i), expected), "row seam at {x},{i}");
+                }
+                for y in
+                    (f64::from(CLEAR_TOP) * scale) as u32..(f64::from(CLEAR_BOTTOM) * scale) as u32
+                {
+                    assert!(
+                        close(pixel(&image, i, y), expected),
+                        "column seam at {i},{y}"
+                    );
+                }
+            }
+        }
+    }
+
     /// At a fractional zoom the base (256 px) and ORM (512 px) tiles are scaled
     /// and their edges fall between device pixels. Solid tiles must still
     /// cover the view with one colour: no background, no darker seams, and the
     /// rail overlay at 0.85 opacity over the base.
     fn fractional_zoom_shows_no_seams_and_applies_opacity() {
-        let tiles = FixtureTiles::default()
-            .with(Kind::Base, 1, BASE_SOLID.to_vec())
-            .with(Kind::Base, 2, BASE_SOLID.to_vec())
-            .with(Kind::Orm, 1, ORM_SOLID.to_vec())
-            .with(Kind::Orm, 2, ORM_SOLID.to_vec());
         let view = MapView {
             lng: 8.53,
             lat: 52.03,
             zoom: 12.37,
         };
-        let (image, scale) = render(tiles, view, true);
+        let (image, scale) = render(solid_tiles(), view, true);
         let alpha = ORM_ALPHA * ORM_OPACITY;
         let expected: [u8; 3] = std::array::from_fn(|i| {
             (ORM_COLOUR[i] * alpha + BASE_COLOUR[i] * (1.0 - alpha)).round() as u8

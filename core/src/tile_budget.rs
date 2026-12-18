@@ -7,8 +7,10 @@ use std::hash::Hash;
 use crate::map_camera::{Camera, Viewport};
 use crate::tile_cover::{LevelPolicy, TileGrid, tile_level, worst_case_count};
 
-/// Decoded bytes the preview can hold. Each tile also costs a GPU atlas copy.
-pub const DECODED_BUDGET: usize = 48 << 20;
+/// A 1512 x 982 Retina view needs up to 99.25 MiB for two sharp 512 px
+/// layers and one sharp 256 px source. At 3008 x 1692 the same layers at
+/// standard density need 96 MiB. Each tile also costs a GPU atlas copy.
+pub const DECODED_BUDGET: usize = 106 << 20;
 /// Keep small views at 24 MiB, growing only to fit larger covers plus room
 /// for fallbacks and recently seen tiles when panning back.
 const MIN_DECODED_BUDGET: usize = 24 << 20;
@@ -16,8 +18,7 @@ const PAN_RESERVE: usize = 6 << 20;
 pub const VISIBLE_BUDGET: usize = DECODED_BUDGET - PAN_RESERVE;
 /// How many levels up the planner looks for a fallback tile.
 pub const MAX_ANCESTOR_DEPTH: u8 = 4;
-/// Display scale from which a screen counts as high-DPI and gets sharp tiles and
-/// floor levels.
+/// Display scale from which a screen counts as high-DPI.
 pub const HIDPI_SCALE: f32 = 1.5;
 /// Bytes per decoded pixel (BGRA8).
 const BYTES_PER_PIXEL: usize = 4;
@@ -25,14 +26,18 @@ const BYTES_PER_PIXEL: usize = 4;
 /// Steps of the quality ladder, best first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rung {
-    /// Every layer with `@2x` tiles sharp (high-DPI screens only).
+    /// All layers sharp (high-DPI screens only).
     L0,
-    /// Only the topmost layer with `@2x` tiles (ORM) sharp (high-DPI screens only).
+    /// All layers sharp at floor levels.
+    SharpFloor,
+    /// Keep the base and rail sharp, use standard density for map sources.
     L1,
-    /// Standard tiles everywhere.
+    /// Standard tiles at the nearest level.
     L2,
-    /// Standard tiles at floor levels, on 1x screens too.
+    /// Standard tiles at floor levels.
     L3,
+    /// Only lower-priority sources use parent tiles.
+    ParentSources,
     /// Standard tiles one level coarser than floor, scaled to cover the view.
     Parent,
     /// As Parent, loaded centre-out until the budget is full.
@@ -43,86 +48,77 @@ pub enum Rung {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayerDemand {
     pub grid: TileGrid,
-    /// Pixel width of a sharp (`@2x`) tile.
-    pub sharp_px: u32,
-    /// Pixel width of a standard tile.
+    /// Pixel width of an `@2x` tile. Without one, use the next native level.
+    pub sharp_px: Option<u32>,
     pub standard_px: u32,
-    pub hidpi_capable: bool,
+    /// Keep sharp at L1.
+    pub priority: bool,
 }
 
-impl LayerDemand {
-    /// Bytes held by one decoded tile.
-    #[must_use]
-    pub fn tile_bytes(self, sharp: bool) -> usize {
-        let px = if sharp {
-            self.sharp_px
-        } else {
-            self.standard_px
-        } as usize;
-        px * px * BYTES_PER_PIXEL
-    }
+/// The same sampling decision drives the budget, cover and tile requests.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sampling {
+    pub grid: TileGrid,
+    pub ratio: u8,
+    pub tile_bytes: usize,
 }
 
 impl Rung {
-    /// Doubling the logical span picks the parent level in `tile_level`
-    /// without changing the camera, native zoom limits or source bounds.
+    /// A higher native level doubles the density of a fixed-size raster
+    /// without a second renderer. `tile_level` clamps to the source's limit.
     #[must_use]
-    pub fn grid(self, mut grid: TileGrid) -> TileGrid {
-        if matches!(self, Rung::Parent | Rung::L4) {
-            grid.logical_size *= 2.0;
+    pub fn sampling(self, layer: LayerDemand) -> Sampling {
+        let sharp =
+            matches!(self, Self::L0 | Self::SharpFloor) || (self == Self::L1 && layer.priority);
+        let mut grid = layer.grid;
+        let (ratio, px) = match (sharp, layer.sharp_px) {
+            (true, Some(px)) => (2, px),
+            (true, None) => {
+                grid.logical_size /= 2.0;
+                (1, layer.standard_px)
+            }
+            (false, _) => {
+                if matches!(self, Self::Parent | Self::L4)
+                    || (self == Self::ParentSources && !layer.priority)
+                {
+                    grid.logical_size *= 2.0;
+                }
+                (1, layer.standard_px)
+            }
+        };
+        Sampling {
+            grid,
+            ratio,
+            tile_bytes: px as usize * px as usize * BYTES_PER_PIXEL,
         }
-        grid
     }
 
-    /// How tile levels are picked at this rung on a screen of `scale`.
     #[must_use]
-    pub fn level_policy(self, scale: f32) -> LevelPolicy {
-        if is_hidpi(scale) || self >= Rung::L3 {
-            LevelPolicy::Floor
-        } else {
-            LevelPolicy::Round
+    pub fn level_policy(self) -> LevelPolicy {
+        match self {
+            Self::L0 | Self::L2 => LevelPolicy::Round,
+            _ => LevelPolicy::Floor,
         }
-    }
-
-    /// Which of `demands` load sharp tiles at this rung on a screen of `scale`.
-    #[must_use]
-    pub fn sharp_layers(self, scale: f32, demands: &[LayerDemand]) -> Vec<bool> {
-        let topmost = demands.iter().rposition(|d| d.hidpi_capable);
-        demands
-            .iter()
-            .enumerate()
-            .map(|(i, d)| {
-                let allowed = match self {
-                    Rung::L0 => true,
-                    Rung::L1 => Some(i) == topmost,
-                    Rung::L2 | Rung::L3 | Rung::Parent | Rung::L4 => false,
-                };
-                allowed && d.hidpi_capable && is_hidpi(scale)
-            })
-            .collect()
     }
 
     /// Bound across all pan positions at this zoom. Pricing the actual tile
     /// span lets fractional zooms regain detail without switching levels when
     /// a single row or column comes into view.
     #[must_use]
-    pub fn visible_bytes(
-        self,
-        camera: &Camera,
-        vp: Viewport,
-        scale: f32,
-        demands: &[LayerDemand],
-    ) -> usize {
-        let policy = self.level_policy(scale);
+    pub fn visible_bytes(self, camera: &Camera, vp: Viewport, demands: &[LayerDemand]) -> usize {
+        let policy = self.level_policy();
         let world = camera.world_size();
         demands
             .iter()
-            .zip(self.sharp_layers(scale, demands))
-            .map(|(d, sharp)| {
-                let mut grid = self.grid(d.grid);
+            .map(|&layer| {
+                let Sampling {
+                    mut grid,
+                    tile_bytes,
+                    ..
+                } = self.sampling(layer);
                 let z = tile_level(camera.zoom, &grid, policy);
                 grid.logical_size = world / f64::from(1u32 << z);
-                worst_case_count(vp, &grid, LevelPolicy::Floor) * d.tile_bytes(sharp)
+                worst_case_count(vp, &grid, LevelPolicy::Floor) * tile_bytes
             })
             .sum()
     }
@@ -133,14 +129,22 @@ impl Rung {
 #[must_use]
 pub fn choose_rung(camera: &Camera, vp: Viewport, scale: f32, demands: &[LayerDemand]) -> Rung {
     let ladder: &[Rung] = if is_hidpi(scale) {
-        &[Rung::L0, Rung::L1, Rung::L2, Rung::Parent]
+        &[
+            Rung::L0,
+            Rung::SharpFloor,
+            Rung::L1,
+            Rung::L2,
+            Rung::L3,
+            Rung::ParentSources,
+            Rung::Parent,
+        ]
     } else {
-        &[Rung::L2, Rung::L3, Rung::Parent]
+        &[Rung::L2, Rung::L3, Rung::ParentSources, Rung::Parent]
     };
     ladder
         .iter()
         .copied()
-        .find(|rung| rung.visible_bytes(camera, vp, scale, demands) <= VISIBLE_BUDGET)
+        .find(|rung| rung.visible_bytes(camera, vp, demands) <= VISIBLE_BUDGET)
         .unwrap_or(Rung::L4)
 }
 
@@ -324,27 +328,27 @@ mod tests {
     fn base() -> LayerDemand {
         LayerDemand {
             grid: grid(256.0, 20),
-            sharp_px: 512,
+            sharp_px: Some(512),
             standard_px: 256,
-            hidpi_capable: true,
+            priority: true,
         }
     }
 
     fn group() -> LayerDemand {
         LayerDemand {
             grid: grid(256.0, 22),
-            sharp_px: 256,
+            sharp_px: None,
             standard_px: 256,
-            hidpi_capable: false,
+            priority: false,
         }
     }
 
     fn orm() -> LayerDemand {
         LayerDemand {
             grid: grid(512.0, 19),
-            sharp_px: 1024,
+            sharp_px: None,
             standard_px: 512,
-            hidpi_capable: true,
+            priority: true,
         }
     }
 
@@ -402,11 +406,11 @@ mod tests {
 
     /// Rung and visible MiB at integer zoom, for one and three groups.
     const TABLE: [(Rung, f64, Rung, f64); 5] = [
-        (Rung::Parent, 19.0, Rung::Parent, 29.0),
-        (Rung::L2, 29.5, Rung::Parent, 18.0),
-        (Rung::Parent, 19.0, Rung::Parent, 29.0),
-        (Rung::Parent, 24.0, Rung::Parent, 36.0),
-        (Rung::Parent, 24.0, Rung::Parent, 36.0),
+        (Rung::L2, 47.0, Rung::L2, 74.0),
+        (Rung::L0, 99.25, Rung::L1, 96.25),
+        (Rung::L2, 47.0, Rung::L2, 74.0),
+        (Rung::L2, 62.5, Rung::ParentSources, 61.25),
+        (Rung::L2, 62.5, Rung::ParentSources, 61.25),
     ];
 
     fn camera(zoom: f64) -> Camera {
@@ -429,7 +433,7 @@ mod tests {
                 let cam = camera(12.0);
                 let chosen = choose_rung(&cam, vp, scale, &demands);
                 assert_eq!(chosen, rung, "{name} with {groups} group(s)");
-                let bytes = chosen.visible_bytes(&cam, vp, scale, &demands);
+                let bytes = chosen.visible_bytes(&cam, vp, &demands);
                 assert!(bytes <= VISIBLE_BUDGET);
                 assert_eq!(mib(bytes), cost, "{name} with {groups} group(s)");
             }
@@ -438,73 +442,54 @@ mod tests {
 
     #[test]
     fn upper_rungs_match_the_memory_table_costs() {
-        // HiDPI rows of the map-widget table: ORM + base + 1 group at L0 and L1.
         let demands = layers(1);
-        let b = SCREENS[1];
-        assert_eq!(
-            mib(Rung::L0.visible_bytes(&camera(12.0), b.1, b.2, &demands)),
-            91.75
-        );
-        assert_eq!(
-            mib(Rung::L1.visible_bytes(&camera(12.0), b.1, b.2, &demands)),
-            65.5
-        );
-        let c = SCREENS[2];
-        assert_eq!(
-            mib(Rung::L0.visible_bytes(&camera(12.0), c.1, c.2, &demands)),
-            147.5
-        );
-        assert_eq!(
-            mib(Rung::L1.visible_bytes(&camera(12.0), c.1, c.2, &demands)),
-            107.0
-        );
-        let a = SCREENS[0];
-        assert_eq!(
-            mib(Rung::L2.visible_bytes(&camera(12.5), a.1, a.2, &demands)),
-            70.0
-        );
+        let camera = camera(12.0);
+        for (screen, all, priority) in [(1, 99.25, 78.75), (2, 148.0, 121.5)] {
+            let (_, vp, _) = SCREENS[screen];
+            assert_eq!(mib(Rung::L0.visible_bytes(&camera, vp, &demands)), all);
+            assert_eq!(mib(Rung::L1.visible_bytes(&camera, vp, &demands)), priority);
+        }
+        let (_, vp, _) = SCREENS[0];
+        let fractional = Camera {
+            zoom: 12.5,
+            ..camera
+        };
+        assert_eq!(mib(Rung::L2.visible_bytes(&fractional, vp, &demands)), 70.0);
     }
 
     #[test]
-    fn hidpi_rungs_pick_sharp_layers() {
-        let demands = layers(1);
-        assert_eq!(
-            Rung::L0.sharp_layers(2.0, &demands),
-            vec![true, false, true]
-        );
-        assert_eq!(
-            Rung::L1.sharp_layers(2.0, &demands),
-            vec![false, false, true]
-        );
-        assert_eq!(
-            Rung::L2.sharp_layers(2.0, &demands),
-            vec![false, false, false]
-        );
-        assert_eq!(
-            Rung::L0.sharp_layers(1.0, &demands),
-            vec![false, false, false]
-        );
-        assert_eq!(Rung::L2.level_policy(1.0), LevelPolicy::Round);
-        assert_eq!(Rung::L3.level_policy(1.0), LevelPolicy::Floor);
-        assert_eq!(Rung::L0.level_policy(1.5), LevelPolicy::Floor);
+    fn sharp_tiles_use_a_real_ratio_or_the_next_native_level() {
+        let carto = Rung::L0.sampling(base());
+        let rail = Rung::L0.sampling(orm());
+        assert_eq!((carto.ratio, rail.ratio), (2, 1));
+        for layer in [carto, rail] {
+            assert_eq!(layer.grid.logical_size, 256.0);
+            assert_eq!(layer.tile_bytes, MIB);
+            assert_eq!(tile_level(14.0, &layer.grid, LevelPolicy::Floor), 15);
+        }
+        assert_eq!(tile_level(19.0, &rail.grid, LevelPolicy::Floor), 19);
+        assert_eq!(Rung::L0.sampling(group()).grid.logical_size, 128.0);
+        assert_eq!(Rung::L1.sampling(group()).grid.logical_size, 256.0);
+        assert_eq!(Rung::L1.sampling(orm()), rail);
+        assert_eq!(Rung::L1.sampling(base()), carto);
     }
 
     #[test]
     fn zoom_regains_detail_before_the_next_integer_level() {
         let (_, vp, scale) = SCREENS[3];
-        let demands = layers(2);
+        let demands = layers(3);
         assert_eq!(
             choose_rung(&camera(12.0), vp, scale, &demands),
-            Rung::Parent
+            Rung::ParentSources
         );
         assert_eq!(choose_rung(&camera(12.9), vp, scale, &demands), Rung::L3);
-        assert_eq!(choose_rung(&camera(12.0), vp, scale, &layers(5)), Rung::L4);
-        let small = Viewport {
-            width: 512.0,
-            height: 512.0,
-        };
-        assert_eq!(choose_rung(&camera(12.0), small, 2.0, &layers(1)), Rung::L0);
-        assert_eq!(choose_rung(&camera(12.0), small, 1.0, &layers(1)), Rung::L2);
+        assert_eq!(choose_rung(&camera(12.0), vp, scale, &layers(15)), Rung::L4);
+        let (_, vp, scale) = SCREENS[1];
+        assert_eq!(
+            choose_rung(&camera(12.6), vp, scale, &layers(1)),
+            Rung::SharpFloor
+        );
+        assert_eq!(choose_rung(&camera(12.99), vp, scale, &layers(1)), Rung::L0);
     }
 
     #[test]
@@ -512,7 +497,8 @@ mod tests {
         assert_eq!(decoded_budget(0), 24 * MIB);
         assert_eq!(decoded_budget(30 * MIB), 36 * MIB);
         assert_eq!(decoded_budget(42 * MIB), 48 * MIB);
-        assert_eq!(decoded_budget(50 * MIB), 48 * MIB);
+        assert_eq!(decoded_budget(100 * MIB), 106 * MIB);
+        assert_eq!(decoded_budget(120 * MIB), 106 * MIB);
     }
 
     #[test]

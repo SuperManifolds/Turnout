@@ -30,20 +30,29 @@ pub fn plan(
     ops
 }
 
-/// The image rectangle grown by half a texel on every side, for tiles packed
-/// into a shared atlas page whose bilinear sampling would otherwise pick up the
-/// neighbouring tile at the edges. `texels` is the image's width in pixels.
+/// Overdraw magnified images by at least half a texel so linear filtering
+/// cannot sample the adjacent atlas entry. Grow by whole device pixels so
+/// snapping both edges leaves the same margin. At 1:1 keep exact sampling.
 #[must_use]
-pub fn bleed(op: &DrawOp, texels: u32) -> Rect {
+pub fn bleed(op: &DrawOp, texels: u32, scale: f32) -> Rect {
+    let scale = f64::from(scale);
     let texels = f64::from(texels.max(1));
-    let half_x = op.image.w / texels / 2.0;
-    let half_y = op.image.h / texels / 2.0;
-    Rect {
-        x: op.image.x - half_x,
-        y: op.image.y - half_y,
-        w: op.image.w + 2.0 * half_x,
-        h: op.image.h + 2.0 * half_y,
-    }
+    let margin = |extent: f64| {
+        let ratio = extent * scale / texels;
+        if ratio > 1.0 {
+            (ratio / 2.0).ceil() / scale
+        } else {
+            0.0
+        }
+    };
+    let x = margin(op.image.w);
+    let y = margin(op.image.h);
+    Rect::from_edges(
+        op.image.x - x,
+        op.image.y - y,
+        op.image.right() + x,
+        op.image.bottom() + y,
+    )
 }
 
 fn plan_cell(cell: &Placed, ready: &impl Fn(TileId) -> bool, depth: u8, ops: &mut Vec<DrawOp>) {
@@ -329,12 +338,14 @@ mod tests {
     }
 
     #[test]
-    fn bleed_grows_image_by_half_a_texel() {
+    fn bleed_only_grows_magnified_images_by_whole_device_pixels() {
         let op = DrawOp {
             tile: TileId { z: 3, x: 1, y: 2 },
             clip: square(10.0, 20.0, 512.0),
             image: square(10.0, 20.0, 512.0),
         };
-        assert_eq!(bleed(&op, 256), square(9.0, 19.0, 514.0));
+        assert_eq!(bleed(&op, 512, 1.0), op.image);
+        assert_eq!(bleed(&op, 256, 1.0), square(9.0, 19.0, 514.0));
+        assert_eq!(bleed(&op, 384, 2.0), square(9.0, 19.0, 514.0));
     }
 }
