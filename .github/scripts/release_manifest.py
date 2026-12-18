@@ -35,7 +35,7 @@ def selected_assets(only: str | None) -> dict[str, str]:
     """The platform keys a manifest carries: all 15, or the comma-separated
     subset `only` names, for staged publishing (RELEASING.md). An install whose
     key is left out keeps its current version."""
-    if not only:
+    if only is None:
         return dict(PLATFORM_ASSETS)
     keys = [key.strip() for key in only.split(",") if key.strip()]
     unknown = sorted(set(keys) - set(PLATFORM_ASSETS))

@@ -7,14 +7,11 @@ One URL per line, `<server> <url>`, for a store seeded from the v0.8.0 fixture
   orm         a tile of the ORM overlay as NIMBY Rails asks for it (y before x,
               no query, so it follows the fixture's live `orm_options`)
   group       a tile of the fixture's first group, on the port its id maps to
-  cartometro  a tile of a CartoMetro city, in the URL shape the fixture's
-              CartoMetro layer saves
+  cartometro  a tile at the center of the fixture's CartoMetro city
 
 The tile is the Bergen tile the backend's endpoint test uses. The group's
 layers are local files that don't exist on the runner, so its tile draws
-without the network. The fixture's CartoMetro layer names a city slug the
-bundled catalog doesn't have, so the CartoMetro URL uses a catalog city instead,
-at its center, which always has metro lines on it.
+without the network.
 
 Usage: fixture_urls.py --fixture <settings.json> --cities <cities.json>
 """
@@ -33,7 +30,7 @@ GROUP_PORT_SHIFT = 1000
 RESERVED_PORTS = (ORM_PORT, CARTOMETRO_PORT)
 # (z, x, y): a Bergen tile inside the ORM data (tests/endpoints.rs ORM_TILE).
 BERGEN_TILE = (12, 2108, 1180)
-CARTOMETRO_CITY = "metro-tram-london"
+CARTOMETRO_BASE = f"{HOST}:{CARTOMETRO_PORT}/"
 CARTOMETRO_ZOOM = 13
 
 
@@ -53,12 +50,19 @@ def tile_at(lon: float, lat: float, zoom: int) -> tuple[int, int]:
 def urls(fixture: dict, cities: dict) -> list[tuple[str, str]]:
     z, x, y = BERGEN_TILE
     group = fixture["overlay_groups"][0]
-    lon, lat = cities[CARTOMETRO_CITY]["center"]
+    template = next(
+        layer["xyz_url"]
+        for overlay in fixture["overlay_groups"]
+        for layer in overlay["layers"]
+        if layer.get("xyz_url", "").startswith(CARTOMETRO_BASE)
+    )
+    city = template.removeprefix(CARTOMETRO_BASE).split("/", 1)[0]
+    lon, lat = cities[city]["center"]
     cx, cy = tile_at(lon, lat, CARTOMETRO_ZOOM)
     return [
         ("orm", f"{HOST}:{ORM_PORT}/orm/{z}/{y}/{x}.png"),
         ("group", f"{HOST}:{group_port(group['id'])}/{z}/{x}/{y}"),
-        ("cartometro", f"{HOST}:{CARTOMETRO_PORT}/{CARTOMETRO_CITY}/{CARTOMETRO_ZOOM}/{cx}/{cy}.png"),
+        ("cartometro", template.format(z=CARTOMETRO_ZOOM, x=cx, y=cy)),
     ]
 
 

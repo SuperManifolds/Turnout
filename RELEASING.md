@@ -68,7 +68,8 @@ Needs `gh`, Python 3 and minisign. From the repo root, with `TAG=v1.0.0`:
    their version, though the download links in the README serve the new assets.
 4. Watch crash reports and issues. Each later stage adds keys to `keys` and
    repeats steps 2 and 3 (without `--draft=false`, the release is already out).
-5. The last stage drops `--only`, so `latest.json` has all 15 keys, and
+5. Omit `--only` for the last stage. An empty `--only` value is an error.
+   The full `latest.json` has all 15 keys, and
    `verify_release.py` without `--only` must pass on it.
 
 A suggested order: `darwin-aarch64,darwin-aarch64-app`, then add
@@ -96,6 +97,7 @@ already updated stay updated: an update never goes backwards.
   package only.
   Fedora 45 and later also refuse unsigned packages, so v0.8.x rpm installs
   there can't update at all; the rpm lanes run on Fedora 44.
-- Windows: mbgl renders through Vulkan and the CI runners have no Vulkan
-  driver, so the Windows bridge lanes skip the ORM tile; the group and
-  CartoMetro tiles are checked.
+- Windows: mbgl needs a working Vulkan device. The Windows bridge lanes
+  check group and CartoMetro tiles and skip the ORM tile. The `Vulkan preflight
+  (build N)` log group shows whether the app could create a Vulkan device on
+  that runner.

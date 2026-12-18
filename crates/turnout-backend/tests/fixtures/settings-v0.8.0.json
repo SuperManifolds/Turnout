@@ -124,10 +124,10 @@
       "layers": [
         {
           "kind": "xyz",
-          "name": "CartoMetro Oslo",
+          "name": "CartoMetro London",
           "opacity": 1.0,
           "visible": true,
-          "xyz_url": "http://127.0.0.1:17972/oslo/{z}/{x}/{y}.png"
+          "xyz_url": "http://127.0.0.1:17972/metro-tram-london/{z}/{x}/{y}.png"
         },
         {
           "kind": "wmts",

@@ -808,8 +808,10 @@ jobs:
           REL="turnout-tauri@${VERSION}"
           sentry-cli releases new "$REL"
           sentry-cli releases set-commits "$REL" --auto
-          sentry-cli releases finalize "$REL"
-          sentry-cli releases deploys "$REL" new -e production
+          if [[ "$GITHUB_REF" == "refs/tags/$TAG" && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            sentry-cli releases finalize "$REL"
+            sentry-cli releases deploys "$REL" new -e production
+          fi
 
       - name: Warn about a failed Sentry release
         if: steps.sentry_release.outcome == 'failure'

@@ -20,7 +20,7 @@ param(
     [string] $MsiVersion = $Version,
     # fixture_urls.py output: the tiles to fetch after each update.
     [Parameter(Mandatory)] [string] $TileUrls,
-    # Skip the ORM tile where the runner gives mbgl no GPU device.
+    # Windows CI records the Vulkan preflight instead of fetching an ORM tile.
     [switch] $SkipOrm,
     # The candidate's test-support build, marker patched for $Kind.
     [Parameter(Mandatory)] [string] $ForwardBin,
@@ -141,7 +141,7 @@ function Assert-Tiles {
         if (-not $line) { continue }
         $name, $url = $line -split ' ', 2
         if ($name -eq 'orm' -and $SkipOrm) {
-            Write-Output "::warning::$Kind bridge: skipped the ORM tile, this runner has no GPU device for mbgl"
+            Write-Output "::warning::$Kind bridge: skipped the ORM tile on Windows CI"
             continue
         }
         Assert-Png $name $url
@@ -288,7 +288,8 @@ $env:TURNOUT_TEST_UPDATER_ENDPOINT = $ForwardEndpoint
 $env:TURNOUT_TEST_UPDATER_PUBKEY = $ForwardPubkey
 $env:TURNOUT_TEST_UPDATER_ACCEPT = '1'
 $forwardLog = Join-Path $env:RUNNER_TEMP "forward-$Kind.log"
-Start-Process -FilePath $exe -RedirectStandardError $forwardLog | Out-Null
+$startupLog = Join-Path $env:RUNNER_TEMP "startup-$Kind.log"
+Start-Process -FilePath $exe -RedirectStandardError $forwardLog -RedirectStandardOutput $startupLog | Out-Null
 $buildN = Wait-Instance $StartTimeoutSeconds
 if ($buildN -eq 0) { Fail 'build N did not start' }
 Write-Output "build N runs as pid $buildN"
@@ -302,4 +303,20 @@ Assert-Exe $updated $exe
 Assert-Tiles
 Assert-StoreIntact $beforeForward
 Write-Output '::endgroup::'
+if ($SkipOrm) {
+    # Backend start_orm logs success only after wgpu creates a Vulkan device.
+    Write-Output '::group::Vulkan preflight (build N)'
+    $result = Select-String -Path $startupLog -SimpleMatch -Pattern 'ORM tile server started', 'ORM tiles failed:' |
+        Select-Object -First 1
+    if (-not $result) { Fail 'no ORM preflight result in the startup log' }
+    Write-Output $result.Line
+    if ($result.Line -match 'ORM tile server started') {
+        Write-Output 'Vulkan device available. This runner can exercise the ORM tile.'
+    } elseif ($result.Line -match 'Vulkan loader|no working Vulkan GPU') {
+        Write-Output 'No usable Vulkan device for ORM.'
+    } else {
+        Fail 'ORM failed to start for a reason other than Vulkan'
+    }
+    Write-Output '::endgroup::'
+}
 Write-Output "$Kind forward bridge passed: $Version -> $NextVersion at $exe, running as pid $updated"
