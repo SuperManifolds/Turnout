@@ -9,7 +9,8 @@ use turnout_core::kml::{Geometry, OverlayData, Style};
 
 use crate::server_core::UnpoisonExt;
 
-use super::{DecodedImage, RuntimeData, TileState, TILE_SIZE};
+use super::fetch::decode_remote_bytes;
+use super::{DecodedImage, LayerTile, RuntimeData, TileState, TILE_SIZE};
 
 const DEFAULT_LINE_COLOR: [u8; 4] = [255, 100, 0, 200];
 const DEFAULT_LINE_WIDTH: f32 = 2.0;
@@ -43,8 +44,18 @@ impl TileCtx {
     }
 }
 
-pub(super) fn render_tile(state: &TileState, remote_tiles: &HashMap<u32, Pixmap>, z: u32, x: u32, y: u32) -> Vec<u8> {
+/// A composited tile: its PNG, and the layers whose tile couldn't be decoded
+/// and so are missing from it.
+pub(super) struct Composite {
+    pub(super) png: Vec<u8>,
+    pub(super) undecodable: Vec<u32>,
+}
+
+/// Composites the visible layers into a PNG. Each encoded layer tile is decoded
+/// only while it is drawn, so one request holds at most one decoded layer tile.
+pub(super) fn render_tile(state: &TileState, layer_tiles: &HashMap<u32, LayerTile>, z: u32, x: u32, y: u32) -> Composite {
     let mut pixmap = Pixmap::new(TILE_SIZE, TILE_SIZE).expect("256x256 pixmap");
+    let mut undecodable = Vec::new();
     let ctx = TileCtx::new(z, x, y);
 
     {
@@ -61,11 +72,23 @@ pub(super) fn render_tile(state: &TileState, remote_tiles: &HashMap<u32, Pixmap>
                     render_ground_overlays(&mut pixmap, images, opacity, &ctx);
                     render_geometry(&mut pixmap, data, opacity, &ctx);
                 }
-            } else if let Some(remote_pixmap) = remote_tiles.get(&layer.id) {
+            } else if let Some(tile) = layer_tiles.get(&layer.id) {
+                let decoded;
+                let layer_pixmap = match tile {
+                    LayerTile::Decoded(local) => local,
+                    LayerTile::Encoded(bytes) => {
+                        let Some(remote) = decode_remote_bytes(bytes) else {
+                            undecodable.push(layer.id);
+                            continue;
+                        };
+                        decoded = remote;
+                        &decoded
+                    }
+                };
                 let paint = PixmapPaint { opacity, ..PixmapPaint::default() };
                 pixmap.draw_pixmap(
                     0, 0,
-                    remote_pixmap.as_ref(),
+                    layer_pixmap.as_ref(),
                     &paint,
                     Transform::identity(),
                     None,
@@ -74,7 +97,10 @@ pub(super) fn render_tile(state: &TileState, remote_tiles: &HashMap<u32, Pixmap>
         }
     }
 
-    pixmap.encode_png().unwrap_or_default()
+    let mut png = pixmap.encode_png().unwrap_or_default();
+    // The encoder grows its buffer by doubling; a cached tile keeps only its bytes.
+    png.shrink_to_fit();
+    Composite { png, undecodable }
 }
 
 fn render_ground_overlays(

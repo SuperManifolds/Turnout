@@ -1,5 +1,5 @@
 //! Group servers against a local upstream: layer health from real fetches, the
-//! byte-bounded remote cache, and the app's preview kept out of NIMBY activity.
+//! byte-bounded caches, and the app's preview kept out of NIMBY activity.
 
 use axum::response::Response;
 
@@ -9,6 +9,10 @@ use super::*;
 const IMAGE_X: u32 = 0;
 const MISSING_X: u32 = 1;
 const REFUSED_X: u32 = 2;
+/// The upstream row whose every tile is a page that isn't an image (200).
+const NOT_AN_IMAGE_Y: u32 = 1;
+/// A typical encoded imagery tile, in bytes.
+const ENCODED_TILE_BYTES: usize = 40 * 1024;
 /// Zoom of every test tile; wide enough for the columns above.
 const TEST_Z: u8 = 2;
 const WMS_EXCEPTION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -32,7 +36,10 @@ fn png_tile() -> Vec<u8> {
     png
 }
 
-async fn upstream_tile(Path((_z, x, _y)): Path<(u8, u32, u32)>) -> Response {
+async fn upstream_tile(Path((_z, x, y)): Path<(u8, u32, u32)>) -> Response {
+    if y == NOT_AN_IMAGE_Y {
+        return ([("content-type", "text/html")], "<html>maintenance</html>").into_response();
+    }
     match x {
         IMAGE_X => ([("content-type", "image/png")], png_tile()).into_response(),
         REFUSED_X => StatusCode::FORBIDDEN.into_response(),
@@ -73,7 +80,7 @@ async fn group_server() -> ServerHandle {
         .await
         .expect("bind an ephemeral port");
     let port = listener.local_addr().expect("local addr").port();
-    let state = new_state(port);
+    let state = new_state(port, own_remote_cache());
     let shutdown_tx = server_core::spawn_with_shutdown(listener, router(Arc::clone(&state)));
     ServerHandle {
         port,
@@ -168,10 +175,9 @@ fn preview_requests_are_not_nimby_activity() {
 }
 
 #[test]
-fn a_group_keeps_its_decoded_remote_tiles_within_the_byte_budget() {
+fn a_group_keeps_its_encoded_remote_tiles_within_the_byte_budget() {
     let group = detached(PREFERRED_PORT);
-    let tile_bytes = (TILE_SIZE * TILE_SIZE * 4) as usize;
-    let tiles = 2 * REMOTE_CACHE_BYTES / tile_bytes;
+    let tiles = 2 * REMOTE_CACHE_BYTES / ENCODED_TILE_BYTES;
     for x in 0..u32::try_from(tiles).expect("tile count") {
         put_remote_cached(
             &group.state,
@@ -179,12 +185,61 @@ fn a_group_keeps_its_decoded_remote_tiles_within_the_byte_budget() {
             12,
             x,
             0,
-            (vec![0; tile_bytes], TILE_SIZE, TILE_SIZE),
+            Bytes::from(vec![0; ENCODED_TILE_BYTES]),
         );
     }
     let cache = group.state.remote_cache.lock().unpoison();
-    assert_eq!(cache.bytes(), REMOTE_CACHE_BYTES);
-    assert_eq!(cache.len(), REMOTE_CACHE_BYTES / tile_bytes);
+    assert_eq!(
+        cache.bytes(),
+        REMOTE_CACHE_BYTES / ENCODED_TILE_BYTES * ENCODED_TILE_BYTES
+    );
+    assert_eq!(cache.len(), REMOTE_CACHE_BYTES / ENCODED_TILE_BYTES);
+}
+
+#[test]
+fn a_group_keeps_its_composited_tiles_within_the_byte_budget() {
+    let group = detached(PREFERRED_PORT);
+    let tiles = 2 * RENDER_CACHE_BYTES / ENCODED_TILE_BYTES;
+    for x in 0..u32::try_from(tiles).expect("tile count") {
+        group
+            .state
+            .render_cache
+            .put((12, x, 0), Bytes::from(vec![0; ENCODED_TILE_BYTES]));
+    }
+    assert!(group.state.render_cache.bytes() <= RENDER_CACHE_BYTES);
+    assert!(group.state.render_cache.contains(&(
+        12,
+        u32::try_from(tiles - 1).expect("tile count"),
+        0
+    )));
+    assert!(
+        !group.state.render_cache.contains(&(12, 0, 0)),
+        "the oldest went"
+    );
+}
+
+#[test]
+fn a_tile_that_is_not_an_image_is_fetched_again() {
+    runtime().block_on(async {
+        let (upstream, _running) = upstream().await;
+        let group = group_server().await;
+        let url = format!("http://127.0.0.1:{upstream}/{{z}}/{{x}}/{{y}}");
+        let id = group.add_xyz_layer_with_kind(url, "Topo".into(), LayerKind::Xyz);
+
+        get_path(
+            &group,
+            &format!("/{TEST_Z}/{IMAGE_X}/{NOT_AN_IMAGE_Y}"),
+            false,
+        )
+        .await;
+        let not_an_image = (TEST_Z, IMAGE_X, NOT_AN_IMAGE_Y);
+        assert!(get_remote_cached(&group.state, id, TEST_Z, IMAGE_X, NOT_AN_IMAGE_Y).is_none());
+        assert!(!group.state.render_cache.contains(&not_an_image));
+
+        get_tile(&group, IMAGE_X).await;
+        assert!(get_remote_cached(&group.state, id, TEST_Z, IMAGE_X, 0).is_some());
+        assert!(group.state.render_cache.contains(&(TEST_Z, IMAGE_X, 0)));
+    });
 }
 
 #[test]

@@ -3,14 +3,16 @@
 
 use std::sync::{Arc, Mutex};
 
+use axum::body::Bytes;
 use tiny_skia::Pixmap;
 use turnout_core::geo::{latlon_to_mercator, tile_bounds};
 
 use crate::reproject::{TileProjection, is_web_mercator};
 use crate::server_core::{self, UnpoisonExt};
 
+use super::cache::layer_key;
 use super::health::LayerProblem;
-use super::{DecodedTile, TileState, TILE_SIZE};
+use super::{TileState, TILE_SIZE};
 
 /// How a remote layer's tile is fetched over HTTP, resolved once per request.
 pub(super) enum RemoteReq {
@@ -20,21 +22,18 @@ pub(super) enum RemoteReq {
     Xyz(String),
 }
 
-pub(super) fn decode_remote_bytes(bytes: &[u8]) -> Option<DecodedTile> {
+/// An encoded tile's pixels as a tile-sized pixmap, resized when the server
+/// sent another size; `None` when the bytes aren't an image.
+pub(super) fn decode_remote_bytes(bytes: &[u8]) -> Option<Pixmap> {
     let dyn_img = image::load_from_memory(bytes).ok()?;
     let resized = if dyn_img.width() != TILE_SIZE || dyn_img.height() != TILE_SIZE {
         dyn_img.resize_exact(TILE_SIZE, TILE_SIZE, image::imageops::FilterType::Triangle)
     } else {
         dyn_img
     };
-    let rgba = resized.to_rgba8();
+    let rgba = resized.into_rgba8();
     let (w, h) = (rgba.width(), rgba.height());
-    Some((rgba.into_raw(), w, h))
-}
-
-pub(super) fn decoded_to_pixmap(decoded: &DecodedTile) -> Option<Pixmap> {
-    let (data, w, h) = decoded;
-    Pixmap::from_vec(data.clone(), tiny_skia::IntSize::from_wh(*w, *h)?)
+    Pixmap::from_vec(rgba.into_raw(), tiny_skia::IntSize::from_wh(w, h)?)
 }
 
 /// Returns a shared, cached read-only connection for `path`, opening it on first use.
@@ -67,8 +66,7 @@ fn query_mbtiles_tile(conn: &rusqlite::Connection, z: u8, x: u32, tms_y: u32) ->
         rusqlite::params![z, x, tms_y],
         |row| row.get(0),
     ).ok()?;
-    let decoded = decode_remote_bytes(&data)?;
-    decoded_to_pixmap(&decoded)
+    decode_remote_bytes(&data)
 }
 
 fn overzoom_mbtiles_tile(conn: &rusqlite::Connection, z: u8, x: u32, tms_y: u32, max_zoom: u8) -> Option<Pixmap> {
@@ -86,21 +84,21 @@ fn overzoom_mbtiles_tile(conn: &rusqlite::Connection, z: u8, x: u32, tms_y: u32,
     let src_x = sub_x * region_size;
     let src_y = sub_y * region_size;
 
-    let parent_img = image::RgbaImage::from_raw(TILE_SIZE, TILE_SIZE, parent_pm.data().to_vec())?;
+    let parent_img = image::RgbaImage::from_raw(TILE_SIZE, TILE_SIZE, parent_pm.take())?;
     let cropped = image::imageops::crop_imm(&parent_img, src_x, src_y, region_size, region_size);
     let upscaled = image::imageops::resize(&*cropped, TILE_SIZE, TILE_SIZE, image::imageops::FilterType::Triangle);
     let (w, h) = (upscaled.width(), upscaled.height());
     Pixmap::from_vec(upscaled.into_raw(), tiny_skia::IntSize::from_wh(w, h)?)
 }
 
-pub(super) fn get_remote_cached(state: &TileState, layer_id: u32, z: u8, x: u32, y: u32) -> Option<DecodedTile> {
+pub(super) fn get_remote_cached(state: &TileState, layer_id: u32, z: u8, x: u32, y: u32) -> Option<Bytes> {
     let mut cache = state.remote_cache.lock().unpoison();
-    cache.get(&(layer_id, z, x, y)).cloned()
+    cache.get(&(layer_key(state.server_key, layer_id), z, x, y)).cloned()
 }
 
-pub(super) fn put_remote_cached(state: &TileState, layer_id: u32, z: u8, x: u32, y: u32, decoded: DecodedTile) {
+pub(super) fn put_remote_cached(state: &TileState, layer_id: u32, z: u8, x: u32, y: u32, encoded: Bytes) {
     let mut cache = state.remote_cache.lock().unpoison();
-    cache.put((layer_id, z, x, y), decoded);
+    cache.put((layer_key(state.server_key, layer_id), z, x, y), encoded);
 }
 
 /// A WMS layer's tile. Web Mercator layers are requested as the tile itself; any

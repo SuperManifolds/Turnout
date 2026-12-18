@@ -1,16 +1,23 @@
-//! The per-server cache of decoded remote tiles, bounded by the bytes its pixels use.
+//! The cache of remote tiles every group server shares, as their servers sent
+//! them (encoded PNG or JPEG), bounded by those bytes.
 
+use axum::body::Bytes;
 use lru::LruCache;
 
-use super::DecodedTile;
+/// A tile in one layer: `(layer key, z, x, y)`, with the layer key from
+/// [`layer_key`].
+pub(super) type TileKey = (u64, u8, u32, u32);
 
-/// A tile in one layer: `(layer id, z, x, y)`.
-pub(super) type TileKey = (u32, u8, u32, u32);
+/// A key for layer `layer_id` of the group server `server`, unique in the
+/// process: layer ids are only unique within one server.
+pub(super) fn layer_key(server: u32, layer_id: u32) -> u64 {
+    (u64::from(server) << 32) | u64::from(layer_id)
+}
 
-/// Decoded tiles keyed by layer and position, dropped least recently used first
-/// once their pixel bytes pass the budget.
+/// Encoded tiles keyed by layer and position, dropped least recently used first
+/// once their bytes pass the budget.
 pub(super) struct RemoteCache {
-    tiles: LruCache<TileKey, DecodedTile>,
+    tiles: LruCache<TileKey, Bytes>,
     bytes: usize,
     max_bytes: usize,
 }
@@ -24,50 +31,51 @@ impl RemoteCache {
         }
     }
 
-    pub(super) fn get(&mut self, key: &TileKey) -> Option<&DecodedTile> {
+    pub(super) fn get(&mut self, key: &TileKey) -> Option<&Bytes> {
         self.tiles.get(key)
     }
 
     /// Caches `tile`, then drops the least recently used tiles until the cache
     /// fits its budget. A tile bigger than the whole budget isn't cached.
-    pub(super) fn put(&mut self, key: TileKey, tile: DecodedTile) {
-        let size = tile.0.len();
+    pub(super) fn put(&mut self, key: TileKey, tile: Bytes) {
+        let size = tile.len();
         if size > self.max_bytes {
-            self.pop(&key);
+            self.remove(&key);
             return;
         }
         if let Some(old) = self.tiles.put(key, tile) {
-            self.bytes -= old.0.len();
+            self.bytes -= old.len();
         }
         self.bytes += size;
         while self.bytes > self.max_bytes {
             let Some((_, evicted)) = self.tiles.pop_lru() else {
                 break;
             };
-            self.bytes -= evicted.0.len();
+            self.bytes -= evicted.len();
         }
     }
 
-    /// Drops every tile of `layer_id`.
-    pub(super) fn evict_layer(&mut self, layer_id: u32) {
+    /// Drops every tile of the layer with key `layer`.
+    pub(super) fn evict_layer(&mut self, layer: u64) {
         let keys: Vec<TileKey> = self
             .tiles
             .iter()
-            .filter(|((lid, ..), _)| *lid == layer_id)
+            .filter(|((key, ..), _)| *key == layer)
             .map(|(k, _)| *k)
             .collect();
         for key in keys {
-            self.pop(&key);
+            self.remove(&key);
         }
     }
 
-    fn pop(&mut self, key: &TileKey) {
+    /// Drops the tile at `key`, if cached.
+    pub(super) fn remove(&mut self, key: &TileKey) {
         if let Some(tile) = self.tiles.pop(key) {
-            self.bytes -= tile.0.len();
+            self.bytes -= tile.len();
         }
     }
 
-    /// The pixel bytes of every cached tile.
+    /// The bytes of every cached tile.
     #[cfg(test)]
     pub(super) fn bytes(&self) -> usize {
         self.bytes
@@ -85,8 +93,8 @@ mod tests {
 
     const TILE_BYTES: usize = 1024;
 
-    fn tile(bytes: usize) -> DecodedTile {
-        (vec![0; bytes], 16, 16)
+    fn tile(bytes: usize) -> Bytes {
+        Bytes::from(vec![0; bytes])
     }
 
     #[test]
@@ -146,5 +154,15 @@ mod tests {
         assert_eq!(cache.len(), 3);
         assert_eq!(cache.bytes(), 3 * TILE_BYTES);
         assert!(cache.get(&(2, 5, 1, 0)).is_some());
+    }
+
+    #[test]
+    fn the_same_layer_id_on_two_servers_is_two_layers() {
+        let mut cache = RemoteCache::new(8 * TILE_BYTES);
+        cache.put((layer_key(1, 0), 5, 0, 0), tile(TILE_BYTES));
+        cache.put((layer_key(2, 0), 5, 0, 0), tile(TILE_BYTES));
+        cache.evict_layer(layer_key(1, 0));
+        assert!(cache.get(&(layer_key(1, 0), 5, 0, 0)).is_none());
+        assert!(cache.get(&(layer_key(2, 0), 5, 0, 0)).is_some());
     }
 }
