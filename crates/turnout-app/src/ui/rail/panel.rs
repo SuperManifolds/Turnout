@@ -3,9 +3,9 @@
 
 use std::time::SystemTime;
 
-use gpui_kit::component::button::{Button, ButtonVariants, Toggle, ToggleVariants};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
@@ -15,12 +15,14 @@ use gpui_kit::{
 
 use super::model::{self, LinkRow, LinkStatus, PRESET_CARDS, StatusKind};
 use super::state::RailState;
+use crate::assets::Lucide;
 use crate::ui::workspace;
 
 pub const TITLE: &str = "Rail overlay";
 pub const SUBTITLE: &str = "OpenRailwayMap, drawn on your computer";
-const CUSTOMIZE_LABEL: &str = "Customize...";
 const CUSTOM_LABEL: &str = "Custom";
+const CUSTOM_HINT: &str = "Your own mix, set in Customize";
+const CUSTOMIZE_LABEL: &str = "Customize";
 const COPY_LABEL: &str = "Copy link for NIMBY Rails";
 const COPY_NOTE: &str = "Each link keeps the settings it was copied with.";
 const COPIED_NOTE: &str = "Copied. This link keeps these settings: if you change them in Turnout later, this source in NIMBY Rails stays the same. Copy a new link for other settings.";
@@ -34,6 +36,28 @@ const SECTION_GAP: f32 = 12.0;
 const ROW_GAP: f32 = 4.0;
 const STATUS_DOT: f32 = 8.0;
 const LINK_PADDING: f32 = 8.0;
+const RADIO_SIZE: f32 = 14.0;
+const RADIO_DOT: f32 = 6.0;
+const SWATCH_WIDTH: f32 = 28.0;
+const SWATCH_HEIGHT: f32 = 18.0;
+const SWATCH_RADIUS: f32 = 4.0;
+/// How much of the accent a selected preset's fill and border take.
+const SELECTED_FILL: f32 = 0.09;
+const SELECTED_BORDER: f32 = 0.6;
+
+/// Three colours from each preset's legend, in [`PRESET_CARDS`] order, so the
+/// list hints at what each preset draws.
+const PRESET_SWATCHES: [[u32; 3]; 7] = [
+    [0x00ff_8100, 0x00c4_b600, 0x0087_8787],
+    [0x0000_c800, 0x00ff_d000, 0x00e0_0000],
+    [0x001d_6ff2, 0x00ff_c800, 0x00d8_1c1c],
+    [0x00ff_cc00, 0x0000_b0f0, 0x00a0_00a0],
+    [0x0000_9688, 0x007c_4dff, 0x00ff_7043],
+    [0x003f_51b5, 0x00e9_1e63, 0x008b_c34a],
+    [0x0000_77ff, 0x00ff_5500, 0x0022_aa44],
+];
+/// Greys for a mix of options no preset makes.
+const CUSTOM_SWATCH: [u32; 3] = [0x009a_9ba3, 0x006a_6a73, 0x00c8_c8cc];
 
 /// Element ids, used by the tests and the driver.
 pub const SECTION_ID: &str = "rail-overlay";
@@ -101,31 +125,60 @@ impl RailPanel {
     fn presets(&self, cx: &App) -> Div {
         let options = self.state.read(cx).options();
         let active = model::active_preset(options).map(|card| card.preset);
-        let cards = PRESET_CARDS.iter().enumerate().map(|(index, card)| {
+        let rows = PRESET_CARDS.iter().enumerate().map(|(index, card)| {
             let state = self.state.clone();
             let preset = card.preset;
-            Toggle::new(indexed_id(PRESET_ID, index))
-                .label(card.label)
-                .small()
-                .outline()
-                .checked(active == Some(preset))
-                .tooltip(card.hint)
-                .on_click(move |_, _, cx| {
-                    state.update(cx, |state, cx| state.apply_preset(preset, cx));
-                })
+            preset_row(
+                indexed_id(PRESET_ID, index),
+                card.label,
+                card.hint,
+                PRESET_SWATCHES.get(index).copied(),
+                active == Some(preset),
+                cx,
+            )
+            .on_click(move |_, _, cx| {
+                state.update(cx, |state, cx| state.apply_preset(preset, cx));
+            })
+            .test_support()
         });
         let custom = active.is_none().then(|| {
-            Toggle::new(CUSTOM_ID)
-                .label(CUSTOM_LABEL)
-                .small()
-                .outline()
-                .checked(true)
+            preset_row(CUSTOM_ID.into(), CUSTOM_LABEL, CUSTOM_HINT, None, true, cx).test_support()
         });
+        v_flex().gap(px(ROW_GAP)).children(rows).children(custom)
+    }
+
+    /// The way into Customize: what the options are now, and a chevron.
+    fn customize_row(&self, cx: &App) -> impl IntoElement {
+        let summary = model::options_summary(self.state.read(cx).options());
+        let theme = cx.theme();
+        let hover = theme.secondary_hover;
         h_flex()
-            .flex_wrap()
-            .gap(px(ROW_GAP))
-            .children(cards)
-            .children(custom)
+            .id(CUSTOMIZE_ID)
+            .test_support()
+            .aria_label(CUSTOMIZE_LABEL)
+            .w_full()
+            .gap(px(ROW_GAP * 2.0))
+            .p(px(LINK_PADDING))
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .cursor_pointer()
+            .hover(move |row| row.bg(hover))
+            .child(Icon::new(Lucide::SlidersHorizontal).text_color(theme.muted_foreground))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(CUSTOMIZE_LABEL),
+                    )
+                    .child(muted(&summary, cx).truncate()),
+            )
+            .child(Icon::new(IconName::ChevronRight).text_color(theme.muted_foreground))
+            .on_click(|_, _, cx| workspace::customize(true, cx))
     }
 
     fn copy_area(&self, cx: &mut Context<Self>) -> Div {
@@ -230,16 +283,75 @@ impl Render for RailPanel {
             .gap(px(SECTION_GAP))
             .child(Self::header(cx))
             .child(self.presets(cx))
-            .child(
-                Button::new(CUSTOMIZE_ID)
-                    .label(CUSTOMIZE_LABEL)
-                    .small()
-                    .ghost()
-                    .on_click(|_, _, cx| workspace::customize(true, cx)),
-            )
+            .child(self.customize_row(cx))
             .child(self.copy_area(cx))
             .child(self.links(cx))
     }
+}
+
+/// One preset in the list: a radio dot, a swatch of its colours, its name
+/// and one line on what it shows. The one in use has an accent fill.
+fn preset_row(
+    id: SharedString,
+    label: &'static str,
+    hint: &'static str,
+    swatch: Option<[u32; 3]>,
+    checked: bool,
+    cx: &App,
+) -> gpui_kit::Stateful<Div> {
+    let theme = cx.theme();
+    let dot = div()
+        .size(px(RADIO_SIZE))
+        .flex_none()
+        .rounded_full()
+        .border_1()
+        .border_color(if checked { theme.primary } else { theme.border })
+        .flex()
+        .items_center()
+        .justify_center()
+        .children(checked.then(|| div().size(px(RADIO_DOT)).rounded_full().bg(theme.primary)));
+    let swatch = h_flex()
+        .w(px(SWATCH_WIDTH))
+        .h(px(SWATCH_HEIGHT))
+        .flex_none()
+        .rounded(px(SWATCH_RADIUS))
+        .overflow_hidden()
+        .border_1()
+        .border_color(theme.border)
+        .children(
+            swatch
+                .unwrap_or(CUSTOM_SWATCH)
+                .map(|colour| div().flex_1().h_full().bg(gpui_kit::rgb(colour))),
+        );
+    h_flex()
+        .id(id)
+        .aria_label(label)
+        .w_full()
+        .gap(px(ROW_GAP * 2.0))
+        .px(px(LINK_PADDING))
+        .py(px(ROW_GAP * 1.5))
+        .rounded(theme.radius)
+        .border_1()
+        .cursor_pointer()
+        .map(|row| {
+            if checked {
+                row.bg(theme.primary.opacity(SELECTED_FILL))
+                    .border_color(theme.primary.opacity(SELECTED_BORDER))
+            } else {
+                let hover = theme.secondary_hover;
+                row.border_color(gpui_kit::transparent_black())
+                    .hover(move |row| row.bg(hover))
+            }
+        })
+        .child(dot)
+        .child(swatch)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
+                .child(muted(hint, cx).truncate()),
+        )
 }
 
 /// The dot and words of a link's NIMBY Rails status. The words are the

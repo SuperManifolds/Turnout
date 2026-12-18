@@ -470,14 +470,23 @@ pub fn link_name(options: &Map<String, Value>, query: Option<&str>, links: &[Orm
 /// settings that only NIMBY Rails sees, e.g. "Speed · km/h · 140 % · dark".
 #[must_use]
 pub fn summary(query: &str) -> String {
-    let read = query_values(query);
-    let tracks = string_value(&read, TRACKS_KEY).unwrap_or_default();
+    describe(&query_values(query))
+}
+
+/// The same description for the current options, for the Customize row.
+#[must_use]
+pub fn options_summary(options: &Map<String, Value>) -> String {
+    describe(options)
+}
+
+fn describe(read: &Map<String, Value>) -> String {
+    let tracks = string_value(read, TRACKS_KEY).unwrap_or_default();
     let tracks = TRACK_CHOICES
         .iter()
         .find(|(value, _)| *value == tracks)
         .map_or(tracks, |(_, label)| label);
     let mut parts = vec![tracks.to_owned()];
-    if string_value(&read, SPEED_UNIT_KEY) == Some(KMH) {
+    if string_value(read, SPEED_UNIT_KEY) == Some(KMH) {
         parts.push("km/h".to_owned());
     }
     let scale = read
@@ -487,7 +496,7 @@ pub fn summary(query: &str) -> String {
     if scale > f64::from(NIMBY_SCALE_MIN) {
         parts.push(format!("{scale} %"));
     }
-    if string_value(&read, THEME_KEY) == Some(DARK_THEME) {
+    if string_value(read, THEME_KEY) == Some(DARK_THEME) {
         parts.push(DARK_THEME.to_owned());
     }
     parts.join(SUMMARY_SEPARATOR)
@@ -777,6 +786,11 @@ mod tests {
             "Speed · km/h · 140 % · dark"
         );
         assert_eq!(summary("tracks=usage"), "Usage");
+        let options: Map<String, Value> = serde_json::from_str(
+            r#"{"tracks": "speed", "nimbyScale": 140, "speedUnit": "kmh", "theme": "light"}"#,
+        )
+        .expect("valid options");
+        assert_eq!(options_summary(&options), "Speed · km/h · 140 %");
     }
 
     #[test]
