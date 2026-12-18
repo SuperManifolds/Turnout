@@ -1,0 +1,249 @@
+//! The backend facade: one [`Backend`] the app shell starts before its UI and
+//! calls into, and one [`BackendEvents`] channel it listens on.
+//!
+//! [`Backend::start`] owns the tokio runtime and brings the servers up in the
+//! order NIMBY Rails needs: saved overlay groups, then the ORM overlay, then
+//! the Apple Maps token refresher, then `CartoMetro`. Every method is a plain
+//! Rust call. The `async` ones return a `'static` future whose work runs on the
+//! backend's runtime, so any executor can await it.
+
+mod events;
+mod link;
+mod orm;
+mod overlays;
+mod start;
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use turnout_settings::{MapView, Onboarding, Settings, Store};
+
+use crate::apple_token::AppleRefresh;
+use crate::cartometro::CartoMetroState;
+use crate::error::{CommandError, CommandResult};
+use crate::gpu::{self, GpuInfo};
+use crate::nimby_launch::{self, NimbyLaunchSetup};
+use crate::orm_tiles::{OrmAvailability, OrmHandle};
+use crate::overlay::OverlayState;
+use crate::server_core::UnpoisonExt;
+use crate::{log_tail, orm_tiles};
+
+pub use events::{BackendEvent, BackendEvents, OrmHealth, Server, ServerProblem};
+pub use link::LinkKind;
+pub use overlays::{Direction, TemplateKind};
+
+use events::EventSender;
+
+/// How long a shutdown waits for the runtime's tasks to stop, so the servers'
+/// ports are free when it returns.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Where the backend keeps its state.
+#[derive(Clone, Debug)]
+pub struct BackendConfig {
+    /// The settings file (`settings.json`).
+    pub settings_path: PathBuf,
+}
+
+impl BackendConfig {
+    #[must_use]
+    pub fn new(settings_path: impl Into<PathBuf>) -> Self {
+        Self {
+            settings_path: settings_path.into(),
+        }
+    }
+
+    /// The settings file in the app data folder, or `None` when the OS reports
+    /// no data folder.
+    #[must_use]
+    pub fn from_default_path() -> Option<Self> {
+        turnout_settings::default_path().map(Self::new)
+    }
+}
+
+/// The running backend. Dropping it stops every server.
+pub struct Backend {
+    runtime: Option<tokio::runtime::Runtime>,
+    handle: tokio::runtime::Handle,
+    inner: Arc<Inner>,
+}
+
+/// What the methods share with the tasks they run on the runtime.
+struct Inner {
+    store: Arc<Store>,
+    overlays: Arc<OverlayState>,
+    orm: Option<OrmHandle>,
+    orm_availability: OrmAvailability,
+    apple: Arc<AppleRefresh>,
+    cartometro: CartoMetroState,
+    events: EventSender,
+    problems: Mutex<Vec<ServerProblem>>,
+}
+
+impl Inner {
+    /// Records a server that isn't serving its port, and tells the UI.
+    fn report(&self, problem: ServerProblem) {
+        self.problems.lock().unpoison().push(problem.clone());
+        self.events.send(BackendEvent::ServerUnavailable(problem));
+    }
+
+    fn settings(&self) -> Settings {
+        turnout_settings::load(&self.store)
+    }
+}
+
+impl Backend {
+    /// The settings file the backend reads and writes.
+    #[must_use]
+    pub fn settings_path(&self) -> &std::path::Path {
+        self.inner.store.path()
+    }
+
+    /// The runtime's handle, for the UI's tokio-dependent work.
+    #[must_use]
+    pub fn handle(&self) -> tokio::runtime::Handle {
+        self.handle.clone()
+    }
+
+    /// Runs `task` on the backend's runtime and returns a future of its result
+    /// that needs no tokio context. A task that panics or is cancelled by
+    /// shutdown ends in an error.
+    fn spawn<T, F>(
+        &self,
+        task: impl FnOnce(Arc<Inner>) -> F,
+    ) -> impl Future<Output = CommandResult<T>> + Send + 'static
+    where
+        F: Future<Output = CommandResult<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let join = self.handle.spawn(task(Arc::clone(&self.inner)));
+        async move {
+            join.await
+                .map_err(|e| CommandError::Other(format!("the backend task ended early: {e}")))?
+        }
+    }
+
+    // --- Settings ---
+
+    /// Every setting, as stored now.
+    #[must_use]
+    pub fn settings(&self) -> Settings {
+        self.inner.settings()
+    }
+
+    /// Saves the settings window's preferences and applies them: a new ORM
+    /// base URL takes effect at once, and switching Apple auto-refresh wakes
+    /// the refresher. A GPU change applies at the next launch. Sends
+    /// [`BackendEvent::SettingsChanged`].
+    pub fn set_settings(&self, settings: &Settings) -> CommandResult<()> {
+        let inner = &self.inner;
+        let changes = turnout_settings::apply_preferences(&inner.store, settings)?;
+        if let Some(was) = changes.gpu_adapter_was {
+            tracing::info!(
+                from = was.as_deref().unwrap_or("auto"),
+                to = settings.gpu_adapter.as_deref().unwrap_or("auto"),
+                "GPU adapter changed",
+            );
+        }
+        if let Some(orm) = &inner.orm {
+            orm.set_base_url(orm_tiles::resolve_base(settings.orm_base_url.as_deref()));
+        }
+        inner
+            .events
+            .send(BackendEvent::SettingsChanged(Box::new(inner.settings())));
+        if changes.apple_auto_refresh_toggled {
+            inner.apple.wake();
+        }
+        Ok(())
+    }
+
+    /// Saves the preview map's camera.
+    pub fn set_map_view(&self, view: MapView) -> CommandResult<()> {
+        Ok(turnout_settings::set_map_view(&self.inner.store, view)?)
+    }
+
+    /// Saves the Get started guide's progress.
+    pub fn set_onboarding(&self, onboarding: &Onboarding) -> CommandResult<()> {
+        Ok(turnout_settings::set_onboarding(
+            &self.inner.store,
+            onboarding,
+        )?)
+    }
+
+    /// Records that the "still running in the tray" notice was shown.
+    pub fn set_tray_notice_shown(&self) -> CommandResult<()> {
+        Ok(turnout_settings::set_tray_notice_shown(&self.inner.store)?)
+    }
+
+    /// Records that the existing-user banner was dismissed.
+    pub fn set_existing_user_banner_dismissed(&self) -> CommandResult<()> {
+        Ok(turnout_settings::set_existing_user_banner_dismissed(
+            &self.inner.store,
+        )?)
+    }
+
+    // --- Machine and NIMBY Rails ---
+
+    /// The GPUs ORM rendering can use, best hardware first.
+    #[must_use]
+    pub fn list_gpu_adapters(&self) -> Vec<GpuInfo> {
+        gpu::list_gpus()
+    }
+
+    /// The recent log lines, for a problem report.
+    #[must_use]
+    pub fn recent_log(&self) -> String {
+        log_tail::contents()
+    }
+
+    /// The Steam launch options that start Turnout with NIMBY Rails.
+    #[must_use]
+    pub fn launch_setup(&self) -> NimbyLaunchSetup {
+        nimby_launch::nimby_launch_setup()
+    }
+
+    /// What NIMBY Rails fetched recently, per source. The servers don't record
+    /// requests yet, so this is empty.
+    #[must_use]
+    pub fn nimby_activity(&self) -> Vec<crate::activity::SourceActivity> {
+        Vec::new()
+    }
+
+    /// Servers that aren't serving their fixed port.
+    #[must_use]
+    pub fn server_problems(&self) -> Vec<ServerProblem> {
+        self.inner.problems.lock().unpoison().clone()
+    }
+
+    /// The kind of map service `url` points at, asking the server when its
+    /// text doesn't show it.
+    pub fn probe_map_link(
+        &self,
+        url: String,
+    ) -> impl Future<Output = CommandResult<LinkKind>> + Send + 'static {
+        self.spawn(|_| async move { Ok(link::probe(&url).await) })
+    }
+
+    /// Stops every server and the runtime, waiting briefly so their ports are
+    /// free when it returns. Dropping the backend does the same.
+    pub fn shutdown(self) {
+        drop(self);
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        crate::cartometro::stop_cartometro(&self.inner.cartometro);
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        // Waiting for the workers would block an async caller's thread.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            runtime.shutdown_background();
+        } else {
+            runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+        }
+    }
+}

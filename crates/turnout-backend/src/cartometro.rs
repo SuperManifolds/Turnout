@@ -366,10 +366,11 @@ async fn ensure_running(state: &CartoMetroState) -> CommandResult<u16> {
 
 /// Starts the `CartoMetro` proxy at launch so persisted overlays (which point at
 /// its stable port) resolve immediately, without waiting for the panel to open.
-pub async fn autostart(state: &CartoMetroState) {
-    if let Err(e) = ensure_running(state).await {
-        tracing::error!("CartoMetro autostart failed: {e}");
-    }
+/// Returns the bound port, or why it couldn't start (also logged).
+pub async fn autostart(state: &CartoMetroState) -> CommandResult<u16> {
+    ensure_running(state)
+        .await
+        .inspect_err(|e| tracing::error!("CartoMetro autostart failed: {e}"))
 }
 
 /// Ensures the proxy is running and returns the catalog of cities, each with the
