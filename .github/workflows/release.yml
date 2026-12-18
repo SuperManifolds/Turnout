@@ -1,91 +1,228 @@
 name: Release
 
+# Builds, packages and signs the app for every platform, runs the bridge tests,
+# and uploads the artifacts and latest.json to a draft release. Drafts are
+# invisible to `releases/latest`, so no install sees them until the draft is
+# published by hand (RELEASING.md).
+#
+# A tag names the version in crates/turnout-app/Cargo.toml (v1.0.0), or a
+# release candidate of it (v1.0.0-rc.N), which builds at the candidate's version.
+#
+# Bridge tests, per bundle type and arch:
+# - backward: an installed v0.8.0 with a store seeded from the v0.8.0 fixture
+#   updates into the candidate (build N) through its own Tauri updater, and the
+#   relaunched candidate serves the fixture's ORM, group and CartoMetro tiles;
+# - forward: the installed candidate, its binary swapped for its test-support
+#   build, updates to a build N+1 (the next version, built here and never
+#   published) through the GPUI updater, restarts into it, and keeps the store.
+#
+# Pull requests that touch the pipeline run everything except the upload, with
+# an ephemeral updater key and no Apple signing.
+
 on:
   push:
     tags:
       - "v*"
-      # GPUI release candidates build in release-gpui.yml.
-      - "!v1.0.0-rc*"
+  pull_request:
+    branches: [main, gpui-1.0]
+    # The release surface only: ordinary app changes don't run the bridges.
+    paths:
+      - ".github/workflows/release.yml"
+      - ".github/scripts/**"
+      - "packaging/**"
+      - "crates/turnout-updater/**"
+      - "crates/turnout-app/src/updater/**"
+      - "crates/turnout-app/tauri.conf.json"
+      - "Cargo.lock"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag for the draft release (vX.Y.Z, or vX.Y.Z-rc.N for a candidate)"
+        required: true
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.event_name != 'workflow_dispatch' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Release runs (a tag push or a dispatch) sign with the release key and upload
+  # to a draft; every other run is a test run.
+  RELEASE_RUN: ${{ github.ref_type == 'tag' || github.event_name == 'workflow_dispatch' }}
+  TAG: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && (inputs.tag || github.ref_name) || 'v0.0.0-test' }}
+  TAURI: ${{ github.workspace }}/packaging/cli/node_modules/.bin/tauri
+  BRIDGE_PORT: "8787"
+  # The forward bridge serves build N+1's latest.json here.
+  NEXT_PORT: "8788"
+  CARGO_DEB_VERSION: "3.8.0"
+  CARGO_GENERATE_RPM_VERSION: "0.21.1"
+  MINISIGN_VERSION: "0.11"
+
 jobs:
-  create-release:
-    # Off on the GPUI branch, which has no Tauri app to build, until the GPUI
-    # release pipeline replaces this workflow. Every other job needs this one.
-    if: github.ref == 'refs/heads/main'
+  # The updater key pairs and versions. Release runs sign the candidate with the
+  # real key (secrets) and verify against the pubkey in the app's
+  # tauri.conf.json. Pull requests sign it with a throwaway pair, so they never
+  # touch the release key. Build N+1, which only the forward bridge installs,
+  # is always signed with the throwaway pair.
+  keys:
     runs-on: ubuntu-22.04
     outputs:
-      release_id: ${{ steps.create.outputs.id }}
+      pubkey: ${{ steps.key.outputs.pubkey }}
+      private_key: ${{ steps.key.outputs.private_key }}
+      throwaway_pubkey: ${{ steps.key.outputs.throwaway_pubkey }}
+      throwaway_private_key: ${{ steps.key.outputs.throwaway_private_key }}
+      version: ${{ steps.key.outputs.version }}
+      next_version: ${{ steps.key.outputs.next_version }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Create release
-        id: create
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - run: npm ci --prefix packaging/cli
+
+      - name: Updater key and app version
+        id: key
+        shell: bash
         run: |
-          id=$(gh api repos/${{ github.repository }}/releases \
-            --method POST \
-            -f tag_name="${{ github.ref_name }}" \
-            -f name="Turnout ${{ github.ref_name }}" \
-            -F draft=true \
-            -F generate_release_notes=true \
-            --jq '.id')
-          echo "id=$id" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          committed="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/turnout-app/Cargo.toml | head -1)"
+          version="$committed"
+          # A release run's tag names the committed version, or a candidate of it
+          # (vX.Y.Z-label.N), which the build lanes stamp into the crate.
+          if [ "$RELEASE_RUN" = true ]; then
+            tag_version="${TAG#v}"
+            case "$tag_version" in
+              "$committed") ;;
+              "$committed"-*)
+                [[ "${tag_version#"$committed"}" =~ ^-[A-Za-z]+\.[0-9]+$ ]] \
+                  || { echo "::error::candidate tag $TAG isn't v$committed-<label>.<n>"; exit 1; }
+                version="$tag_version"
+                ;;
+              *) echo "::error::tag $TAG doesn't match turnout-app $committed"; exit 1 ;;
+            esac
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # N+1: the next pre-release number, or the next patch of a release.
+          if [[ "$version" =~ ^(.*-[A-Za-z]+\.)([0-9]+)$ ]]; then
+            next="${BASH_REMATCH[1]}$((BASH_REMATCH[2] + 1))"
+          elif [[ "$version" =~ ^([0-9]+\.[0-9]+\.)([0-9]+)$ ]]; then
+            next="${BASH_REMATCH[1]}$((BASH_REMATCH[2] + 1))"
+          else
+            echo "::error::can't derive the next version from $version"; exit 1
+          fi
+          echo "next_version=$next" >> "$GITHUB_OUTPUT"
+          "$TAURI" signer generate --ci -w "$RUNNER_TEMP/throwaway.key" >/dev/null
+          throwaway_pubkey="$(cat "$RUNNER_TEMP/throwaway.key.pub")"
+          throwaway_private_key="$(cat "$RUNNER_TEMP/throwaway.key")"
+          echo "throwaway_pubkey=$throwaway_pubkey" >> "$GITHUB_OUTPUT"
+          echo "throwaway_private_key=$throwaway_private_key" >> "$GITHUB_OUTPUT"
+          if [ "$RELEASE_RUN" = true ]; then
+            echo "pubkey=$(jq -r .plugins.updater.pubkey crates/turnout-app/tauri.conf.json)" >> "$GITHUB_OUTPUT"
+          else
+            echo "pubkey=$throwaway_pubkey" >> "$GITHUB_OUTPUT"
+            echo "private_key=$throwaway_private_key" >> "$GITHUB_OUTPUT"
+          fi
 
   build:
-    needs: create-release
+    needs: keys
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: macos-aarch64
             runner: macos-latest
-            args: --target aarch64-apple-darwin
             rust_target: aarch64-apple-darwin
+            asset_arch: aarch64
           - platform: macos-x86
             runner: macos-latest
-            args: --target x86_64-apple-darwin
             rust_target: x86_64-apple-darwin
+            asset_arch: x64
           - platform: linux-x86
             runner: ubuntu-22.04
-            args: ""
-            rust_target: ""
+            arch: x86_64
           - platform: linux-arm64
             runner: ubuntu-22.04-arm
-            args: ""
-            rust_target: ""
+            arch: aarch64
           - platform: windows
-            # Pinned off windows-latest: its VS18/CMake 4.4 image breaks mbgl's
-            # vendored-vcpkg bootstrap. See the note in ci.yml.
+            # windows-latest breaks mbgl's vcpkg bootstrap (see ci.yml).
             runner: windows-2022
-            args: ""
-            rust_target: ""
-
     runs-on: ${{ matrix.runner }}
-
+    timeout-minutes: 180
+    env:
+      VERSION: ${{ needs.keys.outputs.version }}
+      NEXT_VERSION: ${{ needs.keys.outputs.next_version }}
+      UPDATER_PUBKEY: ${{ needs.keys.outputs.pubkey }}
+      THROWAWAY_PUBKEY: ${{ needs.keys.outputs.throwaway_pubkey }}
+      TARGET_DIR: target/${{ matrix.rust_target && format('{0}/', matrix.rust_target) || '' }}release
+      EXE: ${{ matrix.platform == 'windows' && 'turnout-tauri.exe' || 'turnout-tauri' }}
+      # The names of the forward-bridge test hooks (crates/turnout-updater/src/config.rs,
+      # crates/turnout-app/src/updater/bridge.rs). Only test-support builds hold them.
+      TEST_HOOKS: TURNOUT_TEST_UPDATER_
+      # Crash reporting, baked into the binary with option_env!. Release runs
+      # only: without a DSN, crash reporting compiles out. Every build in this
+      # job sees the same value, so the later builds don't recompile the backend.
+      TURNOUT_SENTRY_DSN: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.TURNOUT_SENTRY_DSN || '' }}
+      TURNOUT_SENTRY_ENVIRONMENT: production
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown${{ matrix.rust_target && format(',{0}', matrix.rust_target) }}
+          targets: ${{ matrix.rust_target }}
 
-      - name: Resolve maplibre rev
+      - run: npm ci --prefix packaging/cli
+
+      # GPUI's window, font and Vulkan build deps, then maplibre-native's
+      # (compiled from source by maplibre_native's build.rs), as in ci.yml.
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
+            cmake pkg-config libcurl4-openssl-dev libuv1-dev libpng-dev libjpeg-turbo8-dev libwebp-dev libicu-dev libgl1-mesa-dev libegl1-mesa-dev \
+            glslang-dev glslang-tools
+
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja webp jpeg-turbo libpng
+
+      - name: Set up MSVC environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install build tools (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          git config --system core.longpaths true
+          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
+
+      # With the MSVC environment set, rustc runs whatever `link.exe` comes first
+      # on PATH, and in the bash steps that is Git's coreutils `link`. Name
+      # MSVC's linker by its full path.
+      - name: Use MSVC's linker (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          if (-not (Test-Path $linker)) { throw "no MSVC linker at $linker" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" >> $env:GITHUB_ENV
+
+      # Restores ci.yml's lane for this OS and never saves (see release.yml):
+      # the cargo registry and git checkouts (maplibre's submodules, and on
+      # Windows its vcpkg libs) carry over; the debug target/ is unused.
+      - name: Resolve cache key
         shell: bash
-        run: echo "MLN_REV=$(grep -oE 'maplibre-native-rs\?rev=[0-9a-f]+' Cargo.lock | head -1 | sed 's/.*rev=//')" >> "$GITHUB_ENV"
+        run: |
+          rev=$(grep -oE 'maplibre-native-rs\?rev=[0-9a-f]+' Cargo.lock | head -1 | sed 's/.*rev=//')
+          toolchain=$(sed -nE 's/^channel = "([^"]+)"$/\1/p' rust-toolchain.toml)
+          echo "CACHE_LANE=${{ runner.os }}-cargo-" >> "$GITHUB_ENV"
+          echo "CACHE_PREFIX=${{ runner.os }}-cargo-rs${toolchain}-mln${rev}-" >> "$GITHUB_ENV"
 
-      # Restores ci.yml's lane for this OS and never saves: a cache saved on a tag
-      # is visible only to that tag, so it would never be reused. The lane's debug
-      # `target/` is unused by this release build, but its maplibre-native clone
-      # (with the Windows vcpkg libs built into it) and cargo registry are reused.
-      # Linux arm64 skips it, since ci.yml's Linux lane is x86. The paths must
-      # match ci.yml's CACHE_PATHS exactly, since the cache version is derived
-      # from them.
-      - name: Restore cargo + target (ci.yml lane)
+      - name: Restore cargo (ci.yml lane)
         if: runner.os != 'Linux' || runner.arch == 'X64'
         uses: actions/cache/restore@v4
         with:
@@ -94,97 +231,64 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-mln${{ env.MLN_REV }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ env.CACHE_PREFIX }}${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-mln${{ env.MLN_REV }}-
+            ${{ env.CACHE_PREFIX }}
+            ${{ env.CACHE_LANE }}
 
-      # Cache vcpkg's package source downloads on a rev-independent key so an mbgl
-      # bump (which changes the cargo-cache key above) doesn't force a full
-      # re-download through the flaky vendored-vcpkg path. See ci.yml.
       - name: Set vcpkg downloads dir (Windows)
-        if: matrix.platform == 'windows'
+        if: runner.os == 'Windows'
         shell: bash
         run: echo "VCPKG_DOWNLOADS=$GITHUB_WORKSPACE/vcpkg-downloads" >> "$GITHUB_ENV"
 
-      - name: Cache vcpkg downloads (Windows)
-        if: matrix.platform == 'windows'
-        uses: actions/cache@v4
+      - name: Restore vcpkg downloads (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/vcpkg-downloads
           key: ${{ runner.os }}-vcpkg-downloads-v1
 
-      - name: Install system dependencies (Linux)
-        if: startsWith(matrix.platform, 'linux')
-        run: |
-          sudo apt-get update
-          # Second line: maplibre-native core build deps (compiled from source by maplibre_native's build.rs)
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev xdg-utils \
-            cmake pkg-config libcurl4-openssl-dev libuv1-dev libpng-dev libjpeg-turbo8-dev libwebp-dev libicu-dev libgl1-mesa-dev libegl1-mesa-dev \
-            glslang-dev glslang-tools
-
-      # maplibre-native's darwin cmake path builds with the Ninja generator and
-      # links the image libs (webp/png/jpeg) that aren't preinstalled.
-      - name: Install build tools (macOS)
-        if: startsWith(matrix.platform, 'macos')
-        run: brew install ninja webp jpeg-turbo libpng
-
-      # maplibre-native's Windows cmake path needs an MSVC environment (its
-      # vendored-vcpkg toolchain keys off VCINSTALLDIR), Ninja, and long paths
-      # for the deep submodule tree inside the cargo git checkout.
-      - name: Set up MSVC environment (Windows)
-        if: matrix.platform == 'windows'
-        uses: ilammy/msvc-dev-cmd@v1
-
-      - name: Install build tools (Windows)
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          git config --system core.longpaths true
-          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
-
-      - name: Install Trunk
+      # maplibre_native's build script adds Homebrew's lib dir, so ld links the
+      # libpng, jpeg-turbo and webp dylibs there although no symbol from them is
+      # used, and the app wouldn't start on a Mac without Homebrew. Dropping
+      # unused dylibs at link time removes them; the otool check below holds it.
+      - name: Link only used dylibs (macOS)
+        if: runner.os == 'macOS'
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/install_trunk.sh
+        run: echo "RUSTFLAGS=-C link-arg=-Wl,-dead_strip_dylibs" >> "$GITHUB_ENV"
 
-      - name: Build and upload
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # macOS code signing
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          # macOS notarization
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          # Tauri updater signing
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # Crash reporting: baked into the binary at build time via option_env!.
-          # Unset secret → empty → crash reporting compiles out.
-          TURNOUT_SENTRY_DSN: ${{ secrets.TURNOUT_SENTRY_DSN }}
-          TURNOUT_SENTRY_ENVIRONMENT: production
-        with:
-          releaseId: ${{ needs.create-release.outputs.release_id }}
-          # Pins latest.json's bundle URLs to this tag. Without it they point at
-          # releases/latest/download, which serves a newer release's bundle once
-          # one is published, and its signature no longer matches.
-          tagName: ${{ github.ref_name }}
-          releaseDraft: true
-          args: ${{ matrix.args }}
-          assetNamePattern: "[name]_[arch][_setup][ext]"
+      # A candidate tag builds at the candidate's version (the keys job). A
+      # release tag's version is already the committed one.
+      - name: Set the app version
+        shell: bash
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} .github/scripts/set_app_version.py "$VERSION"
 
-      # Upload native debug symbols so Sentry can symbolicate crash minidumps
-      # (function + file:line) instead of showing raw addresses. Runs per matrix
-      # lane — each builds a different arch with its own debug-id. No-ops when
-      # SENTRY_AUTH_TOKEN is unset. Best-effort: continue-on-error so a flaky
-      # upload never fails the build job (which would skip the harden/latest.json
-      # step and ship broken Linux auto-update).
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p turnout-app ${{ matrix.rust_target && format('--target {0}', matrix.rust_target) || '' }}
+
+      # A release build must hold no test hook, and on macOS link nothing
+      # outside the OS.
+      - name: Check the release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$TARGET_DIR/$EXE"
+          if grep -aq "$TEST_HOOKS" "$binary"; then
+            echo "::error::the release binary contains the test-support hooks ($TEST_HOOKS*)"; exit 1
+          fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            otool -L "$binary"
+            foreign="$(otool -L "$binary" | tail -n +2 | awk '{print $1}' | grep -vE '^(/usr/lib/|/System/Library/)' || true)"
+            [ -z "$foreign" ] || { echo "::error::the app links libraries outside macOS: $foreign"; exit 1; }
+          fi
+
+      # Native debug symbols, so Sentry symbolicates crash minidumps. Runs before
+      # the test-hook and N+1 builds replace the binary. Best-effort: a failed
+      # upload never fails the release, and no-ops without SENTRY_AUTH_TOKEN.
       - name: Upload debug symbols to Sentry
         id: sentry_symbols
+        if: env.RELEASE_RUN == 'true'
         continue-on-error: true
         shell: bash
         env:
@@ -194,114 +298,493 @@ jobs:
           SENTRY_URL: https://de.sentry.io
         run: |
           if [ -z "$SENTRY_AUTH_TOKEN" ]; then
-            echo "SENTRY_AUTH_TOKEN not set — skipping debug symbol upload"
+            echo "SENTRY_AUTH_TOKEN not set, skipping the debug symbol upload"
             exit 0
           fi
           npm install -g @sentry/cli@3
-          if [ -n "${{ matrix.rust_target }}" ]; then
-            DIR="target/${{ matrix.rust_target }}/release"
-          else
-            DIR="target/release"
-          fi
           # --no-zips: build dependencies leave archives in the target dir that
-          # sentry-cli can't read ("File is larger than its declared uncompressed
-          # size"), and the binaries and their debug files are never zipped.
-          sentry-cli debug-files upload --include-sources --no-zips "$DIR"
+          # sentry-cli can't read, and the binaries and their debug files are
+          # never zipped.
+          sentry-cli debug-files upload --include-sources --no-zips "$TARGET_DIR"
 
-      # Symbolicate the frontend for Sentry, from `dist/` (Trunk's output,
-      # tauri.conf.json frontendDist = "../dist"), which the Tauri step above
-      # built and bundled verbatim:
-      #   1. JS source context — ship the hand-written bridges + wasm-bindgen glue
-      #      (both UNMINIFIED) as artifacts of the release the browser SDK reports
-      #      (turnout-tauri@<version>, matching sentry::release_name!()), so
-      #      @sentry/browser JS frames render with source. sentry-cli only picks up
-      #      JS/map files here; no .map files exist because the JS isn't minified.
-      #   2. Wasm frames — upload the wasm as a debug file. It carries DWARF line
-      #      tables (profile.release = line-tables-only, retained via index.html
-      #      data-keep-debug) and a build_id custom section (beforeBuildCommand runs
-      #      scripts/inject-wasm-build-id.mjs). The build_id gives it the same
-      #      debug_id the vendored @sentry/wasm derives at runtime (see
-      #      static/sentry_wasm.min.js), so Sentry resolves wasm frames to Rust
-      #      function + file:line. We ship and upload the same file, so code offsets
-      #      match without wasm-split.
-      # Best-effort, token-gated, per-matrix (re-upload is idempotent) — never
-      # fails the job.
-      - name: Upload frontend JS + wasm debug info to Sentry
-        id: sentry_frontend
-        continue-on-error: true
+      - name: Warn about a failed Sentry upload
+        if: steps.sentry_symbols.outcome == 'failure'
+        shell: bash
+        run: echo "::warning title=Sentry upload failed::Debug symbols did not reach Sentry; crashes from this build will not symbolicate."
+
+      # The updater artifacts are signed with the real key on release runs and
+      # the throwaway one on pull requests. Apple signing and notarization run
+      # only on release runs: tauri bundle tries to sign whenever an APPLE_
+      # variable is set, even to an empty string.
+      - name: Bundle (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        working-directory: crates/turnout-app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || needs.keys.outputs.private_key }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          SECRET_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          SECRET_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SECRET_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          SECRET_APPLE_ID: ${{ secrets.APPLE_ID }}
+          SECRET_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          SECRET_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASE_RUN" = true ]; then
+            for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+              secret="SECRET_$name"
+              export "$name=${!secret}"
+            done
+          fi
+          "$TAURI" bundle --bundles app,dmg --target ${{ matrix.rust_target }}
+          bundle="$GITHUB_WORKSPACE/target/${{ matrix.rust_target }}/release/bundle"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$bundle/macos/Turnout.app.tar.gz" "$GITHUB_WORKSPACE/dist/Turnout_${{ matrix.asset_arch }}.app.tar.gz"
+          cp "$bundle/macos/Turnout.app.tar.gz.sig" "$GITHUB_WORKSPACE/dist/Turnout_${{ matrix.asset_arch }}.app.tar.gz.sig"
+          cp "$bundle"/dmg/*.dmg "$GITHUB_WORKSPACE/dist/Turnout_${{ matrix.asset_arch }}.dmg"
+
+      - name: Bundle (Windows)
+        if: runner.os == 'Windows'
         shell: bash
         env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          SENTRY_ORG: sorlie
-          SENTRY_PROJECT: turnout
-          SENTRY_URL: https://de.sentry.io
-        run: |
-          if [ -z "$SENTRY_AUTH_TOKEN" ]; then
-            echo "SENTRY_AUTH_TOKEN not set — skipping frontend upload"
-            exit 0
-          fi
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -1)
-          REL="turnout-tauri@${VERSION}"
-          sentry-cli sourcemaps upload --release "$REL" dist
-          sentry-cli debug-files upload --include-sources dist
+          TAURI_SIGNING_PRIVATE_KEY: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || needs.keys.outputs.private_key }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: bash .github/scripts/bundle_windows.sh "$VERSION" dist
 
-      # continue-on-error leaves the job green, so surface a failed upload as an
-      # annotation on the run summary instead.
-      - name: Warn about failed Sentry uploads
-        if: steps.sentry_symbols.outcome == 'failure' || steps.sentry_frontend.outcome == 'failure'
+      - name: Install packaging tools (Linux)
+        if: runner.os == 'Linux'
         shell: bash
-        run: echo "::warning title=Sentry upload failed::Debug symbols or frontend files did not reach Sentry; crashes from this build will not symbolicate. See the Sentry upload steps."
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y dpkg-dev libarchive-tools squashfs-tools
+          cargo install --locked "cargo-deb@$CARGO_DEB_VERSION" "cargo-generate-rpm@$CARGO_GENERATE_RPM_VERSION"
+          bash .github/scripts/install_minisign.sh
 
-  # The bundled AppImage carries Ubuntu-22.04 libxcb*/libwayland*, which shadow
-  # the host's newer copies at runtime and break the host Vulkan driver (Arch
-  # RADV needs wl_display_create_queue_with_name, absent from the bundled
-  # libwayland). Tauri exposes no build-time exclusion, so strip them after the
-  # fact. Unlike the nightly, tagged AppImages are signed for auto-update, so the
-  # repacked image must be re-signed and latest.json repointed, then verified
-  # against the updater public key before publishing (fail-closed).
-  #
-  # NOTE: this touches production updater signing and cannot be fully exercised
-  # off a real signed tag — validate on a throwaway tag (e.g. v0.0.0-rc1) before
-  # a real release.
-  harden-linux-appimage:
-    needs: [create-release, build]
-    runs-on: ubuntu-22.04
+      - name: Package and sign (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || needs.keys.outputs.private_key }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/package_linux.sh ${{ matrix.arch }} dist
+          bash .github/scripts/sign_artifacts.sh dist "$VERSION"
+
+      - name: Check bundle markers
+        shell: bash
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} .github/scripts/marker_grep.py --dir dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+
+      # Forward bridge, build N: the candidate with the test-support hooks, which
+      # the bridge swaps in for the installed candidate's binary. Only the app
+      # crate and GPUI rebuild.
+      - name: Build N with test hooks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p turnout-app --features test-support ${{ matrix.rust_target && format('--target {0}', matrix.rust_target) || '' }}
+          grep -aq "${TEST_HOOKS}ENDPOINT" "$TARGET_DIR/$EXE" || { echo "::error::the test-support build has no test hooks"; exit 1; }
+          mkdir -p forward
+          cp "$TARGET_DIR/$EXE" "forward/$EXE"
+
+      # Forward bridge, build N+1: the release build at the next version, packaged
+      # like the candidate and signed with the throwaway key. Only the app crate
+      # rebuilds. Never published.
+      - name: Build N+1
+        shell: bash
+        run: |
+          set -euo pipefail
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} .github/scripts/set_app_version.py "$NEXT_VERSION"
+          cargo build --release --locked -p turnout-app ${{ matrix.rust_target && format('--target {0}', matrix.rust_target) || '' }}
+
+      - name: Bundle N+1 (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        working-directory: crates/turnout-app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ needs.keys.outputs.throwaway_private_key }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          set -euo pipefail
+          bundle="$GITHUB_WORKSPACE/target/${{ matrix.rust_target }}/release/bundle"
+          rm -rf "$bundle/macos"
+          "$TAURI" bundle --bundles app --target ${{ matrix.rust_target }}
+          mkdir -p "$GITHUB_WORKSPACE/next"
+          cp "$bundle/macos/Turnout.app.tar.gz" "$GITHUB_WORKSPACE/next/Turnout_${{ matrix.asset_arch }}.app.tar.gz"
+          cp "$bundle/macos/Turnout.app.tar.gz.sig" "$GITHUB_WORKSPACE/next/Turnout_${{ matrix.asset_arch }}.app.tar.gz.sig"
+
+      - name: Bundle N+1 (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ needs.keys.outputs.throwaway_private_key }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: bash .github/scripts/bundle_windows.sh "$NEXT_VERSION" next
+
+      - name: Package N+1 (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ needs.keys.outputs.throwaway_private_key }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+          UPDATER_PUBKEY: ${{ needs.keys.outputs.throwaway_pubkey }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/package_linux.sh ${{ matrix.arch }} next
+          bash .github/scripts/sign_artifacts.sh next "$NEXT_VERSION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: forward-${{ matrix.platform }}
+          path: forward/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: next-${{ matrix.platform }}
+          path: next/
+          if-no-files-found: error
+
+  # The probe: a Tauri 2.12.5 app with tauri-plugin-updater 2.14.1 (v0.8.0's
+  # versions) that runs v0.8.0's update flow against a loopback latest.json.
+  probe:
+    needs: keys
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: linux-x86_64
+            runner: ubuntu-22.04
+          - lane: linux-aarch64
+            runner: ubuntu-22.04-arm
+          - lane: windows-x86_64
+            runner: windows-2022
+          - lane: macos-aarch64
+            runner: macos-latest
+          - lane: macos-x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install tools
-        run: bash "$GITHUB_WORKSPACE/.github/scripts/install_harden_tools.sh"
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Strip host-provided libs, re-sign, repoint latest.json
+      - name: Install WebKitGTK (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            packaging/bridge-probe/target
+          key: probe-${{ matrix.lane }}-${{ hashFiles('packaging/bridge-probe/Cargo.lock') }}
+
+      # The probe verifies with the same pubkey the artifacts are signed for.
+      - name: Build the probe
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          TAG: ${{ github.ref_name }}
-          REPO: ${{ github.repository }}
+          TAURI_CONFIG: '{"plugins":{"updater":{"pubkey":"${{ needs.keys.outputs.pubkey }}"}}}'
         run: |
           set -euo pipefail
-          export APPIMAGETOOL="$HOME/appimagetool"
-          export SCRIPTS="$GITHUB_WORKSPACE/.github/scripts"
-          export PUB_LINE="$(python3 "$SCRIPTS/updater_pubkey.py" "$GITHUB_WORKSPACE/src-tauri/tauri.conf.json")"
+          cargo build --release --locked --manifest-path packaging/bridge-probe/Cargo.toml
+          mkdir -p probe
+          cp packaging/bridge-probe/target/release/turnout-tauri* probe/
+          rm -f probe/*.d probe/*.pdb
 
-          work="$(mktemp -d)"; cd "$work"
-          export LATEST_JSON="$work/latest.json"
-          gh release download "$TAG" --repo "$REPO" --pattern latest.json --output latest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe-${{ matrix.lane }}
+          path: probe/
+          if-no-files-found: error
 
-          bash "$SCRIPTS/harden_appimage.sh" Turnout_amd64.AppImage   linux-x86_64  x86_64
-          bash "$SCRIPTS/harden_appimage.sh" Turnout_aarch64.AppImage linux-aarch64 aarch64
+  bridge:
+    needs: [keys, build, probe]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - bundle: deb
+            arch: amd64
+            runner: ubuntu-22.04
+            probe: linux-x86_64
+            platform: linux-x86
+            old: Turnout_amd64.deb
+            new: Turnout_amd64.deb
+            image: ubuntu:22.04
+          - bundle: deb
+            arch: arm64
+            runner: ubuntu-22.04-arm
+            probe: linux-aarch64
+            platform: linux-arm64
+            old: Turnout_arm64.deb
+            new: Turnout_arm64.deb
+            image: ubuntu:22.04
+          - bundle: rpm
+            arch: x86_64
+            runner: ubuntu-22.04
+            probe: linux-x86_64
+            platform: linux-x86
+            old: Turnout_x86_64.rpm
+            new: Turnout_x86_64.rpm
+            # Fedora 45's rpm 6.1 rejects unsigned packages (%_pkgverify_level
+            # all), so v0.8.0's `rpm -U` can't install any unsigned update there.
+            # 44 is the newest Fedora whose installs can update in place.
+            image: fedora:44
+          - bundle: rpm
+            arch: aarch64
+            runner: ubuntu-22.04-arm
+            probe: linux-aarch64
+            platform: linux-arm64
+            old: Turnout_aarch64.rpm
+            new: Turnout_aarch64.rpm
+            image: fedora:44
+          - bundle: appimage
+            arch: amd64
+            runner: ubuntu-22.04
+            probe: linux-x86_64
+            platform: linux-x86
+            old: Turnout_amd64.AppImage
+            new: Turnout_amd64.AppImage
+          - bundle: appimage
+            arch: aarch64
+            runner: ubuntu-22.04-arm
+            probe: linux-aarch64
+            platform: linux-arm64
+            old: Turnout_aarch64.AppImage
+            new: Turnout_aarch64.AppImage
+          - bundle: nsis
+            arch: x64
+            runner: windows-2022
+            probe: windows-x86_64
+            platform: windows
+            # mbgl renders through Vulkan on Windows, and the runner has no
+            # Vulkan driver, so the ORM server reports why and doesn't start.
+            skip_orm: true
+            old: Turnout_x64_setup.exe
+          - bundle: msi
+            arch: x64
+            runner: windows-2022
+            probe: windows-x86_64
+            platform: windows
+            # mbgl renders through Vulkan on Windows, and the runner has no
+            # Vulkan driver, so the ORM server reports why and doesn't start.
+            skip_orm: true
+            old: Turnout_x64.msi
+          - bundle: app
+            arch: aarch64
+            runner: macos-latest
+            probe: macos-aarch64
+            platform: macos-aarch64
+            old: Turnout_aarch64.app.tar.gz
+          - bundle: app
+            arch: x86_64
+            runner: macos-15-intel
+            probe: macos-x86_64
+            platform: macos-x86
+            old: Turnout_x64.app.tar.gz
+    name: bridge (${{ matrix.bundle }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.keys.outputs.version }}
+      NEXT_VERSION: ${{ needs.keys.outputs.next_version }}
+      GH_TOKEN: ${{ github.token }}
+      # The v0.8.0 store fixture of the compatibility tests: every layer kind,
+      # an unknown kind, relocated group ids and unknown top-level keys.
+      FIXTURE: crates/turnout-backend/tests/fixtures/settings-v0.8.0.json
+      CITIES: crates/turnout-backend/resources/cartometro/cities.json
+      FORWARD_PUBKEY: ${{ needs.keys.outputs.throwaway_pubkey }}
+      FORWARD_ENDPOINT: http://127.0.0.1:8788/latest.json
+      SKIP_ORM: ${{ matrix.skip_orm && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@v4
 
-          gh release upload "$TAG" --repo "$REPO" --clobber latest.json
-          echo "hardened, re-signed, and repointed both Linux AppImages"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
 
-  # Create the Sentry release matching the SDK's `turnout-tauri@<version>` name and
-  # associate it with the commits since the last release, so Sentry can attribute a
-  # crash to a suspect commit. Symbolication itself doesn't need this (debug files
-  # match by debug-id); this adds the commit/blame layer. No-ops without the token.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: next-*
+          path: next
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: forward-${{ matrix.platform }}
+          path: forward
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: probe-${{ matrix.probe }}
+          path: probe
+
+      # The candidate's latest.json on BRIDGE_PORT for the v0.8.0 updater, and
+      # N+1's on NEXT_PORT for the forward bridge. Artifacts lose their mode
+      # bits in transit.
+      - name: Serve the candidate and N+1 on loopback
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x probe/* forward/* dist/*.AppImage next/*.AppImage 2>/dev/null || true
+          python3 .github/scripts/make_latest_json.py --version "$VERSION" --tag "$TAG" \
+            --dist dist --base-url "http://127.0.0.1:$BRIDGE_PORT" -o dist/latest.json
+          python3 .github/scripts/make_latest_json.py --version "$NEXT_VERSION" --tag "v$NEXT_VERSION" \
+            --dist next --base-url "http://127.0.0.1:$NEXT_PORT" -o next/latest.json
+          cat dist/latest.json next/latest.json
+          python3 .github/scripts/fixture_urls.py --fixture "$FIXTURE" --cities "$CITIES" | tee tile-urls.txt
+          nohup python3 -m http.server "$BRIDGE_PORT" --bind 127.0.0.1 --directory dist > "$RUNNER_TEMP/http.log" 2>&1 &
+          nohup python3 -m http.server "$NEXT_PORT" --bind 127.0.0.1 --directory next > "$RUNNER_TEMP/http-next.log" 2>&1 &
+          for port in "$BRIDGE_PORT" "$NEXT_PORT"; do
+            for _ in $(seq 30); do curl -fsS "http://127.0.0.1:$port/latest.json" >/dev/null && continue 2; sleep 1; done
+            echo "::error::the loopback server on $port did not start"; cat "$RUNNER_TEMP"/http*.log; exit 1
+          done
+
+      - name: Download v0.8.0
+        shell: bash
+        run: gh release download v0.8.0 -R "$GITHUB_REPOSITORY" -p "${{ matrix.old }}" -D old
+
+      - name: Bridge (deb, rpm)
+        if: matrix.bundle == 'deb' || matrix.bundle == 'rpm'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          python3 .github/scripts/patch_bundle_kind.py probe/turnout-tauri ${{ matrix.bundle }} --out probe/turnout-tauri.patched
+          python3 .github/scripts/patch_bundle_kind.py forward/turnout-tauri ${{ matrix.bundle }} --out forward/turnout-tauri.patched
+          Xvfb :99 -ac -screen 0 1280x800x24 >/dev/null 2>&1 &
+          docker run --rm --init --network host \
+            -e DISPLAY=:99 -v /tmp/.X11-unix:/tmp/.X11-unix \
+            -e TILE_URLS=/w/tile-urls.txt -e SKIP_ORM -e NEXT_VERSION -e FORWARD_ENDPOINT -e FORWARD_PUBKEY \
+            -e FORWARD_BIN=/w/forward/turnout-tauri.patched \
+            -v "$GITHUB_WORKSPACE:/w" -w /w \
+            ${{ matrix.image }} \
+            bash .github/scripts/bridge_pkg.sh ${{ matrix.bundle }} "/w/old/${{ matrix.old }}" "/w/dist/${{ matrix.new }}" \
+              /w/probe/turnout-tauri.patched "/w/$FIXTURE" "$VERSION"
+
+      - name: Bridge (AppImage)
+        if: matrix.bundle == 'appimage'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          # The probe's WebKitGTK, FUSE for the AppImage runtime, and the desktop
+          # the AppImage expects: a Vulkan driver (lavapipe) for the GPUI window and
+          # the ORM renderer, and libxkbcommon-x11 with libxcb-xkb, which the image
+          # leaves to the host like every libxcb (RELEASING.md, known limits).
+          sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2 xvfb libvulkan1 mesa-vulkan-drivers \
+            libxkbcommon-x11-0 libxcb-xkb1
+          python3 .github/scripts/patch_bundle_kind.py probe/turnout-tauri appimage --out probe/turnout-tauri.patched
+          python3 .github/scripts/patch_bundle_kind.py forward/turnout-tauri appimage --out forward/turnout-tauri.patched
+          TILE_URLS=tile-urls.txt FORWARD_BIN=forward/turnout-tauri.patched NEXT_APPIMAGE="next/${{ matrix.new }}" \
+            xvfb-run -a bash .github/scripts/bridge_appimage.sh "old/${{ matrix.old }}" "dist/${{ matrix.new }}" \
+            probe/turnout-tauri.patched "$FIXTURE" "$VERSION"
+
+      - name: Bridge (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python .github/scripts/patch_bundle_kind.py probe/turnout-tauri.exe ${{ matrix.bundle }} --out probe/turnout-tauri.patched.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python .github/scripts/patch_bundle_kind.py forward/turnout-tauri.exe ${{ matrix.bundle }} --out forward/turnout-tauri.patched.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          function MsiVersion([string] $v) {
+            if ($v -match '^(\d+\.\d+\.\d+)-[A-Za-z]+\.(\d+)$') { return "$($Matches[1]).$($Matches[2])" }
+            return $v
+          }
+          ./.github/scripts/bridge_windows.ps1 -Kind ${{ matrix.bundle }} `
+            -OldInstaller (Resolve-Path "old/${{ matrix.old }}") `
+            -Probe (Resolve-Path probe/turnout-tauri.patched.exe) `
+            -Fixture (Resolve-Path $env:FIXTURE) -Version $env:VERSION -MsiVersion (MsiVersion $env:VERSION) `
+            -TileUrls (Resolve-Path tile-urls.txt) -SkipOrm:($env:SKIP_ORM -eq '1') `
+            -ForwardBin (Resolve-Path forward/turnout-tauri.patched.exe) `
+            -ForwardEndpoint $env:FORWARD_ENDPOINT -ForwardPubkey $env:FORWARD_PUBKEY `
+            -NextVersion $env:NEXT_VERSION -NextMsiVersion (MsiVersion $env:NEXT_VERSION)
+
+      - name: Bridge (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x probe/turnout-tauri forward/turnout-tauri
+          SIGNED=$([ "$RELEASE_RUN" = true ] && echo 1 || echo 0) \
+          TILE_URLS="$GITHUB_WORKSPACE/tile-urls.txt" FORWARD_BIN="$GITHUB_WORKSPACE/forward/turnout-tauri" \
+            bash .github/scripts/bridge_macos.sh "old/${{ matrix.old }}" probe/turnout-tauri "$FIXTURE" "$VERSION"
+
+  publish-to-draft:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    needs: [keys, build, bridge]
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.keys.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools squashfs-tools p7zip-full
+          bash .github/scripts/install_minisign.sh
+
+      - name: Write and verify latest.json
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/make_latest_json.py --version "$VERSION" --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" --dist dist -o dist/latest.json
+          python3 .github/scripts/verify_release.py dist/latest.json --dist dist \
+            --config crates/turnout-app/tauri.conf.json --version "$VERSION" \
+            --repo "$GITHUB_REPOSITORY" --tag "$TAG"
+          python3 .github/scripts/marker_grep.py --dir dist
+
+      # A draft only: publishing stays a manual step, and drafts are invisible
+      # to releases/latest/download/latest.json.
+      - name: Upload to the draft release
+        run: |
+          set -euo pipefail
+          id="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id" | head -n 1)"
+          if [ -z "$id" ]; then
+            # A candidate is a pre-release, so publishing it never makes it latest.
+            prerelease=()
+            [[ "$VERSION" != *-* ]] || prerelease=(--prerelease)
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+              --title "Turnout $TAG" --generate-notes "${prerelease[@]}"
+          fi
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*
+
+  # The Sentry release matching the SDK's `turnout-tauri@<version>` name
+  # (crates/turnout-app/src/main.rs), with the commits since the last release, so
+  # Sentry can attribute a crash to a suspect commit. Symbolication doesn't need
+  # it (debug files match by debug id). No-ops without the token.
   sentry-release:
-    needs: build
-    runs-on: ubuntu-latest
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    needs: [keys, build]
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.keys.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -318,19 +801,17 @@ jobs:
           SENTRY_URL: https://de.sentry.io
         run: |
           if [ -z "$SENTRY_AUTH_TOKEN" ]; then
-            echo "SENTRY_AUTH_TOKEN not set — skipping Sentry release"
+            echo "SENTRY_AUTH_TOKEN not set, skipping the Sentry release"
             exit 0
           fi
           npm install -g @sentry/cli@3
-          # Derive the release name from the crate version — the same source
-          # `sentry::release_name!()` uses (turnout-tauri@$CARGO_PKG_VERSION) — so
-          # it always matches what the SDK reports, even if the tag drifts.
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -1)
           REL="turnout-tauri@${VERSION}"
           sentry-cli releases new "$REL"
           sentry-cli releases set-commits "$REL" --auto
-          sentry-cli releases finalize "$REL"
-          sentry-cli releases deploys "$REL" new -e production
+          if [[ "$GITHUB_REF" == "refs/tags/$TAG" && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            sentry-cli releases finalize "$REL"
+            sentry-cli releases deploys "$REL" new -e production
+          fi
 
       - name: Warn about a failed Sentry release
         if: steps.sentry_release.outcome == 'failure'

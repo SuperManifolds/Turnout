@@ -12,6 +12,8 @@
 //!   [`chip`], [`prompt`] and [`settings_section`]) and dispatches [`CheckForUpdates`] from
 //!   its menu once [`init`] has registered the actions.
 
+#[cfg(feature = "test-support")]
+mod bridge;
 mod settings;
 mod tokio_task;
 mod view;
@@ -186,6 +188,10 @@ pub struct AutoUpdater {
     accepted: Option<Arc<Update>>,
     /// A version the user chose "Later" for: automatic checks don't offer it again this run.
     dismissed_version: Option<Version>,
+    /// Installs every offered update without the prompt, for the release pipeline's
+    /// forward-bridge test.
+    #[cfg(feature = "test-support")]
+    accept_offers: bool,
     _wake: Subscription,
 }
 
@@ -200,7 +206,10 @@ impl AutoUpdater {
         settings: Rc<dyn SettingsStore>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let updater = UpdaterConfig::turnout(APP_VERSION).and_then(|config| {
+        let config = UpdaterConfig::turnout(APP_VERSION);
+        #[cfg(feature = "test-support")]
+        let config = config.and_then(UpdaterConfig::with_env_overrides);
+        let updater = config.and_then(|config| {
             let download_root = config.download_root.clone();
             let updater = Updater::new(config, InstallContext::detect()?)?;
             runtime.spawn_blocking(move || remove_stale_downloads(&download_root));
@@ -209,7 +218,22 @@ impl AutoUpdater {
         if let Err(error) = &updater {
             tracing::warn!("updates are unavailable: {error}");
         }
-        Self::new(updater, runtime, settings, Schedule::default(), cx)
+        Self::new(updater, runtime, settings, Schedule::default(), cx).with_bridge_overrides()
+    }
+
+    /// In `test-support` builds, accepts offers without the prompt when the forward-bridge
+    /// test asks for it.
+    #[cfg(feature = "test-support")]
+    fn with_bridge_overrides(self) -> Self {
+        Self {
+            accept_offers: bridge::accepts_offers(),
+            ..self
+        }
+    }
+
+    #[cfg(not(feature = "test-support"))]
+    fn with_bridge_overrides(self) -> Self {
+        self
     }
 
     /// An updater over `updater`, checking on `schedule` while the setting is on.
@@ -238,6 +262,8 @@ impl AutoUpdater {
             poll_task: None,
             accepted: None,
             dismissed_version: None,
+            #[cfg(feature = "test-support")]
+            accept_offers: false,
             _wake: wake,
         };
         if enabled {
@@ -409,6 +435,14 @@ impl AutoUpdater {
                     cx,
                 );
                 cx.emit(UpdateEvent::Available(version));
+                #[cfg(feature = "test-support")]
+                if self.accept_offers {
+                    tracing::info!(
+                        "accepting the update without the prompt ({})",
+                        bridge::ACCEPT_ENV
+                    );
+                    self.install(cx);
+                }
             }
             Err(error) if manual => {
                 tracing::warn!("checking for updates failed: {error}");

@@ -31,6 +31,29 @@ PLATFORM_ASSETS = {
 assert len(PLATFORM_ASSETS) == 15
 
 
+def selected_assets(only: str | None) -> dict[str, str]:
+    """The platform keys a manifest carries: all 15, or the comma-separated
+    subset `only` names, for staged publishing (RELEASING.md). An install whose
+    key is left out keeps its current version."""
+    if only is None:
+        return dict(PLATFORM_ASSETS)
+    keys = [key.strip() for key in only.split(",") if key.strip()]
+    unknown = sorted(set(keys) - set(PLATFORM_ASSETS))
+    if unknown:
+        raise SystemExit(f"unknown platform keys: {', '.join(unknown)}")
+    if not keys:
+        raise SystemExit("--only names no platform key")
+    # An install whose `{os}-{arch}-{bundle}` key is missing falls back to the
+    # bare `{os}-{arch}` key, which names another bundle's asset on Windows and
+    # Linux (a deb install would get the AppImage). A bare key goes out only
+    # with every bundle key of its os and arch.
+    for bare in (key for key in keys if key.count("-") == 1):
+        stranded = sorted(key for key in PLATFORM_ASSETS if key.startswith(f"{bare}-") and key not in keys)
+        if stranded:
+            raise SystemExit(f"{bare} needs {', '.join(stranded)} in the same stage")
+    return {key: PLATFORM_ASSETS[key] for key in PLATFORM_ASSETS if key in keys}
+
+
 def release_base_url(repo: str, tag: str) -> str:
     """Download URL prefix pinned to one tag. `releases/latest/download` would
     serve a newer release's asset once one is published, and the signature in

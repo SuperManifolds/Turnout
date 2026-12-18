@@ -1,6 +1,6 @@
 [package]
 name = "turnout-app"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 edition = "2024"
 description = "Turnout serves map overlays to NIMBY Rails"
 default-run = "turnout-tauri"
@@ -122,10 +122,14 @@ assets = [
     ["icons/icon.png", "usr/share/icons/hicolor/512x512/apps/turnout-tauri.png", "644"],
 ]
 
+# No automatic Requires: the binary is built on Ubuntu 22.04 and its sonames
+# (ICU 70, libjpeg 8) exist on no Fedora, so `rpm -U` would refuse every
+# update. v0.8.0's rpm declared none of them either (RELEASING.md, known limits).
 [package.metadata.generate-rpm]
 name = "turnout"
 license = "MIT"
 summary = "Serves map overlays to NIMBY Rails"
+auto-req = "no"
 assets = [
     { source = "target/release/turnout-tauri", dest = "/usr/bin/turnout-tauri", mode = "755" },
     { source = "../../packaging/linux/Turnout.desktop", dest = "/usr/share/applications/Turnout.desktop", mode = "644" },

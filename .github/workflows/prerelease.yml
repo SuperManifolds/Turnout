@@ -3,6 +3,7 @@ name: Prerelease
 # Builds unsigned desktop test binaries on every push to main and publishes them
 # to a rolling "nightly" pre-release, so the latest main build can be downloaded
 # without cutting a version tag. Can also be run manually via workflow_dispatch.
+# The build and packaging steps are release.yml's, without the signing.
 
 on:
   push:
@@ -19,19 +20,15 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # See ci.yml for the caching rationale. The cache budget holds one lane per OS,
-  # which ci.yml's runs on main own, so this workflow restores that lane and never
-  # saves. It builds the release profile, so the lane's debug `target/` is unused,
-  # but its `~/.cargo/git` checkout (the maplibre-native clone and, on Windows, the
-  # vcpkg libs built into it) and cargo registry are reused. sccache was 0% hit on
-  # Windows and rebuilt maplibre's C++ core (~50 min) every nightly.
+  # See ci.yml for the caching rationale. This workflow restores ci.yml's lane
+  # for each OS and never saves.
   CARGO_INCREMENTAL: "0"
+  TAURI: ${{ github.workspace }}/packaging/cli/node_modules/.bin/tauri
+  CARGO_DEB_VERSION: "3.8.0"
+  CARGO_GENERATE_RPM_VERSION: "0.21.1"
 
 jobs:
   create-prerelease:
-    # Off on the GPUI branch, which has no Tauri app to build, until the GPUI
-    # release pipeline replaces this workflow. Every other job needs this one.
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     outputs:
       release_id: ${{ steps.create.outputs.id }}
@@ -71,27 +68,38 @@ jobs:
         include:
           - platform: macos-aarch64
             runner: macos-latest
+            asset_arch: aarch64
           - platform: linux-x86
             runner: ubuntu-22.04
+            arch: x86_64
           - platform: windows
-            # Pinned off windows-latest: its VS18/CMake 4.4 image breaks mbgl's
-            # vendored-vcpkg bootstrap. See the note in ci.yml.
+            # windows-latest breaks mbgl's vcpkg bootstrap (see ci.yml).
             runner: windows-2022
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      EXE: ${{ matrix.platform == 'windows' && 'turnout-tauri.exe' || 'turnout-tauri' }}
+      # The forward-bridge test hooks (release.yml); a nightly must not hold them.
+      TEST_HOOKS: TURNOUT_TEST_UPDATER_
+      # Crash reporting, baked into the binary with option_env!, so nightly
+      # testers' crashes report too. An unset secret compiles it out.
+      TURNOUT_SENTRY_DSN: ${{ secrets.TURNOUT_SENTRY_DSN }}
+      TURNOUT_SENTRY_ENVIRONMENT: nightly
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
 
-      - name: Install system dependencies (Linux)
+      - run: npm ci --prefix packaging/cli
+
+      # GPUI's window, font and Vulkan build deps, then maplibre-native's
+      # (compiled from source by maplibre_native's build.rs), as in ci.yml.
+      - name: Install build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          # Second line: maplibre-native core build deps (compiled from source by maplibre_native's build.rs)
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev xdg-utils \
+          sudo apt-get install -y libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev \
             cmake pkg-config libcurl4-openssl-dev libuv1-dev libpng-dev libjpeg-turbo8-dev libwebp-dev libicu-dev libgl1-mesa-dev libegl1-mesa-dev \
             glslang-dev glslang-tools
 
@@ -110,13 +118,29 @@ jobs:
           git config --system core.longpaths true
           if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
 
-      - name: Resolve maplibre rev
-        shell: bash
-        run: echo "MLN_REV=$(grep -oE 'maplibre-native-rs\?rev=[0-9a-f]+' Cargo.lock | head -1 | sed 's/.*rev=//')" >> "$GITHUB_ENV"
+      # With the MSVC environment set, rustc runs whatever `link.exe` comes first
+      # on PATH, and in the bash steps that is Git's coreutils `link`. Name
+      # MSVC's linker by its full path.
+      - name: Use MSVC's linker (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          if (-not (Test-Path $linker)) { throw "no MSVC linker at $linker" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" >> $env:GITHUB_ENV
 
-      # ci.yml's lane for this OS. The paths must match ci.yml's CACHE_PATHS
-      # exactly, since the cache version is derived from them.
-      - name: Restore cargo + target (ci.yml lane)
+      # ci.yml's lane for this OS, restored and never saved: its cargo registry
+      # and git checkouts (maplibre's submodules, and on Windows its vcpkg libs)
+      # carry over; the debug target/ is unused by this release build.
+      - name: Resolve cache key
+        shell: bash
+        run: |
+          rev=$(grep -oE 'maplibre-native-rs\?rev=[0-9a-f]+' Cargo.lock | head -1 | sed 's/.*rev=//')
+          toolchain=$(sed -nE 's/^channel = "([^"]+)"$/\1/p' rust-toolchain.toml)
+          echo "CACHE_LANE=${{ runner.os }}-cargo-" >> "$GITHUB_ENV"
+          echo "CACHE_PREFIX=${{ runner.os }}-cargo-rs${toolchain}-mln${rev}-" >> "$GITHUB_ENV"
+
+      - name: Restore cargo (ci.yml lane)
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -124,9 +148,10 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-mln${{ env.MLN_REV }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ env.CACHE_PREFIX }}${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-mln${{ env.MLN_REV }}-
+            ${{ env.CACHE_PREFIX }}
+            ${{ env.CACHE_LANE }}
 
       # Cache vcpkg's package source downloads on a rev-independent key so an mbgl
       # bump (which changes the cargo-cache key above) doesn't force a full
@@ -136,42 +161,42 @@ jobs:
         shell: bash
         run: echo "VCPKG_DOWNLOADS=$GITHUB_WORKSPACE/vcpkg-downloads" >> "$GITHUB_ENV"
 
-      - name: Cache vcpkg downloads (Windows)
+      - name: Restore vcpkg downloads (Windows)
         if: runner.os == 'Windows'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/vcpkg-downloads
           key: ${{ runner.os }}-vcpkg-downloads-v1
 
-      - name: Install Trunk
+      # Homebrew's image dylibs are linked although no symbol from them is used;
+      # dropping unused dylibs keeps the app starting on a Mac without Homebrew
+      # (release.yml).
+      - name: Link only used dylibs (macOS)
+        if: runner.os == 'macOS'
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/install_trunk.sh
+        run: echo "RUSTFLAGS=-C link-arg=-Wl,-dead_strip_dylibs" >> "$GITHUB_ENV"
 
-      - name: Build and upload
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Crash reporting: baked into the binary at build time via option_env!,
-          # so nightly testers' crashes report too. Unset secret → empty → crash
-          # reporting compiles out.
-          TURNOUT_SENTRY_DSN: ${{ secrets.TURNOUT_SENTRY_DSN }}
-          TURNOUT_SENTRY_ENVIRONMENT: nightly
-        with:
-          releaseId: ${{ needs.create-prerelease.outputs.release_id }}
-          assetNamePattern: "[name]_[arch][_setup][ext]"
-          # Nightlies are unsigned test builds, so skip updater artifacts — their
-          # signature needs TAURI_SIGNING_PRIVATE_KEY (only the tagged release
-          # workflow has it), and the auto-updater tracks tagged releases, not
-          # this rolling pre-release.
-          args: '--config {"bundle":{"createUpdaterArtifacts":false}}'
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p turnout-app
 
-      # Upload native debug symbols so nightly crash minidumps symbolicate too
-      # (matched by debug-id, independent of the tagged release). All three lanes
-      # build host-native, so the debug files live in target/release. No-ops when
-      # SENTRY_AUTH_TOKEN is unset. Best-effort: continue-on-error so a flaky
-      # upload never fails the nightly build.
+      - name: Check the release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/release/$EXE"
+          if grep -aq "$TEST_HOOKS" "$binary"; then
+            echo "::error::the release binary contains the test-support hooks ($TEST_HOOKS*)"; exit 1
+          fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            otool -L "$binary"
+            foreign="$(otool -L "$binary" | tail -n +2 | awk '{print $1}' | grep -vE '^(/usr/lib/|/System/Library/)' || true)"
+            [ -z "$foreign" ] || { echo "::error::the app links libraries outside macOS: $foreign"; exit 1; }
+          fi
+
+      # Native debug symbols, so nightly crash minidumps symbolicate too (matched
+      # by debug id). Best-effort: a failed upload never fails the nightly, and
+      # no-ops without SENTRY_AUTH_TOKEN.
       - name: Upload debug symbols to Sentry
         id: sentry_symbols
         continue-on-error: true
@@ -183,95 +208,67 @@ jobs:
           SENTRY_URL: https://de.sentry.io
         run: |
           if [ -z "$SENTRY_AUTH_TOKEN" ]; then
-            echo "SENTRY_AUTH_TOKEN not set — skipping debug symbol upload"
+            echo "SENTRY_AUTH_TOKEN not set, skipping the debug symbol upload"
             exit 0
           fi
           npm install -g @sentry/cli@3
           # --no-zips: build dependencies leave archives in the target dir that
-          # sentry-cli can't read ("File is larger than its declared uncompressed
-          # size"), and the binaries and their debug files are never zipped.
+          # sentry-cli can't read, and the binaries and their debug files are
+          # never zipped.
           sentry-cli debug-files upload --include-sources --no-zips target/release
 
-      # Nightly counterpart of the release frontend symbolication upload, from
-      # `dist/` (built + bundled verbatim by the Tauri step above):
-      #   1. JS source context — the hand-written bridges + wasm-bindgen glue (both
-      #      UNMINIFIED), as artifacts of the release the browser SDK reports
-      #      (turnout-tauri@<version>, matching sentry::release_name!(); the nightly
-      #      environment tag is separate from the release name). No .map files exist
-      #      (the JS isn't minified).
-      #   2. Wasm frames — upload the wasm as a debug file. It carries DWARF line
-      #      tables (retained via index.html data-keep-debug) and a build_id
-      #      (beforeBuildCommand runs scripts/inject-wasm-build-id.mjs), giving it
-      #      the debug_id the vendored @sentry/wasm derives at runtime, so wasm
-      #      frames resolve to Rust function + file:line. Same file shipped and
-      #      uploaded, so offsets match without wasm-split.
-      # Best-effort, token-gated, per-matrix (idempotent) — never fails the build.
-      - name: Upload frontend JS + wasm debug info to Sentry
-        id: sentry_frontend
-        continue-on-error: true
+      - name: Warn about a failed Sentry upload
+        if: steps.sentry_symbols.outcome == 'failure'
         shell: bash
-        env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          SENTRY_ORG: sorlie
-          SENTRY_PROJECT: turnout
-          SENTRY_URL: https://de.sentry.io
-        run: |
-          if [ -z "$SENTRY_AUTH_TOKEN" ]; then
-            echo "SENTRY_AUTH_TOKEN not set — skipping frontend upload"
-            exit 0
-          fi
-          VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -1)
-          REL="turnout-tauri@${VERSION}"
-          sentry-cli sourcemaps upload --release "$REL" dist
-          sentry-cli debug-files upload --include-sources dist
+        run: echo "::warning title=Sentry upload failed::Debug symbols did not reach Sentry; crashes from this build will not symbolicate."
 
-      # continue-on-error leaves the job green, so surface a failed upload as an
-      # annotation on the run summary instead.
-      - name: Warn about failed Sentry uploads
-        if: steps.sentry_symbols.outcome == 'failure' || steps.sentry_frontend.outcome == 'failure'
+      # Nightlies are unsigned test builds: no Apple signing and no updater
+      # signatures. The updater tracks tagged releases, not this pre-release.
+      - name: Bundle (macOS)
+        if: runner.os == 'macOS'
         shell: bash
-        run: echo "::warning title=Sentry upload failed::Debug symbols or frontend files did not reach Sentry; crashes from this build will not symbolicate. See the Sentry upload steps."
-
-      # The AppImage upstream excludelist requires the X11/Wayland client
-      # libraries to come from the host, never the bundle. maplibre dlopens the
-      # host Vulkan driver (RADV/NVIDIA) at runtime; that driver then resolves
-      # its own display/GPU deps through the process' LD_LIBRARY_PATH, which
-      # AppRun points at the bundle first. Ubuntu-22.04 copies of libxcb/
-      # libwayland then shadow the host's and break driver init on newer distros
-      # (Arch: VK_ERROR_INCOMPATIBLE_DRIVER). Strip them so the host provides
-      # them. Nightly only for now (no updater signature to invalidate); port to
-      # the tagged release once verified on hardware.
-      - name: Harden AppImage GPU-driver library resolution (Linux)
-        if: runner.os == 'Linux'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: crates/turnout-app
         run: |
           set -euo pipefail
-          appimage=$(find target -path '*/bundle/appimage/*.AppImage' | head -n1)
-          if [ -z "$appimage" ]; then
-            echo "::error::no AppImage produced by the bundler" >&2
-            exit 1
-          fi
-          echo "patching $appimage"
+          "$TAURI" bundle --bundles app,dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          bundle="$GITHUB_WORKSPACE/target/release/bundle"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          tar -czf "$GITHUB_WORKSPACE/dist/Turnout_${{ matrix.asset_arch }}.app.tar.gz" -C "$bundle/macos" Turnout.app
+          cp "$bundle"/dmg/*.dmg "$GITHUB_WORKSPACE/dist/Turnout_${{ matrix.asset_arch }}.dmg"
 
-          tooldir=$(mktemp -d)
-          curl -fsSL -o "$tooldir/appimagetool" \
-            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          chmod +x "$tooldir/appimagetool"
+      - name: Bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          UPDATER_ARTIFACTS: "0"
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/turnout-app/Cargo.toml | head -1)"
+          bash .github/scripts/bundle_windows.sh "$version" dist
 
-          work=$(mktemp -d)
-          ( cd "$work" && "$OLDPWD/$appimage" --appimage-extract >/dev/null )
-          rm -fv "$work"/squashfs-root/usr/lib/libxcb*.so* \
-                 "$work"/squashfs-root/usr/lib/libwayland*.so*
-          # appimagetool rejects an AppDir that other users cannot read; the bundler's dirs are 0700.
-          chmod -R a+rX "$work/squashfs-root"
+      - name: Install packaging tools (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y dpkg-dev libarchive-tools squashfs-tools
+          cargo install --locked "cargo-deb@$CARGO_DEB_VERSION" "cargo-generate-rpm@$CARGO_GENERATE_RPM_VERSION"
 
-          out="$work/Turnout_amd64.AppImage"
-          ARCH=x86_64 "$tooldir/appimagetool" --appimage-extract-and-run \
-            "$work/squashfs-root" "$out"
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash .github/scripts/package_linux.sh ${{ matrix.arch }} dist
 
-          gh release upload nightly "$out" --clobber --repo "${{ github.repository }}"
-          echo "re-uploaded hardened AppImage as Turnout_amd64.AppImage"
+      - name: Check bundle markers
+        shell: bash
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} .github/scripts/marker_grep.py --dir dist
+
+      # Each platform's assets replace the previous nightly's as they finish.
+      - name: Upload to the nightly
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload nightly dist/* --clobber --repo "${{ github.repository }}"
 
   publish-prerelease:
     needs: [create-prerelease, build]

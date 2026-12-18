@@ -18,6 +18,8 @@ mod verify;
 pub mod test_support;
 
 pub use bundle::{InstallContext, InstallPath, detect_bundle_kind};
+#[cfg(any(test, feature = "test-support"))]
+pub use config::{ENDPOINT_ENV, PUBKEY_ENV};
 pub use config::{
     MAX_DOWNLOAD_BYTES, MAX_MANIFEST_BYTES, RELEASES_PAGE, TURNOUT_ENDPOINT, TURNOUT_PUBKEY,
     UpdaterConfig,

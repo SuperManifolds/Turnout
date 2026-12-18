@@ -9257,7 +9257,7 @@ dependencies = [
 
 [[package]]
 name = "turnout-app"
-version = "1.0.0-rc.1"
+version = "1.0.0"
 dependencies = [
  "dirs-next",
  "futures",
@@ -9285,7 +9285,7 @@ dependencies = [
 
 [[package]]
 name = "turnout-backend"
-version = "0.8.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "dirs-next",
