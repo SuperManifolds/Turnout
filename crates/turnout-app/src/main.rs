@@ -13,8 +13,9 @@ mod tray;
 mod ui;
 mod window;
 // P5b adds `mod map;` (the map widget) here.
-// Built for its tests until the shell starts the updater (integration step).
-#[cfg(test)]
+// Built for its tests until the shell starts it with the backend's runtime
+// and settings store (after P3b).
+#[cfg(all(test, feature = "test-support"))]
 mod updater;
 #[cfg(all(test, feature = "test-support"))]
 mod testing;
