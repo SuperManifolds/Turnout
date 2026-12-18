@@ -3,9 +3,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::AppMenuBar;
-use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Sizable, TitleBar, h_flex, h_resizable, resizable_panel, v_flex,
-};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Render, Styled, Subscription, Task, Window, WindowAppearance, div, px, size,
@@ -15,7 +13,7 @@ use turnout_app::map::TileMap;
 use turnout_app::map::basemap::BaseMap;
 use turnout_app::ui::help::{HelpMenu, ReportProblem};
 use turnout_app::ui::sources::panel::SourcesEvent;
-use turnout_app::ui::workspace::{self, PagePanel, PageTabs, PanelToggle};
+use turnout_app::ui::workspace;
 use turnout_core::web_mercator::LngLatBounds;
 
 use super::Kind;
@@ -183,8 +181,7 @@ impl MainWindow {
             .gap(px(TITLE_GAP))
             .items_center()
             .child(leading)
-            .child(PanelToggle)
-            .child(PageTabs);
+            .child(workspace::page_controls());
         TitleBar::new().child(pages).child(
             h_flex()
                 .px(px(BAR_PADDING))
@@ -223,7 +220,7 @@ impl Render for MainWindow {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .child(workspace_area(self.map.as_ref(), cx)),
+                    .child(workspace::body(map_area(self.map.as_ref(), cx), cx)),
             )
             .child(status_bar(cx))
             .children(self.update_prompt.clone().map(|prompt| {
@@ -235,19 +232,6 @@ impl Render for MainWindow {
             }));
         super::frame(content)
     }
-}
-
-/// The panel with the page on show, resizable and hideable, beside the map.
-fn workspace_area(map: Option<&Entity<TileMap>>, cx: &App) -> impl IntoElement {
-    h_resizable("workspace")
-        .child(
-            resizable_panel()
-                .size(px(workspace::PANEL_WIDTH))
-                .size_range(px(workspace::PANEL_MIN_WIDTH)..px(workspace::PANEL_MAX_WIDTH))
-                .visible(workspace::panel_open(cx))
-                .child(PagePanel),
-        )
-        .child(resizable_panel().child(map_area(map, cx)))
 }
 
 /// Opens the map at the saved view, when the tile servers run.

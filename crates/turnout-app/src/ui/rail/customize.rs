@@ -664,14 +664,21 @@ fn chips(
         }))
 }
 
-/// A row with its control to the right of the label.
+/// A row with its control to the right of the label, and the help under
+/// both so it can use the row's width.
 fn beside(label: &str, help: Option<&str>, control: impl IntoElement, cx: &App) -> AnyElement {
-    h_flex()
+    v_flex()
         .w_full()
-        .justify_between()
-        .gap(px(CONTROL_GAP))
-        .child(text(label, help, cx).flex_1().min_w_0())
-        .child(div().flex_none().child(control))
+        .gap(px(ROW_GAP / 2.0))
+        .child(
+            h_flex()
+                .w_full()
+                .justify_between()
+                .gap(px(CONTROL_GAP))
+                .child(div().flex_1().min_w_0().text_sm().child(label.to_owned()))
+                .child(div().flex_none().child(control)),
+        )
+        .children(help.map(|help| muted(help, cx)))
         .into_any_element()
 }
 

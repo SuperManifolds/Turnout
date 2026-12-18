@@ -25,7 +25,9 @@ mod tests;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme, IconName, Sizable, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme, Icon, IconName, Sizable, h_flex, h_resizable, resizable_panel, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, Global, Hsla, InteractiveElement,
@@ -44,6 +46,8 @@ const PAGE_PADDING: f32 = 16.0;
 const PAGE_GAP: f32 = 24.0;
 const CRUMB_GAP: f32 = 8.0;
 const BADGE_PADDING_X: f32 = 6.0;
+const TAB_ICON_SIZE: f32 = 14.0;
+const TAB_ICON_PADDING: f32 = 8.0;
 const BADGE_FILL: f32 = 0.16;
 const CUSTOMIZE_LABEL: &str = "Customize";
 const HIDE_PANEL: &str = "Hide the panel";
@@ -51,6 +55,7 @@ const SHOW_PANEL: &str = "Show the panel";
 
 /// Element ids, used by the tests and the driver.
 pub const TABS_ID: &str = "workspace-tabs";
+pub const BODY_ID: &str = "workspace";
 pub const PANEL_ID: &str = "workspace-panel";
 pub const PAGE_ID: &str = "workspace-page";
 pub const BACK_ID: &str = "workspace-back";
@@ -322,7 +327,11 @@ fn page_tab(page: Page, cx: &App) -> Tab {
         }
     };
     Tab::new()
-        .icon(page.icon())
+        .prefix(
+            div()
+                .pl(px(TAB_ICON_PADDING))
+                .child(Icon::new(page.icon()).size(px(TAB_ICON_SIZE))),
+        )
         .label(page.title())
         .when_some(badge, Tab::suffix)
 }
@@ -360,6 +369,31 @@ impl RenderOnce for PanelToggle {
             .tooltip(if open { HIDE_PANEL } else { SHOW_PANEL })
             .on_click(|_, window, cx| window.dispatch_action(Box::new(TogglePanel), cx))
     }
+}
+
+/// The title bar's page controls: the panel toggle and the page tabs.
+#[must_use]
+pub fn page_controls() -> impl IntoElement {
+    h_flex()
+        .gap(px(CRUMB_GAP))
+        .items_center()
+        .child(PanelToggle)
+        .child(PageTabs)
+}
+
+/// The window's body: the panel with the page on show, resizable and
+/// hideable, beside `map`.
+#[must_use]
+pub fn body<M: IntoElement>(map: M, cx: &App) -> impl IntoElement + use<M> {
+    h_resizable(BODY_ID)
+        .child(
+            resizable_panel()
+                .size(px(PANEL_WIDTH))
+                .size_range(px(PANEL_MIN_WIDTH)..px(PANEL_MAX_WIDTH))
+                .visible(panel_open(cx))
+                .child(PagePanel),
+        )
+        .child(resizable_panel().child(map))
 }
 
 /// The panel beside the map: the app-wide banner, then the page on show.

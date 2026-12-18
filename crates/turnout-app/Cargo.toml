@@ -82,8 +82,8 @@ required-features = ["test-support"]
 name = "get_started"
 required-features = ["test-support"]
 
-# The main window's page tabs and panel over fake data, for driver screenshots
-# of every page.
+# The main window's page tabs and panel over fake data, in a window or drawn
+# offscreen for screenshots of every page (`-- screens <dir>`).
 [[example]]
 name = "workspace"
 required-features = ["test-support"]
