@@ -1,0 +1,160 @@
+//! The application menu: native on macOS, drawn by gpui-kit's `AppMenuBar` in
+//! the title bar on Windows and Linux.
+
+use gpui_kit::component::GlobalState;
+use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+use gpui_kit::{App, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, Window, actions};
+
+use crate::ui::settings::SettingsCategory;
+use crate::{lifecycle, window};
+
+actions!(
+    turnout,
+    [
+        About,
+        CheckForUpdates,
+        OpenSettings,
+        OpenHelp,
+        ReportProblem,
+        Quit,
+        Hide,
+        HideOthers,
+        ShowAll,
+        Minimize,
+        CloseWindow,
+    ]
+);
+
+const APP_MENU: &str = "Turnout";
+
+/// Binds the keys, registers the app-level actions and installs the menus.
+pub fn init(cx: &mut App) {
+    cx.bind_keys(key_bindings());
+    register_actions(cx);
+    cx.set_menus(app_menus());
+    let owned = app_menus().into_iter().map(Menu::owned).collect();
+    GlobalState::global_mut(cx).set_app_menus(owned);
+}
+
+/// `KeyBinding::new` takes explicit modifiers, so each OS spells its own.
+#[cfg(target_os = "macos")]
+fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
+    ]
+}
+
+#[cfg(not(target_os = "macos"))]
+fn key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-w", CloseWindow, None),
+        KeyBinding::new("ctrl-m", Minimize, None),
+    ]
+}
+
+fn register_actions(cx: &mut App) {
+    cx.on_action(|_: &Quit, cx| lifecycle::quit(cx));
+    cx.on_action(|_: &OpenSettings, cx| window::settings::show(SettingsCategory::General, cx));
+    // About, Report a problem and update checks land on their settings pages
+    // until P5e and P6b give them their own surfaces.
+    cx.on_action(|_: &About, cx| window::settings::show(SettingsCategory::Help, cx));
+    cx.on_action(|_: &OpenHelp, cx| window::settings::show(SettingsCategory::Help, cx));
+    cx.on_action(|_: &ReportProblem, cx| window::settings::show(SettingsCategory::Help, cx));
+    cx.on_action(|_: &CheckForUpdates, cx| {
+        window::settings::show(SettingsCategory::Updates, cx);
+    });
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &Minimize, cx| with_active_window(cx, |window| window.minimize_window()));
+    cx.on_action(|_: &CloseWindow, cx| with_active_window(cx, Window::remove_window));
+}
+
+fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window)) {
+    let Some(handle) = cx.active_window() else {
+        return;
+    };
+    if handle.update(cx, |_, window, _| f(window)).is_err() {
+        tracing::debug!("the active window closed before its menu action ran");
+    }
+}
+
+/// The menu tree. The macOS-only items (Services, Hide) are left out elsewhere.
+pub fn app_menus() -> Vec<Menu> {
+    vec![
+        Menu::new(APP_MENU).items(app_menu_items()),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Close Window", CloseWindow),
+        ]),
+        Menu::new("Help").items([
+            MenuItem::action("Turnout Help", OpenHelp),
+            MenuItem::action("Report a Problem...", ReportProblem),
+        ]),
+    ]
+}
+
+fn app_menu_items() -> Vec<MenuItem> {
+    let mut items = vec![
+        MenuItem::action("About Turnout", About),
+        MenuItem::action("Check for Updates...", CheckForUpdates),
+        MenuItem::separator(),
+        MenuItem::action("Settings...", OpenSettings),
+        MenuItem::separator(),
+    ];
+    if cfg!(target_os = "macos") {
+        items.extend([
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Turnout", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
+            MenuItem::separator(),
+        ]);
+    }
+    items.push(MenuItem::action("Quit Turnout", Quit));
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(items: &[MenuItem]) -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, .. } => Some(name.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_app_menu_ends_with_quit_and_reaches_settings() {
+        let items = app_menu_items();
+        let names = names(&items);
+        assert_eq!(names.last().map(String::as_str), Some("Quit Turnout"));
+        assert!(names.iter().any(|name| name == "Settings..."));
+        assert_eq!(
+            names.iter().any(|name| name == "Hide Turnout"),
+            cfg!(target_os = "macos")
+        );
+    }
+}
