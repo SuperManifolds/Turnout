@@ -23,12 +23,7 @@ impl Default for NetworkSettings {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
-    pub mods_dir_override: Option<String>,
     pub map_theme: String,
-    #[serde(default = "default_overpass_timeout")]
-    pub overpass_timeout: u32,
-    #[serde(default)]
-    pub type_speed_overrides: std::collections::HashMap<String, u32>,
     #[serde(default)]
     pub apple_access_key: Option<String>,
     #[serde(default)]
@@ -47,7 +42,6 @@ pub struct Settings {
     pub network: NetworkSettings,
 }
 
-fn default_overpass_timeout() -> u32 { 60 }
 fn default_true() -> bool { true }
 fn default_orm_controls() -> String { ORM_CONTROLS[0].0.to_string() }
 
@@ -58,10 +52,7 @@ pub const ORM_CONTROLS: &[(&str, &str)] =
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            mods_dir_override: None,
             map_theme: "system".to_string(),
-            overpass_timeout: 60,
-            type_speed_overrides: std::collections::HashMap::new(),
             apple_access_key: None,
             apple_map_version: None,
             apple_sat_version: None,
@@ -91,30 +82,6 @@ const DEFAULT_ORM_BASE: &str = "https://orm.sorlie.io";
 const SETTINGS_WINDOW_WIDTH: f64 = 480.0;
 const SETTINGS_WINDOW_PADDING: f64 = 40.0;
 const SETTINGS_WINDOW_MAX_HEIGHT: f64 = 900.0;
-
-const SPEED_TRACK_TYPES: &[(&str, &str, u32)] = &[
-    ("rail", "Rail", 160),
-    ("rail:yard", "Rail — Yard", 40),
-    ("rail:siding", "Rail — Siding", 60),
-    ("rail:crossover", "Rail — Crossover", 60),
-    ("rail:spur", "Rail — Spur", 60),
-    ("rail:main", "Rail — Main", 160),
-    ("rail:branch", "Rail — Branch", 160),
-    ("rail:industrial", "Rail — Industrial", 60),
-    ("light_rail", "Light Rail", 90),
-    ("tram", "Tram", 60),
-    ("subway", "Subway", 100),
-    ("narrow_gauge", "Narrow Gauge", 120),
-    ("monorail", "Monorail", 120),
-    ("funicular", "Funicular", 80),
-    ("preserved", "Preserved", 160),
-    ("construction", "Construction", 160),
-    ("proposed", "Proposed", 160),
-    ("miniature", "Miniature", 160),
-    ("disused", "Disused", 160),
-    ("abandoned", "Abandoned", 160),
-    ("razed", "Razed", 160),
-];
 
 const THEME_OPTIONS: &[(&str, &str)] = &[
     ("system", "Follow System"),
@@ -172,12 +139,8 @@ fn fit_window_to_content() {
 
 #[component]
 pub fn AppSettings() -> impl IntoView {
-    let (mods_dir, set_mods_dir) = create_signal::<Option<String>>(None);
-    let (detected_dir, set_detected_dir) = create_signal::<Option<String>>(None);
     let (check_updates, set_check_updates) = create_signal(true);
     let (theme, set_theme) = create_signal("system".to_string());
-    let (timeout, set_timeout) = create_signal(60u32);
-    let (speed_overrides, set_speed_overrides) = create_signal(std::collections::HashMap::<String, u32>::new());
     let (apple_key, set_apple_key) = create_signal::<Option<String>>(None);
     let (apple_map_ver, set_apple_map_ver) = create_signal::<Option<String>>(None);
     let (apple_sat_ver, set_apple_sat_ver) = create_signal::<Option<String>>(None);
@@ -197,11 +160,8 @@ pub fn AppSettings() -> impl IntoView {
     create_effect(move |_| {
         spawn_local(async move {
             let settings = load_settings().await;
-            set_mods_dir.set(settings.mods_dir_override);
             set_check_updates.set(settings.network.check_for_updates);
             set_theme.set(settings.map_theme);
-            set_timeout.set(settings.overpass_timeout);
-            set_speed_overrides.set(settings.type_speed_overrides);
             set_apple_key.set(settings.apple_access_key);
             set_apple_map_ver.set(settings.apple_map_version);
             set_apple_sat_ver.set(settings.apple_sat_version);
@@ -218,10 +178,6 @@ pub fn AppSettings() -> impl IntoView {
             set_loaded.set(true);
             fit_window_to_content();
 
-            if let Some(dir) = crate::tauri::get_mods_dir().await {
-                set_detected_dir.set(Some(dir));
-            }
-
             set_app_version.set(crate::tauri::get_app_version().await);
         });
     });
@@ -229,11 +185,8 @@ pub fn AppSettings() -> impl IntoView {
     // Debounced auto-save whenever any setting changes
     let save_timer = store_value::<Option<i32>>(None);
     create_effect(move |_| {
-        let mods = mods_dir.get();
         let updates = check_updates.get();
         let t = theme.get();
-        let tout = timeout.get();
-        let speeds = speed_overrides.get();
         let ak = apple_key.get();
         let amv = apple_map_ver.get();
         let asv = apple_sat_ver.get();
@@ -249,10 +202,7 @@ pub fn AppSettings() -> impl IntoView {
         }
         let cb = Closure::once(move || {
             let settings = Settings {
-                mods_dir_override: mods,
                 map_theme: t,
-                overpass_timeout: tout,
-                type_speed_overrides: speeds,
                 apple_access_key: ak,
                 apple_map_version: amv,
                 apple_sat_version: asv,
@@ -318,46 +268,9 @@ pub fn AppSettings() -> impl IntoView {
         set_apple_refresh_status.set(format!("Auto-refresh failing: {msg}"));
     });
 
-    let on_browse = move |_| {
-        spawn_local(async move {
-            if let Some(path) = crate::tauri::pick_folder().await {
-                set_mods_dir.set(Some(path));
-            }
-        });
-    };
-
-    let on_auto_detect = move |_| {
-        set_mods_dir.set(None);
-    };
-
-    let display_path = move || {
-        if let Some(path) = mods_dir.get() {
-            path
-        } else if let Some(detected) = detected_dir.get() {
-            format!("{detected} (auto-detected)")
-        } else {
-            "Not found — click Browse to set manually".to_string()
-        }
-    };
-
     view! {
         <section id="app-settings">
             <h2>"Settings"</h2>
-
-            <fieldset>
-                <legend>"Nimby Rails Folder"</legend>
-                <p class="path-display">{display_path}</p>
-                <nav>
-                    <button type="button" on:click=on_browse>
-                        <i class="fa-solid fa-folder-open"></i>
-                        " Browse"
-                    </button>
-                    <button type="button" on:click=on_auto_detect>
-                        <i class="fa-solid fa-rotate"></i>
-                        " Auto-detect"
-                    </button>
-                </nav>
-            </fieldset>
 
             <fieldset>
                 <legend>"Map Theme"</legend>
@@ -392,25 +305,6 @@ pub fn AppSettings() -> impl IntoView {
                     }).collect_view()}
                 </nav>
                 <p class="hint">"The toolbar sets each overlay option separately. Presets are the original one-click styles, such as Speed and Electrification."</p>
-            </fieldset>
-
-            <fieldset>
-                <legend>"Overpass API"</legend>
-                <label>
-                    "Query timeout: "
-                    <input
-                        type="number"
-                        min="10"
-                        max="300"
-                        prop:value=move || timeout.get().to_string()
-                        on:change=move |ev| {
-                            if let Ok(v) = leptos::event_target_value(&ev).parse::<u32>() {
-                                set_timeout.set(v.clamp(10, 300));
-                            }
-                        }
-                    />
-                    " seconds"
-                </label>
             </fieldset>
 
             <fieldset>
@@ -480,63 +374,6 @@ pub fn AppSettings() -> impl IntoView {
                 <p class="hint">
                     "Which GPU renders the OpenRailwayMap layers. \"Auto\" avoids software renderers (which peg the CPU and leave the GPU idle). Takes effect after restarting the app."
                 </p>
-            </fieldset>
-
-            <fieldset>
-                <legend>"Speed Overrides"</legend>
-                <p class="path-display">"Set a fixed speed limit per track type. Overrides OSM data."</p>
-                {SPEED_TRACK_TYPES.iter().map(|&(id, label, default_speed)| {
-                    let id_check = id.to_string();
-                    let id_toggle = id.to_string();
-                    let id_value = id.to_string();
-                    let id_disabled = id.to_string();
-                    let id_input = id.to_string();
-                    view! {
-                        <div class="speed-override-row">
-                            <label on:click={
-                                let id = id_toggle;
-                                move |_| {
-                                    let id = id.clone();
-                                    set_speed_overrides.update(move |m| {
-                                        use std::collections::hash_map::Entry;
-                                        match m.entry(id) {
-                                            Entry::Occupied(e) => { e.remove(); }
-                                            Entry::Vacant(e) => { e.insert(default_speed); }
-                                        }
-                                    });
-                                }
-                            }>
-                                <i class=move || {
-                                    if speed_overrides.get().contains_key(&id_check) {
-                                        "fa-solid fa-square-check"
-                                    } else {
-                                        "fa-regular fa-square"
-                                    }
-                                }></i>
-                                " "{label}
-                            </label>
-                            <input
-                                type="number"
-                                min="1"
-                                max="500"
-                                prop:value=move || speed_overrides.get().get(&id_value).copied().unwrap_or(default_speed).to_string()
-                                disabled=move || !speed_overrides.get().contains_key(&id_disabled)
-                                on:change={
-                                    let id = id_input;
-                                    move |ev| {
-                                        if let Ok(v) = leptos::event_target_value(&ev).parse::<u32>() {
-                                            let id = id.clone();
-                                            set_speed_overrides.update(move |m| {
-                                                m.insert(id, v.clamp(1, 500));
-                                            });
-                                        }
-                                    }
-                                }
-                            />
-                            <span class="speed-unit">"km/h"</span>
-                        </div>
-                    }
-                }).collect_view()}
             </fieldset>
 
             <fieldset>

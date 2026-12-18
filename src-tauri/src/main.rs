@@ -2,22 +2,17 @@
 
 mod apple_token;
 mod arcgis;
-mod blueprint;
 mod cartometro;
 mod crash_reporting;
 mod error;
 mod gpu;
 mod log_tail;
-mod orm_import;
-mod mbtiles;
 mod nimby_launch;
 mod orm_glyphs;
 mod orm_net;
-mod orm_offline;
 mod orm_tiles;
 mod orm_watchdog;
 mod overlay;
-mod overpass;
 mod process_memory;
 mod reproject;
 mod server_core;
@@ -423,7 +418,6 @@ fn main() {
             // so upload the minidumps its Crashpad handler left from earlier runs.
             #[cfg(windows)]
             webview_dumps::spawn_upload(app.handle());
-            blueprint::start_watcher(app.handle());
             app.manage(overlay::OverlayState::new());
             // Restore persisted overlays synchronously here, before the Apple-token
             // refresher is spawned below. The refresher touches live overlay state
@@ -432,7 +426,6 @@ fn main() {
             telemetry::app_start_span("overlay.restore", "restore saved overlays", || {
                 tauri::async_runtime::block_on(overlay::restore_overlays(app.handle().clone()))
             });
-            app.manage(mbtiles::DownloadState::new());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(check_for_updates_on_startup(handle));
             let orm_availability = orm_tiles::OrmAvailability::default();
@@ -484,20 +477,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             gpu::list_gpu_adapters,
-            overpass::fetch_overpass,
-            orm_import::import_orm,
-            orm_import::count_track_nodes,
-            blueprint::get_mods_dir,
-            blueprint::save_blueprint,
-            blueprint::blueprint_exists,
-            blueprint::list_blueprints,
-            blueprint::generate_thumbnail,
-            blueprint::delete_blueprint,
-            blueprint::rename_blueprint,
-            blueprint::open_blueprint_folder,
             settings::get_settings,
             settings::set_settings,
-            settings::pick_folder,
             settings::open_external_url,
             settings::replay_tutorial,
             nimby_launch::nimby_launch_setup,
@@ -525,12 +506,6 @@ fn main() {
             overlay::set_layer_visible,
             overlay::set_layer_opacity,
             overlay::get_overlay_status,
-            mbtiles::count_tiles,
-            mbtiles::start_tile_download,
-            mbtiles::cancel_tile_download,
-            mbtiles::set_tile_download_paused,
-            orm_offline::download_orm_tiles,
-            orm_tiles::set_orm_offline,
             orm_tiles::set_orm_options,
             orm_tiles::get_orm_options,
             orm_tiles::get_orm_port,
