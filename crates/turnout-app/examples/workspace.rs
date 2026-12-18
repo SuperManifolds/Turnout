@@ -14,19 +14,18 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use gpui::{HeadlessAppContext, Task};
+use gpui::HeadlessAppContext;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{
-    ActiveTheme, IconName, Sizable, Theme, ThemeMode, TitleBar, h_flex, v_flex,
-};
+use gpui_kit::component::{ActiveTheme, IconName, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    App, AppContext, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, QuitMode,
-    Render, Styled, Subscription, Window, WindowBounds, WindowOptions, div, px, size,
+    AnyWindowHandle, App, AppContext, Context, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, QuitMode, Render, Styled, Subscription, Window, WindowBounds, WindowOptions,
+    div, px, size,
 };
+use turnout_app::screens;
 use turnout_app::ui::get_started::seam::fake::FakeGetStarted;
 use turnout_app::ui::get_started::{self, GetStartedStep, Progress};
 use turnout_app::ui::notices::seam::fake::FakeNotices;
@@ -49,8 +48,6 @@ const SIGNALS_QUERY: &str = "tracks=train_protection&theme=dark";
 const SCREENS_ARG: &str = "screens";
 /// A map with a problem in the demo sources, for the inspector.
 const DEMO_SELECTED_LAYER: &str = "layer-name-1-1";
-/// Frames drawn before a picture, so layout and observers settle.
-const SETTLE_FRAMES: usize = 4;
 
 /// What the example starts with.
 #[derive(Clone, Copy, Default)]
@@ -157,6 +154,8 @@ fn main() {
         .with_assets(turnout_app::assets::Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            turnout_app::theme::init(cx);
             install(demo, cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds::centered(
@@ -171,7 +170,6 @@ fn main() {
 }
 
 fn install(demo: Demo, cx: &mut App) {
-    gpui_kit::init(cx);
     rail::init(rail_backend(demo), cx);
     sources::install(Rc::new(sources::fake::demo()), cx);
     notices::init(notices_backend(demo), cx);
@@ -179,42 +177,43 @@ fn install(demo: Demo, cx: &mut App) {
     workspace::init(|_| {}, cx);
 }
 
+type Show = fn(&mut HeadlessAppContext, AnyWindowHandle);
+
 /// One picture: the state it shows and how to get there.
 struct Shot {
     name: &'static str,
     demo: Demo,
-    show: fn(&mut HeadlessAppContext, gpui_kit::AnyWindowHandle),
+    show: Show,
 }
+
+const FRESH: Demo = Demo {
+    finished: false,
+    existing: false,
+    problems: false,
+};
+const PROBLEMS: Demo = Demo {
+    finished: true,
+    existing: false,
+    problems: true,
+};
 
 const SHOTS: &[Shot] = &[
     Shot {
         name: "rail",
-        demo: Demo {
-            finished: false,
-            existing: false,
-            problems: false,
-        },
+        demo: FRESH,
         show: |cx, _| cx.update(|cx| workspace::select(Page::RailOverlay, cx)),
     },
     Shot {
         name: "customize",
-        demo: Demo {
-            finished: false,
-            existing: false,
-            problems: false,
-        },
+        demo: FRESH,
         show: |cx, _| cx.update(|cx| workspace::customize(true, cx)),
     },
     Shot {
         name: "sources",
-        demo: Demo {
-            finished: false,
-            existing: false,
-            problems: false,
-        },
+        demo: FRESH,
         show: |cx, window| {
             cx.update(|cx| workspace::select(Page::MapSources, cx));
-            settle(cx, window);
+            screens::settle(cx, window);
             cx.update_window(window, |_, window, cx| {
                 window.click(DEMO_SELECTED_LAYER, cx);
             })
@@ -223,11 +222,7 @@ const SHOTS: &[Shot] = &[
     },
     Shot {
         name: "get-started",
-        demo: Demo {
-            finished: false,
-            existing: false,
-            problems: false,
-        },
+        demo: FRESH,
         show: |cx, _| {
             cx.update(|cx| {
                 if let Some(guide) = get_started::state(cx) {
@@ -238,20 +233,12 @@ const SHOTS: &[Shot] = &[
     },
     Shot {
         name: "rail-problems",
-        demo: Demo {
-            finished: true,
-            existing: false,
-            problems: true,
-        },
+        demo: PROBLEMS,
         show: |cx, _| cx.update(|cx| workspace::select(Page::RailOverlay, cx)),
     },
     Shot {
         name: "sources-problems",
-        demo: Demo {
-            finished: true,
-            existing: false,
-            problems: true,
-        },
+        demo: PROBLEMS,
         show: |cx, _| cx.update(|cx| workspace::select(Page::MapSources, cx)),
     },
     Shot {
@@ -268,75 +255,20 @@ const SHOTS: &[Shot] = &[
 /// Draws every [`SHOTS`] entry offscreen in light and dark into `dir`.
 fn screens(dir: &Path) {
     std::fs::create_dir_all(dir).expect("the screens folder can be made");
-    for mode in [ThemeMode::Light, ThemeMode::Dark] {
-        let suffix = if mode == ThemeMode::Dark {
-            "dark"
-        } else {
-            "light"
-        };
+    for (mode, suffix) in screens::MODES {
         for shot in SHOTS {
             let path = dir.join(format!("{}-{suffix}.png", shot.name));
-            shoot(shot, mode, &path);
+            let demo = shot.demo;
+            screens::capture(
+                mode,
+                (WINDOW_WIDTH, WINDOW_HEIGHT),
+                &path,
+                move |cx| install(demo, cx),
+                |_, cx| Layout::new(cx),
+                shot.show,
+            );
             println!("{}", path.display());
         }
-    }
-}
-
-fn shoot(shot: &Shot, mode: ThemeMode, path: &Path) {
-    let mut cx = HeadlessAppContext::with_platform(
-        gpui_kit::platform::current_platform(true).text_system(),
-        Arc::new(turnout_app::assets::Assets),
-        gpui_kit::platform::current_headless_renderer,
-    );
-    let demo = shot.demo;
-    cx.update(|cx| {
-        install(demo, cx);
-        cx.set_reduce_motion(true);
-        Theme::change(mode, None, cx);
-    });
-    let opening = cx.update(|cx| {
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds {
-                    origin: gpui_kit::Point::default(),
-                    size: size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)),
-                })),
-                focus: false,
-                show: false,
-                ..Default::default()
-            },
-            cx,
-            |_, cx| cx.new(Layout::new),
-        )
-    });
-    cx.run_until_parked();
-    let (handle, _) = ready(opening).expect("the offscreen window opens");
-    settle(&mut cx, handle);
-    (shot.show)(&mut cx, handle);
-    settle(&mut cx, handle);
-    let image = cx
-        .capture_screenshot(handle)
-        .expect("offscreen rendering is available");
-    image.save(path).expect("the picture is written");
-}
-
-fn settle(cx: &mut HeadlessAppContext, window: gpui_kit::AnyWindowHandle) {
-    for _ in 0..SETTLE_FRAMES {
-        cx.update_window(window, |_, window, cx| window.render_frame(cx))
-            .expect("the window is open");
-        cx.run_until_parked();
-    }
-}
-
-fn ready<T: 'static>(task: Task<T>) -> T {
-    use std::future::Future as _;
-    let mut task = std::pin::pin!(task);
-    match task
-        .as_mut()
-        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-    {
-        std::task::Poll::Ready(output) => output,
-        std::task::Poll::Pending => panic!("the window has not opened"),
     }
 }
 

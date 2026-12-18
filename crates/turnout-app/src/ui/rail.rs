@@ -28,7 +28,7 @@ mod tests;
 use std::rc::Rc;
 use std::time::SystemTime;
 
-use gpui_kit::component::{ActiveTheme, h_flex};
+use gpui_kit::component::h_flex;
 use gpui_kit::{
     App, AppContext, Entity, Global, InteractiveElement, IntoElement, ParentElement, RenderOnce,
     Role, StatefulInteractiveElement, Styled, TestSupportExt, Window, px,
@@ -42,10 +42,12 @@ pub use panel::{
 pub use seam::{OrmActivity, OrmLink, RailBackend};
 pub use state::RailState;
 
+use super::style;
+
 /// Element id of the title bar's NIMBY Rails status.
 pub const NIMBY_CHIP_ID: &str = "nimby-chip";
-const CHIP_GAP: f32 = 6.0;
-const CHIP_PADDING_X: f32 = 8.0;
+const CHIP_GAP: f32 = style::SPACE_SM;
+const CHIP_PADDING_X: f32 = style::SPACE_MD;
 
 /// The key the page keeps its panel under in each window.
 const PANEL_KEY: &str = "rail-panel";
@@ -92,8 +94,8 @@ impl RenderOnce for NimbyChip {
             .aria_label(summary.text.clone())
             .gap(px(CHIP_GAP))
             .px(px(CHIP_PADDING_X))
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
+            .text_size(px(style::TEXT_SECONDARY))
+            .text_color(style::muted_text(cx))
             .child(panel::status_dot(summary.kind, cx))
             .child(summary.text)
             .into_any_element()

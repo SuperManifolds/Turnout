@@ -9,9 +9,9 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, h_flex, v_flex};
+use gpui_kit::component::{IndexPath, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
     ParentElement, Render, RenderOnce, SharedString, Styled, Subscription, TestSupportExt, Window,
     div, px,
 };
@@ -25,16 +25,16 @@ use super::model::{
     NIMBY_SCALE_MIN, NIMBY_SCALE_STEP, OPTION_ROWS, OptionRow, Pick, RESET_PRESET, SPEED_UNIT_ROW,
 };
 use super::state::RailState;
+use crate::ui::style::{self, ButtonRole};
 
-const PAGE_GAP: f32 = 16.0;
-const CARD_PADDING: f32 = 12.0;
-const CARD_GAP: f32 = 12.0;
-const ROW_GAP: f32 = 6.0;
-const CONTROL_GAP: f32 = 12.0;
-const LEVEL_INDENT: f32 = 20.0;
+const PAGE_GAP: f32 = style::SPACE_XL;
+const CARD_GAP: f32 = style::SPACE_LG;
+const ROW_GAP: f32 = style::SPACE_SM;
+const CONTROL_GAP: f32 = style::SPACE_LG;
+const LEVEL_INDENT: f32 = style::SPACE_2XL;
 const SELECT_WIDTH: f32 = 170.0;
 /// Room for the slider's thumb at either end of its track.
-const SLIDER_INSET: f32 = 8.0;
+const SLIDER_INSET: f32 = style::SPACE_MD;
 /// Choices whose labels add up to more letters than this don't fit a
 /// segmented control in the panel, so they get a select.
 const SEGMENTED_MAX_LETTERS: usize = 32;
@@ -537,22 +537,15 @@ impl Customize {
                 h_flex()
                     .justify_between()
                     .gap(px(CONTROL_GAP))
+                    .child(style::title(TITLE))
                     .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(TITLE),
-                    )
-                    .child(
-                        Button::new(RESET_ID)
-                            .label(RESET_LABEL)
-                            .small()
-                            .ghost()
-                            .on_click(move |_, _, cx| {
+                        style::button(RESET_ID, ButtonRole::Ghost, RESET_LABEL, cx).on_click(
+                            move |_, _, cx| {
                                 state.update(cx, |state, cx| {
                                     state.apply_preset(RESET_PRESET, cx);
                                 });
-                            }),
+                            },
+                        ),
                     ),
             )
             .child(muted(NOTE, cx))
@@ -583,26 +576,10 @@ impl Render for Customize {
 
 /// A titled card holding a group's rows.
 fn card(title: &str, rows: Vec<AnyElement>, cx: &App) -> Div {
-    let theme = cx.theme();
     v_flex()
         .gap(px(ROW_GAP))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.muted_foreground)
-                .child(title.to_uppercase()),
-        )
-        .child(
-            v_flex()
-                .p(px(CARD_PADDING))
-                .gap(px(CARD_GAP))
-                .rounded(theme.radius_lg)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.background)
-                .children(rows),
-        )
+        .child(style::overline(title.to_owned(), cx))
+        .child(style::card(cx).gap(px(CARD_GAP)).children(rows))
 }
 
 /// A segmented control for an exclusive choice.
@@ -675,7 +652,7 @@ fn beside(label: &str, help: Option<&str>, control: impl IntoElement, cx: &App) 
                 .w_full()
                 .justify_between()
                 .gap(px(CONTROL_GAP))
-                .child(div().flex_1().min_w_0().text_sm().child(label.to_owned()))
+                .child(style::label(label.to_owned()).flex_1().min_w_0())
                 .child(div().flex_none().child(control)),
         )
         .children(help.map(|help| muted(help, cx)))
@@ -694,15 +671,12 @@ fn labelled(label: &str, help: Option<&str>, cx: &App) -> Div {
 fn text(label: &str, help: Option<&str>, cx: &App) -> Div {
     v_flex()
         .gap(px(ROW_GAP / 2.0))
-        .child(div().text_sm().child(label.to_owned()))
+        .child(style::label(label.to_owned()))
         .children(help.map(|help| muted(help, cx)))
 }
 
 fn muted(text: &str, cx: &App) -> Div {
-    div()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(text.to_owned())
+    style::secondary(text.to_owned(), cx)
 }
 
 #[cfg(test)]

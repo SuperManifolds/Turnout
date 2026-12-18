@@ -16,7 +16,7 @@ const ROW_GAP: f32 = style::SPACE_SM;
 const ROW_CONTROL_GAP: f32 = style::SPACE_XL;
 const ROW_PADDING_Y: f32 = style::SPACE_LG;
 const TEXT_MAX_WIDTH: f32 = 460.0;
-const GROUP_PADDING_X: f32 = 14.0;
+const GROUP_PADDING_X: f32 = style::SPACE_LG;
 
 /// The page: its title, its one-line purpose, an optional status on the right
 /// (the "Saved" tick), then its rows.
@@ -53,13 +53,13 @@ pub fn group(
     rows: Vec<AnyElement>,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    let theme = cx.theme();
+    let hairline = style::hairline(cx);
     let count = rows.len();
     let rows = rows.into_iter().enumerate().map(|(index, row)| {
         div()
             .px(px(GROUP_PADDING_X))
             .when(index + 1 < count, |row| {
-                row.border_b_1().border_color(theme.border)
+                row.border_b_1().border_color(hairline)
             })
             .child(row)
     });
@@ -68,20 +68,14 @@ pub fn group(
         .test_support()
         .w_full()
         .gap(px(ROW_GAP))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.muted_foreground)
-                .child(title.to_uppercase()),
-        )
+        .child(style::overline(title, cx))
         .child(
             v_flex()
                 .w_full()
-                .rounded(theme.radius_lg)
+                .rounded(px(style::RADIUS_CARD))
                 .border_1()
-                .border_color(theme.border)
-                .bg(theme.background)
+                .border_color(hairline)
+                .bg(style::raised(cx))
                 .children(rows),
         )
 }

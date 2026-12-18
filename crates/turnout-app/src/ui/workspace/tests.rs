@@ -20,7 +20,9 @@ use crate::ui::sources::backend::{
     LayerInfo, LayerKind, LayerProblem, NimbyActivity, SourceInfo, SourcesSnapshot,
 };
 use crate::ui::sources::fake::{Call, FakeSources};
-use crate::ui::sources::panel::{INSPECTOR_FIX_ID, INSPECTOR_ID, INSPECTOR_NAME_ID};
+use crate::ui::sources::panel::{
+    INSPECTOR_FIX_ID, INSPECTOR_ID, INSPECTOR_NAME_ID, INSPECTOR_PROBLEM_ID,
+};
 
 const WINDOW: (f32, f32) = (420.0, 1000.0);
 const FINISHED: Progress = Progress {
@@ -276,6 +278,12 @@ fn the_sources_tab_counts_problems_and_the_inspector_fixes_the_selected_map(
     assert_eq!(
         label(cx, window, INSPECTOR_NAME_ID).as_deref(),
         Some("Station plans")
+    );
+    assert_eq!(
+        label(cx, window, INSPECTOR_PROBLEM_ID).as_deref(),
+        Some(
+            "File not found: /Users/kari/Maps/station-plans.geojson. It was moved or deleted. Put it back, or remove this map and add the file again."
+        )
     );
     click(cx, window, INSPECTOR_FIX_ID);
     assert!(sources.calls().contains(&Call::RemoveLayer(1, 2)));

@@ -1,7 +1,8 @@
 //! The settings window: a list of pages on the left, the selected page on the
 //! right. Pages come from `ui::settings`.
 
-use gpui_kit::component::{ActiveTheme, TitleBar, h_flex, v_flex};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext, Context, Entity, FontWeight, Global,
     InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
@@ -63,9 +64,11 @@ fn opened(result: gpui_kit::Result<()>, _: &mut App) {
 /// The settings window's root view.
 pub struct SettingsWindow {
     /// The pages, when the tile servers run. Without them the window shows
-    /// each page's title and the help page.
+    /// each page's title.
     pages: Option<Entity<SettingsPages>>,
-    _subscriptions: [Subscription; 2],
+    /// The navigation's search field.
+    search: Entity<InputState>,
+    _subscriptions: [Subscription; 3],
 }
 
 impl SettingsWindow {
@@ -81,9 +84,17 @@ impl SettingsWindow {
             }
             cx.notify();
         });
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(settings::SEARCH_PLACEHOLDER));
+        let searching = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         Self {
             pages,
-            _subscriptions: [appearance, selection],
+            search,
+            _subscriptions: [appearance, selection, searching],
         }
     }
 
@@ -119,6 +130,7 @@ fn open_pages(
 
 impl Render for SettingsWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.search.read(cx).value().to_string();
         let theme = cx.theme();
         let selected = selected(cx);
         let content = v_flex()
@@ -143,6 +155,11 @@ impl Render for SettingsWindow {
                     .items_start()
                     .child(settings::navigation(
                         selected,
+                        Input::new(&self.search)
+                            .id(settings::SEARCH_ID)
+                            .prefix(Icon::new(IconName::Search).text_color(style::muted_text(cx)))
+                            .small(),
+                        &query,
                         |category, _, cx| select(category, cx),
                         cx,
                     ))

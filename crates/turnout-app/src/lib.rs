@@ -3,5 +3,7 @@
 
 pub mod assets;
 pub mod map;
+#[cfg(feature = "test-support")]
+pub mod screens;
 pub mod theme;
 pub mod ui;

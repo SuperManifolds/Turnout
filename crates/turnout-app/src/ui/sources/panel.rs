@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle};
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::prelude::*;
@@ -22,7 +22,7 @@ use super::backend::{
     Direction, HeldEntry, LayerInfo, SourceInfo, SourcesBackend, SourcesSnapshot,
 };
 use super::copy;
-use super::model::{self, HeldKind, ProblemAction, StatusDot};
+use super::model::{self, HeldKind, StatusDot};
 use crate::ui::alert::{self, Alert};
 use crate::ui::style::{self, ButtonRole, Tone};
 
@@ -576,138 +576,6 @@ impl SourcesPanel {
                     )),
                 )
             })
-            .when(selected, |el| {
-                el.child(self.render_layer_details(sid, layer, cx))
-            })
-    }
-
-    /// The selected layer's problem in full: what's wrong, what to do next
-    /// and the button that does it.
-    fn render_problem(
-        sid: u32,
-        layer: &LayerInfo,
-        problem: &LayerProblem,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let lid = layer.id;
-        let bbox = layer.bbox;
-        let note = model::problem_note(problem, layer.kind);
-        let action = note.action.map(|action| {
-            let (label, element) = match action {
-                ProblemAction::Remove => (copy::REMOVE_LAYER, "problem-remove"),
-                ProblemAction::ZoomTo => (copy::ZOOM_TO, "problem-zoom"),
-                ProblemAction::OpenSettings => (copy::OPEN_SETTINGS, "problem-settings"),
-            };
-            style::button(
-                layer_id(element, sid, lid),
-                ButtonRole::Secondary,
-                label,
-                cx,
-            )
-            .on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| match action {
-                    ProblemAction::Remove => this.change(cx, |b| b.remove_layer(sid, lid)),
-                    ProblemAction::ZoomTo => cx.emit(SourcesEvent::ZoomTo(bbox)),
-                    ProblemAction::OpenSettings => cx.emit(SourcesEvent::OpenSettings),
-                }),
-            )
-        });
-        let alert = Alert::new(
-            layer_id("layer-problem-step", sid, lid),
-            problem_tone(problem),
-            note.text,
-        )
-        .body(note.next_step)
-        .accessible_label(note.next_step);
-        match action {
-            Some(action) => alert.action(action),
-            None => alert,
-        }
-    }
-
-    fn render_layer_details(
-        &self,
-        sid: u32,
-        layer: &LayerInfo,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let lid = layer.id;
-        let bbox = layer.bbox;
-        let shown = self.dragged_opacity.unwrap_or(layer.opacity);
-        div()
-            .id(layer_id("layer-details", sid, lid))
-            .flex()
-            .flex_col()
-            .gap(px(style::SPACE_MD))
-            .pl(px(LAYER_INDENT))
-            .pb(px(style::SPACE_XS))
-            .when_some(layer.problem.clone(), |el, problem| {
-                el.child(Self::render_problem(sid, layer, &problem, cx))
-            })
-            .child(
-                h_flex()
-                    .gap(px(style::SPACE_MD))
-                    .text_size(px(style::TEXT_SECONDARY))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(copy::OPACITY)
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Slider::new(&self.opacity).accessibility_label(copy::OPACITY)),
-                    )
-                    .child(
-                        div()
-                            .id(layer_id("layer-opacity", sid, lid))
-                            .w(px(style::SPACE_2XL + style::SPACE_LG))
-                            .flex()
-                            .justify_end()
-                            .text_color(cx.theme().foreground)
-                            .child(model::percent(shown)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap(px(style::SPACE_XS))
-                    .child(Self::move_button(
-                        layer_id("layer-up", sid, lid),
-                        Direction::Up,
-                        cx,
-                        move |b| b.move_layer(sid, lid, Direction::Up),
-                    ))
-                    .child(Self::move_button(
-                        layer_id("layer-down", sid, lid),
-                        Direction::Down,
-                        cx,
-                        move |b| b.move_layer(sid, lid, Direction::Down),
-                    ))
-                    .child(
-                        style::button(
-                            layer_id("layer-zoom", sid, lid),
-                            ButtonRole::Ghost,
-                            copy::ZOOM_TO,
-                            cx,
-                        )
-                        .on_click(cx.listener(
-                            move |_, _: &ClickEvent, _, cx| {
-                                cx.emit(SourcesEvent::ZoomTo(bbox));
-                            },
-                        )),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        style::button(
-                            layer_id("layer-remove", sid, lid),
-                            ButtonRole::Destructive,
-                            copy::REMOVE_LAYER,
-                            cx,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| {
-                                this.change(cx, |b| b.remove_layer(sid, lid));
-                            },
-                        )),
-                    ),
-            )
     }
 
     /// The note about stored entries the backend kept but couldn't load.

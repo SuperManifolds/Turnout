@@ -281,22 +281,13 @@ fn a_broken_layer_shows_its_reason(cx: &mut TestAppContext) {
             Some("Can't reach tiles.example.com.")
         );
         assert!(
-            window.try_find("layer-problem-step-1-0").is_none(),
-            "the row keeps its height until it's opened"
+            window.try_find("problem-remove-1-0").is_none(),
+            "the row keeps its height: the fix is in the inspector"
         );
-        window.click("layer-problem-text-1-0", cx);
-        window.render_frame(cx);
-        assert_eq!(
-            window.find("layer-problem-step-1-0").label(),
-            Some(
-                "It was moved or deleted. Put it back, or remove this map and add the file again."
-            )
-        );
-        window.click("problem-remove-1-0", cx);
     })
     .expect("the window is open");
 
-    assert_eq!(fake.calls(), vec![Call::RemoveLayer(1, 0)]);
+    assert_eq!(fake.calls(), Vec::new());
 }
 
 #[gpui_kit::test]

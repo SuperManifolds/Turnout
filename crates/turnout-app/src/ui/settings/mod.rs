@@ -35,7 +35,7 @@ use crate::assets::Lucide;
 #[cfg(any(test, feature = "test-support"))]
 pub use backend::fake;
 pub use backend::{BoxFuture, SettingsBackend};
-pub use navigation::{CATEGORY_ID, NAVIGATION_WIDTH, navigation};
+pub use navigation::{CATEGORY_ID, NAVIGATION_WIDTH, SEARCH_ID, SEARCH_PLACEHOLDER, navigation};
 pub use view::{AppleRefresh, SaveState, SettingsPages, TYPING_PAUSE};
 
 gpui_kit::actions!(

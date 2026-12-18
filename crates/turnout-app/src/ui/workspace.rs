@@ -35,19 +35,19 @@ use gpui_kit::{
     Styled, Subscription, TestSupportExt, Window, div, px,
 };
 
-use super::{get_started, notices, rail, sources};
+use super::{get_started, notices, rail, sources, style};
 use crate::assets::Lucide;
 
 /// The panel's width when the window opens, and how far it can be dragged.
 pub const PANEL_WIDTH: f32 = 380.0;
 pub const PANEL_MIN_WIDTH: f32 = 320.0;
 pub const PANEL_MAX_WIDTH: f32 = 560.0;
-const PAGE_PADDING: f32 = 16.0;
-const PAGE_GAP: f32 = 24.0;
-const CRUMB_GAP: f32 = 8.0;
-const BADGE_PADDING_X: f32 = 6.0;
-const TAB_ICON_SIZE: f32 = 14.0;
-const TAB_ICON_PADDING: f32 = 8.0;
+const PAGE_PADDING: f32 = style::SPACE_XL;
+const PAGE_GAP: f32 = style::SPACE_2XL;
+const CRUMB_GAP: f32 = style::SPACE_MD;
+const BADGE_PADDING_X: f32 = style::SPACE_SM;
+const TAB_ICON_SIZE: f32 = style::ICON_SMALL;
+const TAB_ICON_PADDING: f32 = style::SPACE_MD;
 const BADGE_FILL: f32 = 0.16;
 const CUSTOMIZE_LABEL: &str = "Customize";
 const HIDE_PANEL: &str = "Hide the panel";
@@ -344,8 +344,8 @@ fn badge(text: String, colour: Hsla) -> AnyElement {
         .rounded_full()
         .bg(colour.opacity(BADGE_FILL))
         .text_color(colour)
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
+        .text_size(px(style::TEXT_OVERLINE))
+        .font_weight(FontWeight::SEMIBOLD)
         .child(text)
         .test_support()
         .into_any_element()
@@ -411,8 +411,8 @@ impl RenderOnce for PagePanel {
         v_flex()
             .id(PANEL_ID)
             .size_full()
-            .bg(theme.sidebar)
-            .text_color(theme.sidebar_foreground)
+            .bg(style::panel(cx))
+            .text_color(theme.foreground)
             .child(notices::AppBanner)
             .child(
                 v_flex()

@@ -2,8 +2,7 @@
 //! its fix, its opacity, and Zoom to, Move up, Move down and Remove. It sits
 //! outside the scrolling list, so it stays in view however long the list is.
 
-use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -17,12 +16,15 @@ use gpui_kit::{
 use super::super::backend::{Direction, LayerInfo, LayerKind, SourcesBackend, SourcesSnapshot};
 use super::super::copy;
 use super::super::model::{self, ProblemAction};
-use super::{SourcesEvent, SourcesPanel, layer_of};
+use super::{SourcesEvent, SourcesPanel, layer_of, problem_tone};
 use crate::assets::Lucide;
+use crate::ui::alert::Alert;
+use crate::ui::style::{self, ButtonRole};
 
-const PADDING: f32 = 12.0;
-const GAP: f32 = 8.0;
-const ICON_SIZE: f32 = 16.0;
+const PADDING: f32 = style::SPACE_LG;
+const GAP: f32 = style::SPACE_MD;
+/// Room for "100%" after the opacity slider.
+const PERCENT_WIDTH: f32 = style::SPACE_2XL + style::SPACE_LG;
 
 /// Element ids, used by the tests and the driver.
 pub const INSPECTOR_ID: &str = "inspector";
@@ -88,19 +90,18 @@ fn card(
     place: Place,
     cx: &App,
 ) -> AnyElement {
-    let theme = cx.theme();
     v_flex()
         .id(INSPECTOR_ID)
         .flex_none()
         .p(px(PADDING))
         .gap(px(GAP))
-        .bg(theme.background)
+        .bg(style::raised(cx))
         .border_t_1()
-        .border_color(theme.border)
+        .border_color(style::hairline(cx))
         .child(header(panel, layer, cx))
-        .children(problem(panel, sid, layer))
-        .child(opacity(layer.id, shown, slider))
-        .child(actions(panel, sid, layer, place))
+        .children(problem(panel, sid, layer, cx))
+        .child(opacity(layer.id, shown, slider, cx))
+        .child(actions(panel, sid, layer, place, cx))
         .into_any_element()
 }
 
@@ -110,8 +111,8 @@ fn header(panel: &Entity<SourcesPanel>, layer: &LayerInfo, cx: &App) -> impl Int
         .gap(px(GAP))
         .child(
             Icon::new(kind_icon(layer.kind))
-                .size(px(ICON_SIZE))
-                .text_color(cx.theme().muted_foreground),
+                .size(px(style::ICON))
+                .text_color(style::muted_text(cx)),
         )
         .child(
             div()
@@ -119,7 +120,8 @@ fn header(panel: &Entity<SourcesPanel>, layer: &LayerInfo, cx: &App) -> impl Int
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_size(px(style::TEXT_BODY))
                 .test_support()
                 .aria_label(SharedString::from(layer.name.clone()))
                 .child(layer.name.clone()),
@@ -130,17 +132,18 @@ fn header(panel: &Entity<SourcesPanel>, layer: &LayerInfo, cx: &App) -> impl Int
                 .child(model::kind_label(layer.kind)),
         )
         .child(
-            Button::new(INSPECTOR_CLOSE_ID)
-                .icon(IconName::Close)
-                .ghost()
-                .xsmall()
-                .tooltip(copy::CLOSE_INSPECTOR)
+            style::icon_button(INSPECTOR_CLOSE_ID, IconName::Close, copy::CLOSE_INSPECTOR)
                 .on_click(move |_, _, cx| close.update(cx, SourcesPanel::deselect)),
         )
 }
 
 /// The map's problem with the button that fixes it, when there is one.
-fn problem(panel: &Entity<SourcesPanel>, sid: u32, layer: &LayerInfo) -> Option<AnyElement> {
+fn problem(
+    panel: &Entity<SourcesPanel>,
+    sid: u32,
+    layer: &LayerInfo,
+    cx: &App,
+) -> Option<AnyElement> {
     let problem = layer.problem.as_ref()?;
     let note = model::problem_note(problem, layer.kind);
     let lid = layer.id;
@@ -152,36 +155,37 @@ fn problem(panel: &Entity<SourcesPanel>, sid: u32, layer: &LayerInfo) -> Option<
             ProblemAction::ZoomTo => copy::ZOOM_TO,
             ProblemAction::OpenSettings => copy::OPEN_SETTINGS,
         };
-        Button::new(INSPECTOR_FIX_ID)
-            .label(label)
-            .outline()
-            .xsmall()
-            .on_click(move |_, _, cx| {
+        style::button(INSPECTOR_FIX_ID, ButtonRole::Secondary, label, cx).on_click(
+            move |_, _, cx| {
                 panel.update(cx, |panel, cx| match action {
                     ProblemAction::Remove => panel.change(cx, |b| b.remove_layer(sid, lid)),
                     ProblemAction::ZoomTo => cx.emit(SourcesEvent::ZoomTo(bbox)),
                     ProblemAction::OpenSettings => cx.emit(SourcesEvent::OpenSettings),
                 });
-            })
+            },
+        )
     });
-    let alert = Alert::warning(INSPECTOR_PROBLEM_ID, note.next_step).title(note.text);
-    Some(
-        v_flex()
-            .gap(px(GAP))
-            .child(alert)
-            .children(fix.map(|fix| h_flex().child(fix)))
-            .into_any_element(),
-    )
+    let label = format!("{} {}", note.text, note.next_step);
+    let alert = Alert::new(INSPECTOR_PROBLEM_ID, problem_tone(problem), note.text)
+        .body(note.next_step)
+        .accessible_label(label);
+    let alert = match fix {
+        Some(fix) => alert.action(fix),
+        None => alert,
+    };
+    Some(alert.into_any_element())
 }
 
 fn opacity(
     lid: u32,
     shown: f32,
     slider: &Entity<gpui_kit::component::slider::SliderState>,
+    cx: &App,
 ) -> impl IntoElement {
     h_flex()
         .gap(px(GAP))
-        .text_xs()
+        .text_size(px(style::TEXT_SECONDARY))
+        .text_color(style::muted_text(cx))
         .child(copy::OPACITY)
         .child(
             div()
@@ -191,6 +195,10 @@ fn opacity(
         .child(
             div()
                 .id(SharedString::from(format!("{INSPECTOR_OPACITY_ID}-{lid}")))
+                .w(px(PERCENT_WIDTH))
+                .flex()
+                .justify_end()
+                .text_color(cx.theme().foreground)
                 .test_support()
                 .aria_label(SharedString::from(model::percent(shown)))
                 .child(model::percent(shown)),
@@ -202,20 +210,17 @@ fn actions(
     sid: u32,
     layer: &LayerInfo,
     place: Place,
+    cx: &App,
 ) -> impl IntoElement {
     let lid = layer.id;
     let bbox = layer.bbox;
     let zoom = panel.clone();
     let remove = panel.clone();
     h_flex()
-        .flex_wrap()
-        .gap(px(GAP / 2.))
+        .gap(px(style::SPACE_XS))
         .child(
-            Button::new(INSPECTOR_ZOOM_ID)
+            style::button(INSPECTOR_ZOOM_ID, ButtonRole::Ghost, copy::ZOOM_TO, cx)
                 .icon(Lucide::Scan)
-                .label(copy::ZOOM_TO)
-                .ghost()
-                .xsmall()
                 .on_click(move |_, _, cx| {
                     zoom.update(cx, |_, cx| cx.emit(SourcesEvent::ZoomTo(bbox)));
                 }),
@@ -236,17 +241,20 @@ fn actions(
             Direction::Down,
             place.last,
         ))
+        .child(div().flex_1())
         .child(
-            Button::new(INSPECTOR_REMOVE_ID)
-                .icon(Lucide::Trash)
-                .label(copy::REMOVE_LAYER)
-                .ghost()
-                .xsmall()
-                .on_click(move |_, _, cx| {
-                    remove.update(cx, |panel, cx| {
-                        panel.change(cx, |b| b.remove_layer(sid, lid));
-                    });
-                }),
+            style::button(
+                INSPECTOR_REMOVE_ID,
+                ButtonRole::Destructive,
+                copy::REMOVE_LAYER,
+                cx,
+            )
+            .icon(Lucide::Trash)
+            .on_click(move |_, _, cx| {
+                remove.update(cx, |panel, cx| {
+                    panel.change(cx, |b| b.remove_layer(sid, lid));
+                });
+            }),
         )
 }
 
@@ -263,11 +271,7 @@ fn move_button(
         Direction::Down => (IconName::ArrowDown, copy::MOVE_DOWN),
     };
     let panel = panel.clone();
-    Button::new(id)
-        .icon(icon)
-        .label(label)
-        .ghost()
-        .xsmall()
+    style::icon_button(id, icon, label)
         .disabled(at_end)
         .on_click(move |_, _, cx| {
             panel.update(cx, |panel, cx| {

@@ -1,5 +1,5 @@
-//! The settings window's list of pages: a fixed icon column, left-aligned
-//! names, and a light accent fill on the page on show. The app's settings
+//! The settings window's list of pages: a search field, a fixed icon column,
+//! left-aligned names, and a light accent fill on the page on show. The app's settings
 //! window and the settings example both draw it.
 
 use std::rc::Rc;
@@ -18,15 +18,33 @@ use crate::ui::style;
 pub const NAVIGATION_WIDTH: f32 = 220.0;
 /// Element id of each page's entry, with its index in [`SettingsCategory::ALL`].
 pub const CATEGORY_ID: &str = "settings-category";
+/// Element id of the search field.
+pub const SEARCH_ID: &str = "settings-search";
+/// The search field's hint.
+pub const SEARCH_PLACEHOLDER: &str = "Search settings";
+const NOTHING_FOUND: &str = "No settings match.";
 
-/// The list of pages, with `selected` marked. `on_select` hears the page
-/// picked.
-pub fn navigation<F: Fn(SettingsCategory, &mut Window, &mut App) + 'static>(
+/// The list of pages under `search` (the window's search field), with
+/// `selected` marked. Only the pages `query` finds are listed. `on_select`
+/// hears the page picked.
+pub fn navigation<S: IntoElement, F: Fn(SettingsCategory, &mut Window, &mut App) + 'static>(
     selected: SettingsCategory,
+    search: S,
+    query: &str,
     on_select: F,
     cx: &App,
-) -> impl IntoElement + use<F> {
+) -> impl IntoElement + use<S, F> {
     let on_select = Rc::new(on_select);
+    let found: Vec<(usize, SettingsCategory)> = SettingsCategory::ALL
+        .into_iter()
+        .enumerate()
+        .filter(|(_, category)| category.matches(query))
+        .collect();
+    let nothing = found.is_empty().then(|| {
+        style::secondary(NOTHING_FOUND, cx)
+            .px(px(style::SPACE_MD))
+            .py(px(style::SPACE_SM))
+    });
     v_flex()
         .id("settings-navigation")
         .w(px(NAVIGATION_WIDTH))
@@ -37,16 +55,13 @@ pub fn navigation<F: Fn(SettingsCategory, &mut Window, &mut App) + 'static>(
         .bg(style::panel(cx))
         .border_r_1()
         .border_color(style::hairline(cx))
-        .children(
-            SettingsCategory::ALL
-                .iter()
-                .enumerate()
-                .map(|(index, &category)| {
-                    let on_select = Rc::clone(&on_select);
-                    entry(index, category, category == selected, cx)
-                        .on_click(move |_, window, cx| on_select(category, window, cx))
-                }),
-        )
+        .child(div().pb(px(style::SPACE_SM)).child(search))
+        .children(found.into_iter().map(|(index, category)| {
+            let on_select = Rc::clone(&on_select);
+            entry(index, category, category == selected, cx)
+                .on_click(move |_, window, cx| on_select(category, window, cx))
+        }))
+        .children(nothing)
 }
 
 fn entry(index: usize, category: SettingsCategory, selected: bool, cx: &App) -> Button {
