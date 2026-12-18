@@ -150,17 +150,15 @@ impl Harness<'_> {
 #[gpui::test]
 fn a_fixed_viewport_draws_the_expected_tiles(cx: &mut TestAppContext) {
     let mut h = open(cx, centre_view(2.0), keyed_base()).with_orm();
-    // 512 px around the world centre at zoom 2: the world is 2048 px wide, so
-    // the view spans 768..1280 px, which is ORM (512 px) tiles 1..=2 at level 2
-    // and base (256 px) tiles 3..=4 at level 3.
-    let orm: BTreeSet<_> = [(2, 1, 1), (2, 2, 1), (2, 1, 2), (2, 2, 2)].into();
-    let base: BTreeSet<_> = [(3, 3, 3), (3, 4, 3), (3, 3, 4), (3, 4, 4)].into();
-    assert_eq!(h.painted(LayerKey::Orm), orm);
-    assert_eq!(h.painted(LayerKey::Base), base);
+    // At 2x both layers use level 3: the 512 px viewport spans two
+    // 256 logical px tiles across and down, centred on (4, 4).
+    let tiles: BTreeSet<_> = [(3, 3, 3), (3, 4, 3), (3, 3, 4), (3, 4, 4)].into();
+    assert_eq!(h.painted(LayerKey::Orm), tiles);
+    assert_eq!(h.painted(LayerKey::Base), tiles);
 
     let urls: BTreeSet<String> = h.tiles.requests().into_iter().map(|r| r.url).collect();
     // ORM tiles are always `@1x`, whatever the window's scale; y comes before x.
-    let orm_url = "http://127.0.0.1:17854/orm/2/1/2@1x.png?tracks=usage".to_owned();
+    let orm_url = "http://127.0.0.1:17854/orm/3/3/4@1x.png?tracks=usage".to_owned();
     assert!(urls.contains(&orm_url), "{urls:?}");
     assert!(
         urls.iter()
@@ -187,7 +185,7 @@ fn a_map_source_is_drawn_inside_its_bounds_only(cx: &mut TestAppContext) {
     };
     h.map.update(h.cx, |map, cx| map.set_groups(&[group], cx));
     h.cx.run_until_parked();
-    let drawn: BTreeSet<_> = [(3, 4, 3)].into();
+    let drawn: BTreeSet<_> = [(4, 8, 6), (4, 8, 7), (4, 9, 6), (4, 9, 7)].into();
     assert_eq!(h.painted(LayerKey::Group(1)), drawn);
 }
 
@@ -208,9 +206,8 @@ fn a_resize_is_drawn_at_the_new_size_in_the_same_render(cx: &mut TestAppContext)
             height: 256.0
         }
     );
-    // The view spans 832..1216 x 896..1152 px of the 2048 px world: ORM
-    // tiles 1..=2 across and only row 1 and 2's edge down.
-    let orm: BTreeSet<_> = [(2, 1, 1), (2, 2, 1), (2, 1, 2), (2, 2, 2)].into();
+    // Both dimensions still cross the centre of the level 3 grid.
+    let orm: BTreeSet<_> = [(3, 3, 3), (3, 4, 3), (3, 3, 4), (3, 4, 4)].into();
     assert_eq!(h.painted(LayerKey::Orm), orm);
 }
 
@@ -221,12 +218,12 @@ fn the_rendered_base_map_is_fetched_from_the_orm_server(cx: &mut TestAppContext)
         port: ORM_PORT,
     };
     let mut h = open(cx, centre_view(2.0), base);
-    // The rail overlay's 512 px grid: tiles 1..=2 at level 2.
-    let tiles: BTreeSet<_> = [(2, 1, 1), (2, 2, 1), (2, 1, 2), (2, 2, 2)].into();
+    // The rail overlay's high-density grid: tiles 3..=4 at level 3.
+    let tiles: BTreeSet<_> = [(3, 3, 3), (3, 4, 3), (3, 3, 4), (3, 4, 4)].into();
     assert_eq!(h.painted(LayerKey::Base), tiles);
     let urls: BTreeSet<String> = h.tiles.requests().into_iter().map(|r| r.url).collect();
     assert!(
-        urls.contains("http://127.0.0.1:17854/basemap/light/2/1/2.png"),
+        urls.contains("http://127.0.0.1:17854/basemap/light/3/3/4.png"),
         "{urls:?}"
     );
 }
@@ -364,9 +361,9 @@ fn two_sources_and_rail_cover_both_reference_views(cx: &mut TestAppContext) {
     let mut h = open(cx, centre_view(12.0), keyed_base()).with_orm();
     h.map
         .update(h.cx, |map, cx| map.set_groups(&[source(1), source(2)], cx));
-    for (width, height, scale, rung, z) in [
-        (1512.0, 982.0, 2.0, Rung::L2, 12),
-        (2560.0, 1440.0, 1.0, Rung::Parent, 11),
+    for (width, height, scale, rung, orm, raster) in [
+        (1512.0, 982.0, 2.0, Rung::L1, (13, 3, 2), (3, 2)),
+        (2560.0, 1440.0, 1.0, Rung::L2, (12, 3, 2), (5, 3)),
     ] {
         h.cx.simulate_scale_factor_change(scale);
         h.cx.simulate_resize(size(px(width), px(height)));
@@ -376,17 +373,17 @@ fn two_sources_and_rail_cover_both_reference_views(cx: &mut TestAppContext) {
             assert!(map.decoded_bytes() <= DECODED_BUDGET);
             assert_eq!(map.backlog, Vec::<TileKey>::new());
         });
-        // Both covers straddle the world centre: four by two 512 px tiles,
-        // six by four 256 px tiles. The larger view scales them by two.
+        // Both covers straddle the world centre. The rail tiles draw at
+        // 256 logical px on Retina, 512 logical px on a 1x display.
         let expected = |level: u8, cols, rows| {
             let mid = 1u32 << (level - 1);
             (mid - rows..mid + rows)
                 .flat_map(|y| (mid - cols..mid + cols).map(move |x| (level, x, y)))
                 .collect::<BTreeSet<_>>()
         };
-        assert_eq!(h.painted(LayerKey::Orm), expected(z, 2, 1));
+        assert_eq!(h.painted(LayerKey::Orm), expected(orm.0, orm.1, orm.2));
         for key in [LayerKey::Base, LayerKey::Group(1), LayerKey::Group(2)] {
-            assert_eq!(h.painted(key), expected(z + 1, 3, 2));
+            assert_eq!(h.painted(key), expected(13, raster.0, raster.1));
         }
     }
 }

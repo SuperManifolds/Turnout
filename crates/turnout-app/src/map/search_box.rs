@@ -6,27 +6,20 @@ use std::sync::Arc;
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, div, px, rgba,
+    Window, div, px,
 };
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use turnout_core::web_mercator::{LngLat, LngLatBounds};
 
 use super::search::{CREDIT, Geocoder, Place, Query, SearchError, parse_query};
+use crate::ui::style;
 
 pub const PLACEHOLDER: &str = "Search a place or paste an openrailwaymap link";
 const SEARCHING: &str = "Searching…";
 const UNREACHABLE: &str = "Couldn't reach the place search. Check your internet connection.";
 const TRY_AGAIN: &str = "Try again";
 const WIDTH: f32 = 340.0;
-const PANEL_BG: u32 = 0xffff_fff0;
-const PANEL_TEXT: u32 = 0x2020_20ff;
-const MUTED_TEXT: u32 = 0x6060_60ff;
-const HOVER_BG: u32 = 0x0000_0010;
-const TEXT_SIZE: f32 = 12.0;
-const SMALL_TEXT_SIZE: f32 = 11.0;
-const ROW_PADDING: f32 = 6.0;
-const GAP: f32 = 4.0;
-const RADIUS: f32 = 6.0;
 
 /// Where the map should go.
 #[derive(Debug, Clone, PartialEq)]
@@ -128,7 +121,7 @@ impl SearchBox {
     }
 
     fn status_line(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let line = |text: SharedString| panel_row().text_color(rgba(MUTED_TEXT)).child(text);
+        let line = |text: SharedString| panel_row().text_color(style::muted_text(cx)).child(text);
         match &self.status {
             Status::Idle => None,
             Status::Searching => Some(line(SEARCHING.into()).into_any_element()),
@@ -140,13 +133,13 @@ impl SearchBox {
                 Some(
                     panel_row()
                         .flex()
-                        .gap(px(GAP))
-                        .text_color(rgba(MUTED_TEXT))
+                        .gap(px(style::SPACE_XS))
+                        .text_color(style::muted_text(cx))
                         .child(UNREACHABLE)
                         .child(
                             div()
                                 .id("search-retry")
-                                .text_color(rgba(PANEL_TEXT))
+                                .text_color(cx.theme().popover_foreground)
                                 .underline()
                                 .cursor_pointer()
                                 .child(TRY_AGAIN)
@@ -170,17 +163,18 @@ fn go_to(place: &Place, cx: &mut Context<SearchBox>) {
 }
 
 fn panel_row() -> gpui::Div {
-    div().px(px(ROW_PADDING)).py(px(ROW_PADDING / 2.0))
+    div().px(px(style::SPACE_SM)).py(px(style::SPACE_SM / 2.0))
 }
 
 fn results(places: &[Place], cx: &mut Context<SearchBox>) -> gpui::AnyElement {
+    let hover = style::selected_fill(cx);
     let rows = places.iter().enumerate().map(|(i, place)| {
         let place_for_click = place.clone();
         panel_row()
             .id(("search-result", i))
-            .text_color(rgba(PANEL_TEXT))
+            .text_color(cx.theme().popover_foreground)
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(HOVER_BG)))
+            .hover(move |s| s.bg(hover))
             .child(SharedString::from(place.name.clone()))
             .on_mouse_down(
                 MouseButton::Left,
@@ -193,8 +187,8 @@ fn results(places: &[Place], cx: &mut Context<SearchBox>) -> gpui::AnyElement {
         .children(rows)
         .child(
             panel_row()
-                .text_size(px(SMALL_TEXT_SIZE))
-                .text_color(rgba(MUTED_TEXT))
+                .text_size(px(style::TEXT_OVERLINE))
+                .text_color(style::muted_text(cx))
                 .child(CREDIT),
         )
         .into_any_element()
@@ -209,12 +203,24 @@ impl Render for SearchBox {
             .w(px(WIDTH))
             .flex()
             .flex_col()
-            .gap(px(GAP))
-            .text_size(px(TEXT_SIZE))
-            .child(Input::new(&self.input))
-            .children(
-                status.map(|status| div().bg(rgba(PANEL_BG)).rounded(px(RADIUS)).child(status)),
+            .gap(px(style::SPACE_XS))
+            .text_size(px(style::TEXT_SECONDARY))
+            .child(
+                Input::new(&self.input)
+                    .bg(style::raised(cx))
+                    .border_color(style::hairline(cx))
+                    .rounded(px(style::RADIUS_CONTROL))
+                    .shadow_md(),
             )
+            .children(status.map(|status| {
+                div()
+                    .bg(style::raised(cx))
+                    .rounded(px(style::RADIUS_CONTROL))
+                    .border_1()
+                    .border_color(style::hairline(cx))
+                    .shadow_md()
+                    .child(status)
+            }))
     }
 }
 

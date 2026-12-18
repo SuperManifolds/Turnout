@@ -5,10 +5,8 @@ use gpui::SharedString;
 use turnout_core::tile_budget::LayerDemand;
 use turnout_core::tile_cover::{TileGrid, TileId};
 
-/// Logical size of an ORM tile: the server renders 512 px tiles at `@1x`. The
-/// map never asks for `@2x` ones: the server would need a second renderer for
-/// them (about 120 MB), and at the decoded budget every reference screen draws
-/// standard tiles anyway.
+/// ORM and the rendered base serve 512 px tiles. At high density the map
+/// can draw the next native level at 256 logical px without another renderer.
 pub const ORM_TILE_SIZE: f64 = 512.0;
 /// Logical size of map source and base map tiles.
 pub const RASTER_TILE_SIZE: f64 = 256.0;
@@ -173,9 +171,9 @@ impl Layer {
     pub fn demand(&self) -> LayerDemand {
         LayerDemand {
             grid: self.grid,
-            sharp_px: self.sharp_px.unwrap_or(self.standard_px),
+            sharp_px: self.sharp_px,
             standard_px: self.standard_px,
-            hidpi_capable: self.sharp_px.is_some(),
+            priority: matches!(self.key, LayerKey::Base | LayerKey::Orm),
         }
     }
 
@@ -386,23 +384,20 @@ mod tests {
         let camera = DEFAULT_VIEW.camera();
         for base in bases {
             let base = base.layer().expect("base map");
-            let demands = [base.demand(), group.demand(), group.demand(), orm.demand()];
-            // With the rendered base no layer serves sharp tiles, so L0
-            // already draws standard tiles on a high-DPI screen.
-            let retina = if base.sharp_px.is_some() {
-                Rung::L2
-            } else {
-                Rung::L0
-            };
-            for (width, height, scale, expected) in [
-                (1512.0, 982.0, 2.0, retina),
-                (1920.0, 1080.0, 1.0, Rung::Parent),
-                (2560.0, 1440.0, 1.0, Rung::Parent),
+            let single = [base.demand(), group.demand(), orm.demand()];
+            let double = [base.demand(), group.demand(), group.demand(), orm.demand()];
+            for (width, height, scale, one, two) in [
+                (1512.0, 982.0, 2.0, Rung::L0, Rung::L1),
+                (1920.0, 1080.0, 1.0, Rung::L2, Rung::L2),
+                (2560.0, 1440.0, 1.0, Rung::L2, Rung::L2),
+                (3008.0, 1692.0, 2.0, Rung::L2, Rung::ParentSources),
             ] {
                 let vp = Viewport { width, height };
-                let rung = choose_rung(&camera, vp, scale, &demands);
-                assert_eq!(rung, expected);
-                assert!(rung.visible_bytes(&camera, vp, scale, &demands) <= VISIBLE_BUDGET);
+                for (demands, expected) in [(&single[..], one), (&double[..], two)] {
+                    let rung = choose_rung(&camera, vp, scale, demands);
+                    assert_eq!(rung, expected);
+                    assert!(rung.visible_bytes(&camera, vp, demands) <= VISIBLE_BUDGET);
+                }
             }
         }
     }

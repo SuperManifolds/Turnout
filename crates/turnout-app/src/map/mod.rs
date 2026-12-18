@@ -33,7 +33,7 @@ use gpui::{
 };
 use turnout_core::map_camera::{Camera, CameraAnimation, Viewport};
 use turnout_core::tile_budget::{
-    MAX_ANCESTOR_DEPTH, Rung, VISIBLE_BUDGET, choose_rung, decoded_budget,
+    MAX_ANCESTOR_DEPTH, Rung, Sampling, VISIBLE_BUDGET, choose_rung, decoded_budget,
 };
 use turnout_core::tile_cover::{TileId, cover};
 use turnout_core::tile_plan::{bleed, plan};
@@ -54,7 +54,7 @@ pub const IDLE_DELAY: Duration = Duration::from_millis(500);
 const FLY_DURATION: Duration = Duration::from_millis(400);
 /// Space kept around fitted bounds, in logical pixels.
 const FIT_PADDING: f64 = 40.0;
-/// Images up to this width share atlas pages and need the half-texel bleed.
+/// Images up to this width share atlas pages and need a sampling margin.
 const PACKED_MAX_PX: u32 = 512;
 /// Zoom used for a search result without bounds.
 const PLACE_ZOOM: f64 = 14.0;
@@ -411,18 +411,20 @@ impl TileMap {
     fn plan_frame(&self, vp: Viewport, layers: &[Layer]) -> FramePlan {
         let demands: Vec<_> = layers.iter().map(Layer::demand).collect();
         let rung = choose_rung(&self.camera, vp, self.scale, &demands);
-        let policy = rung.level_policy(self.scale);
-        let sharp = rung.sharp_layers(self.scale, &demands);
+        let policy = rung.level_policy();
         let mut visible_bytes = 0;
 
         let mut paints = Vec::with_capacity(layers.len());
         let mut painted = Vec::new();
         let mut wanted = HashSet::new();
         let mut backlog = Vec::new();
-        for ((layer, demand), sharp) in layers.iter().zip(demands).zip(sharp) {
-            let ratio = if sharp { 2 } else { 1 };
-            let tile_bytes = demand.tile_bytes(sharp);
-            let mut cells = cover(&self.camera, vp, &rung.grid(layer.grid), policy);
+        for (layer, demand) in layers.iter().zip(demands) {
+            let Sampling {
+                grid,
+                ratio,
+                tile_bytes,
+            } = rung.sampling(demand);
+            let mut cells = cover(&self.camera, vp, &grid, policy);
             if rung == Rung::L4 {
                 cells.truncate(VISIBLE_BUDGET / layers.len() / tile_bytes);
             }
@@ -446,7 +448,7 @@ impl TileMap {
                     painted.push(key);
                     let width = u32::try_from(image.size(0).width.0).unwrap_or(0);
                     let image_rect = if width <= PACKED_MAX_PX {
-                        bleed(op, width)
+                        bleed(op, width, self.scale)
                     } else {
                         op.image
                     };

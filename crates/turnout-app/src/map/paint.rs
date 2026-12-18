@@ -6,9 +6,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, BorderStyle, Bounds, Context, Corners, DispatchPhase, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
-    RenderImage, SharedString, Styled, Window, canvas, div, outline, px, rgba,
+    App, BorderStyle, Bounds, ContentMask, Context, Corners, DispatchPhase, Hsla,
+    InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
+    Pixels, Render, RenderImage, SharedString, Styled, Window, canvas, div, outline, px, rgba,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
@@ -26,9 +26,6 @@ const LIGHT_BACKGROUND: u32 = 0xf2ef_e9ff;
 const DARK_BACKGROUND: u32 = 0x1e1f_22ff;
 const LIGHT_GRID: u32 = 0x0000_0018;
 const DARK_GRID: u32 = 0xffff_ff18;
-/// The map's controls and labels use the app theme's raised surface; the
-/// attribution lets a little of the map show through.
-const ATTRIBUTION_OPACITY: f32 = 0.85;
 const ATTRIBUTION_TEXT_SIZE: f32 = 10.0;
 const EDGE_GAP: f32 = 10.0;
 const ATTRIBUTION_PADDING: f32 = 4.0;
@@ -166,16 +163,32 @@ fn layer_canvas(frame: Frame, index: usize, opacity: f32) -> impl IntoElement {
                     .borrow_mut()
                     .get_mut(index)
                     .map_or_default(std::mem::take);
+                let scale = window.scale_factor();
+                let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+                let snapped = |rect| {
+                    let b = to_bounds(rect, bounds.origin);
+                    Bounds::from_corners(b.origin.map(snap), b.bottom_right().map(snap))
+                };
                 for sprite in ops {
-                    // A failed paint leaves the cell empty for this frame only.
-                    let _ = window.paint_image(
-                        to_bounds(sprite.clip, bounds.origin),
-                        to_bounds(sprite.image, bounds.origin),
-                        Corners::default(),
-                        sprite.tile,
-                        0,
-                        false,
-                    );
+                    // paint_image rounds a source crop to whole atlas texels.
+                    // Clip the full image with a device-aligned mask instead.
+                    let image = snapped(sprite.image);
+                    let mask = (sprite.clip != sprite.image).then(|| ContentMask {
+                        // GPUI rounds masks outward. Give it the centres of
+                        // the first and last pixels, even at fractional scales.
+                        bounds: snapped(sprite.clip).inset(px(0.5 / scale)),
+                    });
+                    window.with_content_mask(mask, |window| {
+                        // A failed paint leaves the cell empty for this frame only.
+                        let _ = window.paint_image(
+                            image,
+                            image,
+                            Corners::default(),
+                            sprite.tile,
+                            0,
+                            false,
+                        );
+                    });
                 }
             },
         )
@@ -299,7 +312,10 @@ fn attribution_label(text: SharedString, cx: &App) -> impl IntoElement {
         .occlude()
         .px(px(ATTRIBUTION_PADDING))
         .rounded_tl(px(style::RADIUS_CONTROL))
-        .bg(style::raised(cx).opacity(ATTRIBUTION_OPACITY))
+        .border_1()
+        .border_color(style::hairline(cx))
+        .bg(style::raised(cx))
+        .shadow_md()
         .text_size(px(ATTRIBUTION_TEXT_SIZE))
         .text_color(style::muted_text(cx))
         .child(text)
