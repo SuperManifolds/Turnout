@@ -5,7 +5,8 @@
 //! same copy-and-paste flow the tutorial uses for tile-source URLs. It also
 //! opens the Steam Workshop page of the companion styling mod.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 /// NIMBY Rails' Steam application id (Weird and Wry).
 const NIMBY_APPID: &str = "1134710";
@@ -81,16 +82,40 @@ fn nimby_installed() -> bool {
 /// Launch Options at it; Steam can't reliably parse an inline `&`.
 fn launch_options(exe: &str) -> Option<String> {
     if cfg!(target_os = "windows") {
-        // `cmd /c start "" "<exe>" & start "" %COMMAND%` launches Turnout and
-        // then the game, both from the normal Play button.
-        Some(format!(
-            "cmd /c start \"\" \"{exe}\" & start \"\" %COMMAND%"
-        ))
+        Some(windows_launch_options(exe))
     } else if cfg!(target_os = "linux") {
-        write_linux_wrapper(exe).map(|script| format!("\"{}\" %command%", script.display()))
+        write_linux_wrapper(exe).map(|script| linux_launch_options(&script))
     } else {
         None // macOS: NIMBY Rails has no native build here.
     }
+}
+
+/// `cmd /c start "" "<exe>" & start "" %COMMAND%` launches Turnout and then the
+/// game, both from the normal Play button.
+fn windows_launch_options(exe: &str) -> String {
+    format!("cmd /c start \"\" \"{exe}\" & start \"\" %COMMAND%")
+}
+
+/// Steam runs the wrapper script with the game command as its arguments.
+fn linux_launch_options(script: &Path) -> String {
+    format!("\"{}\" %command%", script.display())
+}
+
+/// The wrapper script: start Turnout detached, then exec the game command.
+#[cfg(any(target_os = "linux", test))]
+fn linux_wrapper(exe: &str) -> String {
+    format!("#!/bin/sh\n\"{exe}\" &\nexec \"$@\"\n")
+}
+
+/// The program Steam should start. Run from an `AppImage`, `current_exe()` is a
+/// temporary mount that is gone once Turnout quits, so the `AppImage` file the
+/// runtime names in `$APPIMAGE` is used instead.
+fn launcher_path(current_exe: Option<PathBuf>, appimage: Option<OsString>) -> Option<String> {
+    appimage
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or(current_exe)
+        .and_then(|path| path.to_str().map(str::to_owned))
 }
 
 /// Write (or refresh) the Linux launch wrapper: start Turnout detached, then
@@ -101,7 +126,7 @@ fn write_linux_wrapper(exe: &str) -> Option<PathBuf> {
     let dir = dirs_next::config_dir()?.join("io.sorlie.turnout");
     std::fs::create_dir_all(&dir).ok()?;
     let script = dir.join("launch-nimby.sh");
-    std::fs::write(&script, format!("#!/bin/sh\n\"{exe}\" &\nexec \"$@\"\n")).ok()?;
+    std::fs::write(&script, linux_wrapper(exe)).ok()?;
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).ok()?;
     Some(script)
 }
@@ -121,10 +146,9 @@ pub fn nimby_launch_setup() -> NimbyLaunchSetup {
     } else {
         "macos"
     };
-    let launch_options = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(str::to_owned))
-        .and_then(|exe| launch_options(&exe));
+    let appimage = std::env::var_os("APPIMAGE").filter(|_| cfg!(target_os = "linux"));
+    let launch_options =
+        launcher_path(std::env::current_exe().ok(), appimage).and_then(|exe| launch_options(&exe));
     NimbyLaunchSetup {
         os,
         launch_options,
@@ -138,7 +162,12 @@ mod tests {
 
     use turnout_core::orm_levels::LEVEL_LAYERS;
 
-    use super::library_paths;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        launcher_path, library_paths, linux_launch_options, linux_wrapper, windows_launch_options,
+    };
 
     #[test]
     fn mod_source_layers_match_level_layers() {
@@ -180,5 +209,50 @@ mod tests {
         let paths = library_paths(vdf);
         assert_eq!(paths.len(), 2);
         assert!(paths.iter().any(|p| p.ends_with("SteamLibrary")));
+    }
+
+    // The strings below are the ones v0.8.0 hands out for the same paths: a
+    // change here breaks the launch options users already pasted into Steam.
+    #[test]
+    fn windows_launch_options_match_v0_8_0() {
+        assert_eq!(
+            windows_launch_options(r"C:\Program Files\Turnout\turnout-tauri.exe"),
+            r#"cmd /c start "" "C:\Program Files\Turnout\turnout-tauri.exe" & start "" %COMMAND%"#
+        );
+    }
+
+    #[test]
+    fn linux_launch_options_match_v0_8_0() {
+        let script = Path::new("/home/jameson/.config/io.sorlie.turnout/launch-nimby.sh");
+        assert_eq!(
+            linux_launch_options(script),
+            r#""/home/jameson/.config/io.sorlie.turnout/launch-nimby.sh" %command%"#
+        );
+        assert_eq!(
+            linux_wrapper("/usr/bin/turnout-tauri"),
+            "#!/bin/sh\n\"/usr/bin/turnout-tauri\" &\nexec \"$@\"\n"
+        );
+    }
+
+    #[test]
+    fn an_appimage_launches_from_its_file_not_its_mount() {
+        let mount = Some(PathBuf::from(
+            "/tmp/.mount_TurnoutXk3F/usr/bin/turnout-tauri",
+        ));
+        let appimage = Some(OsString::from(
+            "/home/jameson/Applications/Turnout.AppImage",
+        ));
+        assert_eq!(
+            launcher_path(mount.clone(), appimage).as_deref(),
+            Some("/home/jameson/Applications/Turnout.AppImage")
+        );
+        assert_eq!(
+            launcher_path(mount.clone(), Some(OsString::new())).as_deref(),
+            Some("/tmp/.mount_TurnoutXk3F/usr/bin/turnout-tauri")
+        );
+        assert_eq!(
+            launcher_path(Some(PathBuf::from("/usr/bin/turnout-tauri")), None).as_deref(),
+            Some("/usr/bin/turnout-tauri")
+        );
     }
 }

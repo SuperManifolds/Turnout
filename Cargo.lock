@@ -11645,7 +11645,10 @@ version = "1.0.0-rc.1"
 dependencies = [
  "gpui",
  "gpui-kit",
+ "image",
  "semver",
+ "sentry",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

@@ -1,9 +1,44 @@
-//! The settings pages. The settings window lists [`SettingsCategory::ALL`] in its
-//! navigation and shows [`SettingsPage`] for the selected one. P5e fills the
-//! pages; P6b owns the Updates page.
+//! The settings pages (ux-onboarding 2.6).
+//!
+//! The settings window lists [`SettingsCategory::ALL`] in its navigation and
+//! shows a [`SettingsPages`] view, switched with
+//! [`SettingsPages::set_category`]. Everything the pages read or change goes
+//! through [`SettingsBackend`]. Each change is saved as it is made; typed
+//! fields after a pause in typing.
+//!
+//! The Updates page shows the updater's own section, which the shell hands
+//! over with [`SettingsPages::set_updates_section`].
+//!
+//! [`RestartTurnout`] is dispatched for the app shell to handle: restart so a
+//! new graphics card takes effect.
+//!
+//! Until the backend facade implements [`SettingsBackend`], the settings window
+//! shows [`SettingsPage`]: each page's title, and the help page.
+
+mod backend;
+pub mod launch;
+pub(crate) mod layout;
+pub mod model;
+mod pages;
+#[cfg(all(test, feature = "test-support"))]
+mod ui_tests;
+mod view;
 
 use gpui_kit::component::IconName;
 use gpui_kit::{AnyElement, App, IntoElement, RenderOnce, Window};
+
+#[cfg(any(test, feature = "test-support"))]
+pub use backend::fake;
+pub use backend::{BoxFuture, SettingsBackend};
+pub use view::{AppleRefresh, SaveState, SettingsPages, TYPING_PAUSE};
+
+gpui_kit::actions!(
+    turnout_settings,
+    [
+        /// Restart Turnout, so a setting read at startup takes effect.
+        RestartTurnout,
+    ]
+);
 
 /// One page of the settings window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,6 +68,7 @@ impl SettingsCategory {
     ];
 
     /// The page's name in the navigation.
+    #[must_use]
     pub fn title(self) -> &'static str {
         match self {
             Self::General => "General",
@@ -47,6 +83,7 @@ impl SettingsCategory {
     }
 
     /// One line under the page title saying what the page is for.
+    #[must_use]
     pub fn description(self) -> &'static str {
         match self {
             Self::General => "How Turnout looks.",
@@ -61,6 +98,7 @@ impl SettingsCategory {
     }
 
     /// The page's icon in the navigation.
+    #[must_use]
     pub fn icon(self) -> IconName {
         match self {
             Self::General => IconName::Palette,
@@ -75,7 +113,8 @@ impl SettingsCategory {
     }
 }
 
-/// The body of one settings page.
+/// A settings page without the backend: its title and purpose, or the help
+/// page. The settings window shows it until it holds a [`SettingsPages`].
 #[derive(IntoElement)]
 pub struct SettingsPage(pub SettingsCategory);
 
@@ -83,7 +122,7 @@ impl RenderOnce for SettingsPage {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let category = self.0;
         let body: AnyElement = match category {
-            SettingsCategory::Help => super::help::HelpPage.into_any_element(),
+            SettingsCategory::Help => super::help::HelpPage::new().into_any_element(),
             _ => super::section(category.title(), category.description(), cx).into_any_element(),
         };
         body

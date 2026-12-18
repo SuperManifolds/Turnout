@@ -10,7 +10,6 @@ mod lifecycle;
 mod menu;
 mod theme;
 mod tray;
-mod ui;
 mod window;
 // P5b adds `mod map;` (the map widget) here.
 // Built for its tests until the shell starts the updater (integration step).
@@ -22,6 +21,7 @@ mod testing;
 use std::rc::Rc;
 
 use gpui_kit::{App, QuitMode};
+use turnout_app::ui;
 
 use crate::backend::{Backend, CrashReporting};
 use crate::instance::{Claim, Listener};
