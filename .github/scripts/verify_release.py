@@ -5,7 +5,7 @@ Fails unless:
 - the manifest has exactly the 15 platform keys in release_manifest.py, or
   exactly the --only subset of them (staged publishing, RELEASING.md);
 - every URL names its key's asset, pinned to the tag (or --base-url);
-- every asset is in the dist directory;
+- every asset is in the dist directory, with the right CPU for app bundles and AppImages;
 - every signature verifies against the updater public key (minisign); and
 - every signature's trusted comment ends in `version:<manifest version>`.
 
@@ -19,10 +19,12 @@ import json
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 from datetime import datetime
 from pathlib import Path
 
+from marker_grep import read_app_executable
 from release_manifest import DEFAULT_REPO, PLATFORM_ASSETS, asset_url, release_base_url, selected_assets
 
 SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
@@ -62,6 +64,22 @@ def minisign_verifies(asset: Path, signature_box: str, pub: str) -> str | None:
     return (result.stderr or result.stdout).strip()
 
 
+# Turnout ships thin Mach-O binaries and little-endian ELF64 AppImage runtimes.
+MACH_CPU = {"x86_64": 0x01000007, "aarch64": 0x0100000C}
+ELF_MACHINE = {"x86_64": 62, "aarch64": 183}
+
+
+def matches_architecture(asset: Path, arch: str) -> bool:
+    if asset.name.endswith(".app.tar.gz"):
+        head = read_app_executable(asset, 8)
+        return head == b"\xcf\xfa\xed\xfe" + MACH_CPU[arch].to_bytes(4, "little")
+    if asset.name.endswith(".AppImage"):
+        with asset.open("rb") as image:
+            head = image.read(20)
+        return head.startswith(b"\x7fELF\x02\x01") and head[18:20] == ELF_MACHINE[arch].to_bytes(2, "little")
+    return True
+
+
 def check_entry(key: str, entry: dict, version: str, base_url: str, dist: Path, pub: str) -> list[str]:
     asset_name = PLATFORM_ASSETS[key]
     errors = []
@@ -79,7 +97,12 @@ def check_entry(key: str, entry: dict, version: str, base_url: str, dist: Path, 
         errors.append(f"{key}: signature is not bound to version {version}: {comment!r}")
     complaint = minisign_verifies(asset, signature_box, pub)
     if complaint is not None:
-        errors.append(f"{key}: signature does not verify for {asset_name}: {complaint}")
+        return [*errors, f"{key}: signature does not verify for {asset_name}: {complaint}"]
+    try:
+        if not matches_architecture(asset, key.split("-")[1]):
+            errors.append(f"{key}: wrong executable architecture in {asset_name}")
+    except (OSError, RuntimeError, tarfile.TarError, EOFError) as err:
+        errors.append(f"{key}: cannot read architecture of {asset_name}: {err}")
     return errors
 
 

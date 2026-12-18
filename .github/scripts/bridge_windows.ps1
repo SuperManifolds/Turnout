@@ -30,6 +30,9 @@ param(
     [Parameter(Mandatory)] [string] $NextMsiVersion
 )
 $ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+    throw 'Run the installer bridge only on a disposable GitHub-hosted Windows runner.'
+}
 
 $UpgradeCode = '{A0755562-7DF5-5E4E-9133-CD1BB83E58B8}'
 $NsisUninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Turnout'

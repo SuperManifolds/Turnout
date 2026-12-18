@@ -26,6 +26,19 @@ PNG_MAGIC="89504e470d0a1a0a"
 
 fail() { echo "::error::$kind bridge: $*"; exit 1; }
 
+# Keep the install, the settings store and any caches under one private root.
+bridge_home() {
+  work="$(mktemp -d)"
+  work="$(cd "$work" && pwd -P)"
+  trap 'rm -rf "$work"' EXIT
+  export HOME="$work/home"
+  export CFFIXED_USER_HOME="$HOME"
+  export XDG_DATA_HOME="$HOME/.local/share"
+  export XDG_CONFIG_HOME="$HOME/.config"
+  export XDG_CACHE_HOME="$HOME/.cache"
+  mkdir -p "$HOME" "$XDG_DATA_HOME"
+}
+
 # The pid the running Turnout announces on the instance port, or nothing.
 instance_pid() {
   local line

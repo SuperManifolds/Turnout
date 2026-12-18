@@ -52,6 +52,8 @@ pub enum Error {
     SignedVersionMismatch { signed: String, announced: String },
     #[error("the downloaded file is not a {expected}")]
     InvalidPayload { expected: PayloadKind },
+    #[error("the update executable is for a different processor architecture")]
+    WrongArchitecture,
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("no temporary directory is on the same volume as the app")]

@@ -13,6 +13,8 @@ esac
 tmp="$(mktemp -d)"
 curl -fsSL --retry 3 -o "$tmp/minisign.tar.gz" \
   "https://github.com/jedisct1/minisign/releases/download/${MINISIGN_VERSION}/minisign-${MINISIGN_VERSION}-linux.tar.gz"
+# Pin the archive before extracting or executing the verifier.
+echo "f0a0954413df8531befed169e447a66da6868d79052ed7e892e50a4291af7ae0  $tmp/minisign.tar.gz" | sha256sum --check -
 tar -xzf "$tmp/minisign.tar.gz" -C "$tmp"
 bin="$(find "$tmp" -type f -name minisign -path "*${arch}*" | head -n 1)"
 [ -n "$bin" ] || { echo "no $arch minisign in the archive" >&2; exit 1; }

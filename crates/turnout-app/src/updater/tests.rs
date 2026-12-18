@@ -11,7 +11,7 @@ use gpui::{AppContext as _, Entity, TestAppContext};
 use semver::Version;
 use tokio::runtime::Runtime;
 use turnout_updater::test_support::{
-    FakeRunner, FakeServer, Reply, fixture, fixture_text, manifest_json, test_config,
+    FakeRunner, FakeServer, Reply, fixture, fixture_name, fixture_text, manifest_json, test_config,
 };
 use turnout_updater::{BundleKind, Error, InstallContext, Target, Updater};
 
@@ -50,17 +50,6 @@ impl SettingsStore for MemorySettings {
     fn set_bool(&self, key: &str, value: bool) -> io::Result<()> {
         self.0.borrow_mut().insert(key.to_owned(), value);
         Ok(())
-    }
-}
-
-fn fixture_name(bundle: BundleKind) -> &'static str {
-    match bundle {
-        BundleKind::App => "Turnout.app.tar.gz",
-        BundleKind::Nsis => "Turnout-setup.exe",
-        BundleKind::Msi => "Turnout.msi",
-        BundleKind::AppImage => "Turnout.AppImage",
-        BundleKind::Deb => "Turnout.deb",
-        BundleKind::Rpm => "Turnout.rpm",
     }
 }
 
@@ -541,7 +530,7 @@ async fn an_appimage_restarts_from_appimage_env(cx: &mut TestAppContext) {
     assert_eq!(path, Some(harness.appimage()));
     assert_eq!(
         std::fs::read(harness.appimage()).expect("read"),
-        fixture("Turnout.AppImage")
+        fixture(fixture_name(BundleKind::AppImage))
     );
 }
 
@@ -647,6 +636,8 @@ async fn a_manual_check_takes_over_one_in_flight_and_wake_restarts_it(cx: &mut T
         CheckType::Manual
     );
 
+    updater.update(cx, |updater, cx| updater.set_enabled(false, cx));
+    assert!(matches!(status(&updater, cx), UpdateStatus::Checking));
     harness.server.route(MANIFEST_PATH, Reply::Status(500));
     updater.update(cx, AutoUpdater::handle_wake);
     wait_for(&updater, cx, is_errored(FailedStep::Check)).await;
@@ -677,6 +668,11 @@ async fn wake_restarts_a_stalled_download(cx: &mut TestAppContext) {
 
     updater.update(cx, AutoUpdater::install);
     wait_for_requests(&harness, PAYLOAD_PATH, 1, cx).await;
+    assert!(matches!(
+        status(&updater, cx),
+        UpdateStatus::Downloading { .. }
+    ));
+    updater.update(cx, |updater, cx| updater.set_enabled(false, cx));
     assert!(matches!(
         status(&updater, cx),
         UpdateStatus::Downloading { .. }
@@ -809,11 +805,10 @@ fn progress_needs_a_total() {
     assert_eq!(progress.fraction(), None);
 }
 
-/// The three updater views in one window, as the app shell would place them.
+/// The chip and consent prompt share the main window. Settings has its own window.
 struct Panel {
     chip: Entity<UpdateChip>,
     prompt: Entity<UpdatePrompt>,
-    settings: Entity<UpdateSettings>,
 }
 
 impl gpui::Render for Panel {
@@ -828,7 +823,6 @@ impl gpui::Render for Panel {
             .flex_col()
             .child(self.chip.clone())
             .child(self.prompt.clone())
-            .child(self.settings.clone())
     }
 }
 
@@ -839,11 +833,19 @@ fn open_panel(updater: &Entity<AutoUpdater>, cx: &mut TestAppContext) -> gpui::A
         let panel = cx.new(|cx| Panel {
             chip: chip(&updater, cx),
             prompt: prompt(&updater, cx),
-            settings: settings_section(&updater, cx),
         });
         gpui_kit::base::Root::new(panel, window, cx)
     });
     window.into()
+}
+
+fn open_settings(updater: &Entity<AutoUpdater>, cx: &mut TestAppContext) -> gpui::AnyWindowHandle {
+    cx.update(gpui_kit::init);
+    cx.add_window(|window, cx| {
+        let settings = settings_section(updater, cx);
+        gpui_kit::base::Root::new(settings, window, cx)
+    })
+    .into()
 }
 
 /// Draws a frame of `window` and runs `act` on it.
@@ -909,7 +911,7 @@ fn the_settings_switch_writes_check_for_updates(cx: &mut TestAppContext) {
     use gpui_kit::test::TestWindowExt as _;
     let harness = Harness::new(BundleKind::Deb);
     let updater = harness.auto_updater(manual_only(), cx);
-    let window = open_panel(&updater, cx);
+    let window = open_settings(&updater, cx);
 
     in_window(window, cx, |window, cx| {
         assert_eq!(window.find(view::TOGGLE_ID).checked(), Some(true));
@@ -952,4 +954,126 @@ fn production_reads_this_binary_and_the_saved_toggle(cx: &mut TestAppContext) {
             ));
         }
     });
+}
+
+#[gpui::test]
+async fn disabling_cancels_a_stalled_automatic_check_before_wake(cx: &mut TestAppContext) {
+    allow_network(cx);
+    let harness = Harness::new(BundleKind::Deb);
+    harness.server.route(
+        MANIFEST_PATH,
+        Reply::Stall {
+            body: manifest_json(&OFFERED, &[]),
+            sent: STALLED_PREFIX,
+        },
+    );
+    let updater = harness.auto_updater(manual_only(), cx);
+    poll(&updater, CheckType::Automatic, cx);
+    wait_for_requests(&harness, MANIFEST_PATH, 1, cx).await;
+    harness.publish(&OFFERED);
+    updater.update(cx, |updater, cx| {
+        updater.set_enabled(false, cx);
+        updater.handle_wake(cx);
+        assert!(updater.pending.is_none());
+        assert!(is_idle(updater.status()));
+    });
+    assert_eq!(harness.manifest_requests(), 1);
+}
+
+#[gpui::test]
+async fn a_withdrawn_offer_never_starts_the_download(cx: &mut TestAppContext) {
+    allow_network(cx);
+    for reply in [Reply::Status(204), Reply::Ok(manifest_json(&OFFERED, &[]))] {
+        let harness = Harness::new(BundleKind::Deb);
+        harness.publish(&OFFERED);
+        let updater = harness.auto_updater(manual_only(), cx);
+        poll(&updater, CheckType::Manual, cx);
+        wait_for(&updater, cx, is_available).await;
+        harness.server.route(MANIFEST_PATH, reply);
+        updater.update(cx, AutoUpdater::install);
+        wait_for(&updater, cx, |s| {
+            !matches!(s, UpdateStatus::Downloading { .. })
+        })
+        .await;
+        assert!(!harness.server.was_requested(PAYLOAD_PATH));
+        assert!(is_idle(&status(&updater, cx)));
+        assert!(updater.read_with(cx, |u, _| u.pending.is_none() && u.progress_task.is_none()));
+    }
+}
+
+#[gpui::test]
+async fn wake_honours_a_withdrawal_during_download(cx: &mut TestAppContext) {
+    allow_network(cx);
+    let harness = Harness::new(BundleKind::Deb);
+    harness.publish(&OFFERED);
+    let updater = harness.auto_updater(manual_only(), cx);
+    poll(&updater, CheckType::Manual, cx);
+    wait_for(&updater, cx, is_available).await;
+    harness.server.route(
+        PAYLOAD_PATH,
+        Reply::Stall {
+            body: fixture("Turnout.deb"),
+            sent: STALLED_PREFIX,
+        },
+    );
+    updater.update(cx, AutoUpdater::install);
+    wait_for_requests(&harness, PAYLOAD_PATH, 1, cx).await;
+    harness.publish(&RUNNING);
+    updater.update(cx, AutoUpdater::handle_wake);
+    wait_for(&updater, cx, |s| {
+        !matches!(s, UpdateStatus::Downloading { .. })
+    })
+    .await;
+    assert!(is_idle(&status(&updater, cx)));
+    assert_eq!(
+        harness
+            .server
+            .requests()
+            .iter()
+            .filter(|r| r.path == PAYLOAD_PATH)
+            .count(),
+        1
+    );
+    assert_eq!(harness.runner.calls(), Vec::new());
+}
+
+#[gpui::test]
+async fn a_transient_recheck_failure_retries_the_manifest_only(cx: &mut TestAppContext) {
+    allow_network(cx);
+    let harness = Harness::new(BundleKind::Deb);
+    harness.publish(&OFFERED);
+    let updater = harness.auto_updater(manual_only(), cx);
+    poll(&updater, CheckType::Manual, cx);
+    wait_for(&updater, cx, is_available).await;
+    harness.server.route(MANIFEST_PATH, Reply::Status(503));
+    updater.update(cx, AutoUpdater::install);
+    wait_for(&updater, cx, |s| {
+        !matches!(s, UpdateStatus::Downloading { .. })
+    })
+    .await;
+    assert!(!harness.server.was_requested(PAYLOAD_PATH));
+    assert_eq!(harness.manifest_requests(), 3);
+    assert!(is_errored(FailedStep::Install)(&status(&updater, cx)));
+}
+
+#[gpui::test]
+async fn settings_alone_can_defer_then_install_a_manual_offer(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    use turnout_app::ui::settings::updates::CHECK_NOW_ID;
+    allow_network(cx);
+    let harness = Harness::new(BundleKind::Deb);
+    harness.publish(&OFFERED);
+    let updater = harness.auto_updater(manual_only(), cx);
+    let window = open_settings(&updater, cx);
+    in_window(window, cx, |window, cx| window.click(CHECK_NOW_ID, cx));
+    wait_for(&updater, cx, is_available).await;
+    in_window(window, cx, |window, cx| window.click(view::LATER_ID, cx));
+    assert!(is_idle(&status(&updater, cx)));
+    assert!(!harness.server.was_requested(PAYLOAD_PATH));
+    in_window(window, cx, |window, cx| window.click(CHECK_NOW_ID, cx));
+    wait_for(&updater, cx, is_available).await;
+    let restart = cx.expect_restart();
+    in_window(window, cx, |window, cx| window.click(view::INSTALL_ID, cx));
+    assert_eq!(restart.await.expect("restarted").0, Some(harness.exe()));
+    assert_eq!(harness.runner.calls().len(), 1);
 }

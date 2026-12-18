@@ -16,6 +16,7 @@ use semver::Version;
 
 use crate::config::UpdaterConfig;
 use crate::install::{CommandOutput, CommandRunner};
+use crate::target::BundleKind;
 use crate::verify::TrustedKey;
 
 /// How long a connection waits for its request before giving up.
@@ -31,6 +32,21 @@ pub const TEST_CURRENT_VERSION: &str = "1.0.0";
 #[must_use]
 pub fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+/// The signed fixture for this bundle and test CPU.
+#[must_use]
+pub fn fixture_name(bundle: BundleKind) -> &'static str {
+    match bundle {
+        BundleKind::App if cfg!(target_arch = "aarch64") => "Turnout_arm64.app.tar.gz",
+        BundleKind::App => "Turnout.app.tar.gz",
+        BundleKind::Nsis => "Turnout-setup.exe",
+        BundleKind::Msi => "Turnout.msi",
+        BundleKind::AppImage if cfg!(target_arch = "aarch64") => "Turnout_arm64.AppImage",
+        BundleKind::AppImage => "Turnout.AppImage",
+        BundleKind::Deb => "Turnout.deb",
+        BundleKind::Rpm => "Turnout.rpm",
+    }
 }
 
 /// The bytes of a fixture file.

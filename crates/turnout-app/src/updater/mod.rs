@@ -184,8 +184,6 @@ pub struct AutoUpdater {
     progress_task: Option<Task<()>>,
     /// The automatic checks, while the setting is on.
     poll_task: Option<Task<()>>,
-    /// The update being installed, kept to restart its download after a system wake.
-    accepted: Option<Arc<Update>>,
     /// A version the user chose "Later" for: automatic checks don't offer it again this run.
     dismissed_version: Option<Version>,
     /// Installs every offered update without the prompt, for the release pipeline's
@@ -260,7 +258,6 @@ impl AutoUpdater {
             pending: None,
             progress_task: None,
             poll_task: None,
-            accepted: None,
             dismissed_version: None,
             #[cfg(feature = "test-support")]
             accept_offers: false,
@@ -300,6 +297,12 @@ impl AutoUpdater {
         self.enabled = enabled;
         if !enabled {
             self.poll_task = None;
+            if self.check_type == CheckType::Automatic
+                && matches!(self.status, UpdateStatus::Checking)
+            {
+                self.pending = None;
+                self.status = UpdateStatus::Idle;
+            }
         } else if self.poll_task.is_none() {
             self.start_polling(cx);
         }
@@ -330,8 +333,7 @@ impl AutoUpdater {
     /// The user accepted the offered update: download, verify and install it, then restart.
     pub fn install(&mut self, cx: &mut Context<Self>) {
         if let UpdateStatus::Available { update } = &self.status {
-            let update = Arc::clone(update);
-            self.start_install(update, cx);
+            self.start_install(update.version.clone(), cx);
         }
     }
 
@@ -362,10 +364,8 @@ impl AutoUpdater {
                 self.pending = None;
                 self.start_check(self.check_type, cx);
             }
-            UpdateStatus::Downloading { .. } => {
-                if let Some(update) = self.accepted.clone() {
-                    self.start_install(update, cx);
-                }
+            UpdateStatus::Downloading { ref version, .. } => {
+                self.start_install(version.clone(), cx);
             }
             _ => {}
         }
@@ -461,15 +461,14 @@ impl AutoUpdater {
         }
     }
 
-    fn start_install(&mut self, offered: Arc<Update>, cx: &mut Context<Self>) {
+    fn start_install(&mut self, version: Version, cx: &mut Context<Self>) {
         let Ok(updater) = self.updater.clone() else {
             return;
         };
-        tracing::info!(version = %offered.version, "installing update");
-        self.accepted = Some(Arc::clone(&offered));
+        tracing::info!(%version, "installing update");
         self.set_status(
             UpdateStatus::Downloading {
-                version: offered.version.clone(),
+                version,
                 progress: None,
             },
             cx,
@@ -477,7 +476,7 @@ impl AutoUpdater {
         let progress = Arc::new(DownloadProgress::default());
         let job = TokioTask::spawn(
             &self.runtime,
-            download(Arc::clone(&updater), offered, Arc::clone(&progress)),
+            download(Arc::clone(&updater), Arc::clone(&progress)),
         );
         self.progress_task = Some(cx.spawn(async move |this, cx| {
             loop {
@@ -509,12 +508,17 @@ impl AutoUpdater {
     fn finish_download(
         &mut self,
         updater: Arc<Updater>,
-        result: turnout_updater::Result<VerifiedPackage>,
+        result: turnout_updater::Result<Option<VerifiedPackage>>,
         cx: &mut Context<Self>,
     ) {
+        self.pending = None;
         self.progress_task = None;
         let package = match result {
-            Ok(package) => package,
+            Ok(Some(package)) => package,
+            Ok(None) => {
+                self.set_status(UpdateStatus::Idle, cx);
+                return;
+            }
             Err(error) => {
                 self.fail_install(error, cx);
                 return;
@@ -541,7 +545,6 @@ impl AutoUpdater {
         cx: &mut Context<Self>,
     ) {
         self.pending = None;
-        self.accepted = None;
         match result {
             Err(error) => self.fail_install(error, cx),
             Ok(InstallOutcome::RestartRequired { relaunch }) => {
@@ -561,7 +564,6 @@ impl AutoUpdater {
     }
 
     fn fail_install(&mut self, error: Error, cx: &mut Context<Self>) {
-        self.accepted = None;
         // Error level, so a broken update reaches crash reporting instead of only a
         // message the user closes.
         tracing::error!("installing the update failed: {error}");
@@ -576,20 +578,25 @@ impl AutoUpdater {
     }
 }
 
-/// Downloads and verifies the update. A release published while the prompt was open
-/// wins over the offered one, so it checks again first and falls back to the offer.
+/// Revalidate consent against the current manifest, including on wake. Retry
+/// transient failures once. A withdrawn platform or release cancels the install.
 async fn download(
     updater: Arc<Updater>,
-    offered: Arc<Update>,
     progress: Arc<DownloadProgress>,
-) -> turnout_updater::Result<VerifiedPackage> {
-    let update = match updater.check().await {
-        Ok(Some(fresh)) => fresh,
-        Ok(None) | Err(_) => Update::clone(&offered),
+) -> turnout_updater::Result<Option<VerifiedPackage>> {
+    let check = match updater.check().await {
+        Err(error) if error.is_transient() => updater.check().await,
+        result => result,
+    };
+    let update = match check {
+        Ok(Some(update)) => update,
+        Ok(None) | Err(Error::TargetNotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error),
     };
     updater
         .download(&update, |step| progress.record(step))
         .await
+        .map(Some)
 }
 
 /// The app's one updater, for the action handlers.

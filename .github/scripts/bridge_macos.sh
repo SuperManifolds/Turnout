@@ -24,6 +24,7 @@ kind=macOS
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source-path=SCRIPTDIR source=bridge_lib.sh
 source "$here/bridge_lib.sh"
+bridge_home
 
 apps="$HOME/Applications"
 app="$apps/Turnout.app"
@@ -31,7 +32,6 @@ bin="$app/Contents/MacOS/turnout-tauri"
 plist="$app/Contents/Info.plist"
 data_dir="$HOME/Library/Application Support/io.sorlie.turnout"
 store="$data_dir/settings.json"
-work="$(mktemp -d)"
 log="$work/probe.log"
 app_log="$work/app.log"
 probe_timeout=300
@@ -47,13 +47,13 @@ check_installed() {
 }
 
 mkdir -p "$apps" "$data_dir"
-rm -rf "$app"
 tar -xzf "$old" -C "$apps"
 [ "$(plist_value CFBundleShortVersionString)" = 0.8.0 ] || fail "$old is not v0.8.0"
 cp "$probe" "$bin"
 chmod 755 "$bin"
 cp "$fixture" "$store"
 
+[ -z "$(instance_pid)" ] || fail "quit the running Turnout before starting the bridge"
 echo "::group::probe"
 PROBE_LOG="$log" "$bin" > "$app_log" 2>&1 &
 probe_pid=$!
@@ -92,5 +92,6 @@ check_exe "$INSTANCE" "$bin"
 check_installed "$NEXT_VERSION"
 check_tiles "$TILE_URLS"
 python3 "$here/store_intact.py" "$work/store-before-forward.json" "$store" --launched
+stop_instance "$INSTANCE"
 echo "::endgroup::"
-echo "macOS forward bridge passed: $version -> $NEXT_VERSION at $app, running as pid $INSTANCE"
+echo "macOS forward bridge passed: $version -> $NEXT_VERSION at $app"

@@ -8,7 +8,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
@@ -23,6 +23,9 @@ const TOUCH: &str = "touch";
 /// What `osascript` prints when the user cancels the administrator prompt.
 const USER_CANCELED: &str = "(-128)";
 const BUNDLE_MODE: u32 = 0o755;
+const MACH_O_64_LE: &[u8] = b"\xcf\xfa\xed\xfe";
+const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+const CPU_TYPE_ARM64: u32 = 0x0100_000c;
 
 /// Swaps the new bundle into `target`: extract into a temp dir on the app's volume, then
 /// exchange the two, asking for administrator rights when the app's folder is not
@@ -50,6 +53,7 @@ pub(super) fn install(runner: &dyn CommandRunner, target: &Path, package: &Path)
         .tempdir_in(&tmp_root)?;
 
     extract(package, tmp_extract_dir.path())?;
+    check_architecture(&tmp_extract_dir.path().join("Contents/MacOS/turnout-tauri"))?;
 
     // The temp dir becomes the installed bundle's root, and tempfile creates it with mode
     // 0700, which would stop every other user of the machine from launching the app.
@@ -88,6 +92,21 @@ pub(super) fn install(runner: &dyn CommandRunner, target: &Path, package: &Path)
 
     // Refreshes the bundle's metadata for Launch Services.
     let _ = runner.run(OsStr::new(TOUCH), &[target.as_os_str().to_owned()]);
+    Ok(())
+}
+
+/// Each release archive contains a thin Mach-O executable for one CPU.
+fn check_architecture(executable: &Path) -> Result<()> {
+    let cpu = match std::env::consts::ARCH {
+        "x86_64" => CPU_TYPE_X86_64,
+        "aarch64" => CPU_TYPE_ARM64,
+        _ => return Err(Error::UnsupportedPlatform),
+    };
+    let mut header = [0; 8];
+    File::open(executable)?.read_exact(&mut header)?;
+    if !header.starts_with(MACH_O_64_LE) || header[4..] != cpu.to_le_bytes() {
+        return Err(Error::WrongArchitecture);
+    }
     Ok(())
 }
 

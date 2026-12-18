@@ -41,7 +41,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -158,8 +158,6 @@ jobs:
     env:
       VERSION: ${{ needs.keys.outputs.version }}
       NEXT_VERSION: ${{ needs.keys.outputs.next_version }}
-      UPDATER_PUBKEY: ${{ needs.keys.outputs.pubkey }}
-      THROWAWAY_PUBKEY: ${{ needs.keys.outputs.throwaway_pubkey }}
       TARGET_DIR: target/release
       EXE: ${{ matrix.platform == 'windows' && 'turnout-tauri.exe' || 'turnout-tauri' }}
       # The names of the forward-bridge test hooks (crates/turnout-updater/src/config.rs,
@@ -422,18 +420,17 @@ jobs:
           set -euo pipefail
           sudo apt-get install -y dpkg-dev libarchive-tools squashfs-tools
           cargo install --locked "cargo-deb@$CARGO_DEB_VERSION" "cargo-generate-rpm@$CARGO_GENERATE_RPM_VERSION"
-          bash .github/scripts/install_minisign.sh
 
-      - name: Package and sign (Linux)
+      - name: Test release safeguards
+        if: matrix.platform == 'linux-x86'
+        run: |
+          bash .github/scripts/install_minisign.sh
+          python3 -B -m unittest discover -s .github/scripts -v
+
+      - name: Package (Linux)
         if: runner.os == 'Linux'
         shell: bash
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || needs.keys.outputs.private_key }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
-        run: |
-          set -euo pipefail
-          bash .github/scripts/package_linux.sh ${{ matrix.arch }} dist
-          bash .github/scripts/sign_artifacts.sh dist "$VERSION"
+        run: bash .github/scripts/package_linux.sh ${{ matrix.arch }} dist
 
       - name: Check bundle markers
         shell: bash
@@ -441,7 +438,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.platform }}
+          name: ${{ runner.os == 'Linux' && 'unsigned-' || '' }}dist-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
 
@@ -494,14 +491,7 @@ jobs:
       - name: Package N+1 (Linux)
         if: runner.os == 'Linux'
         shell: bash
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ needs.keys.outputs.throwaway_private_key }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-          UPDATER_PUBKEY: ${{ needs.keys.outputs.throwaway_pubkey }}
-        run: |
-          set -euo pipefail
-          bash .github/scripts/package_linux.sh ${{ matrix.arch }} next
-          bash .github/scripts/sign_artifacts.sh next "$NEXT_VERSION"
+        run: bash .github/scripts/package_linux.sh ${{ matrix.arch }} next
 
       - uses: actions/upload-artifact@v4
         with:
@@ -511,7 +501,60 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: next-${{ matrix.platform }}
+          name: ${{ runner.os == 'Linux' && 'unsigned-' || '' }}next-${{ matrix.platform }}
+          path: next/
+          if-no-files-found: error
+
+  # Only the signer gets the key. No Linux packaging tools, build caches or
+  # executables from build run on this runner.
+  sign-linux:
+    needs: [keys, build]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts --prefix packaging/cli
+      - run: bash .github/scripts/install_minisign.sh
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: unsigned-*
+          path: unsigned
+
+      - name: Select only the expected unsigned packages
+        run: |
+          set -euo pipefail
+          for dir in dist next; do
+            mkdir "$dir"
+            cp "unsigned/unsigned-$dir-linux-x86/"Turnout_{amd64.deb,x86_64.rpm,amd64.AppImage} "$dir/"
+            cp "unsigned/unsigned-$dir-linux-arm64/"Turnout_{arm64.deb,aarch64.rpm,aarch64.AppImage} "$dir/"
+          done
+
+      - name: Sign Linux packages
+        env:
+          VERSION: ${{ needs.keys.outputs.version }}
+          UPDATER_PUBKEY: ${{ needs.keys.outputs.pubkey }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || needs.keys.outputs.private_key }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: bash .github/scripts/sign_artifacts.sh dist "$VERSION"
+
+      - name: Sign Linux N+1 with the throwaway key
+        env:
+          NEXT_VERSION: ${{ needs.keys.outputs.next_version }}
+          UPDATER_PUBKEY: ${{ needs.keys.outputs.throwaway_pubkey }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ needs.keys.outputs.throwaway_private_key }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: bash .github/scripts/sign_artifacts.sh next "$NEXT_VERSION"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: next-linux
           path: next/
           if-no-files-found: error
 
@@ -581,7 +624,7 @@ jobs:
           if-no-files-found: error
 
   bridge:
-    needs: [keys, build, probe]
+    needs: [keys, build, sign-linux, probe]
     strategy:
       fail-fast: false
       matrix:
@@ -739,7 +782,7 @@ jobs:
           python3 .github/scripts/patch_bundle_kind.py probe/turnout-tauri ${{ matrix.bundle }} --out probe/turnout-tauri.patched
           python3 .github/scripts/patch_bundle_kind.py forward/turnout-tauri ${{ matrix.bundle }} --out forward/turnout-tauri.patched
           Xvfb :99 -ac -screen 0 1280x800x24 >/dev/null 2>&1 &
-          docker run --rm --init --network host \
+          docker run --rm --init --network host -e TURNOUT_DISPOSABLE_BRIDGE=1 \
             -e DISPLAY=:99 -v /tmp/.X11-unix:/tmp/.X11-unix \
             -e TILE_URLS=/w/tile-urls.txt -e SKIP_ORM -e NEXT_VERSION -e FORWARD_ENDPOINT -e FORWARD_PUBKEY \
             -e FORWARD_BIN=/w/forward/turnout-tauri.patched \
@@ -793,14 +836,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # The bridge replaces ~/Applications/Turnout.app and seeds the settings file.
-          export HOME="$RUNNER_TEMP/bridge-home"
           chmod +x probe/turnout-tauri forward/turnout-tauri
           SIGNED=$([ "$RELEASE_RUN" = true ] && echo 1 || echo 0) \
           TILE_URLS="$GITHUB_WORKSPACE/tile-urls.txt" FORWARD_BIN="$GITHUB_WORKSPACE/forward/turnout-tauri" \
             bash .github/scripts/bridge_macos.sh "old/${{ matrix.old }}" probe/turnout-tauri "$FIXTURE" "$VERSION"
 
   publish-to-draft:
+    permissions:
+      contents: write
     if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     needs: [keys, build, bridge]
     runs-on: ubuntu-22.04

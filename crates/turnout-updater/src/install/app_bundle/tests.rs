@@ -6,7 +6,8 @@ use std::path::Path;
 
 use super::*;
 use crate::install::CommandOutput;
-use crate::test_support::{FakeRunner, fixtures_dir};
+use crate::target::BundleKind;
+use crate::test_support::{FakeRunner, fixture_name, fixtures_dir};
 
 fn bundle_with(dir: &Path, name: &str, version: &str) -> PathBuf {
     let path = dir.join(name);
@@ -28,15 +29,16 @@ fn installs_the_fixture_bundle_over_the_current_app() {
     std::fs::write(target.join("Contents/stale-file"), "old").expect("write");
     let runner = FakeRunner::exiting(0);
 
-    install(&runner, &target, &fixtures_dir().join("Turnout.app.tar.gz")).expect("installs");
+    let fixture = fixture_name(BundleKind::App);
+    install(&runner, &target, &fixtures_dir().join(fixture)).expect("installs");
 
     assert_eq!(
         std::fs::read_to_string(target.join("Contents/Resources/version.txt")).expect("read"),
         "1.2.3\n"
     );
     assert_eq!(
-        std::fs::read_to_string(target.join("Contents/MacOS/turnout-tauri")).expect("read"),
-        "#!/bin/sh\necho 1.2.3\n"
+        &std::fs::read(target.join("Contents/MacOS/turnout-tauri")).expect("read")[..4],
+        b"\xcf\xfa\xed\xfe"
     );
     assert!(
         !target.join("Contents/stale-file").exists(),

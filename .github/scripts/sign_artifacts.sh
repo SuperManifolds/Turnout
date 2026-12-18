@@ -16,6 +16,8 @@ set -euo pipefail
 
 dir="$1"; version="$2"
 : "${UPDATER_PUBKEY:?}"
+# Keep the key out of the environment of the verifier and shell utilities.
+export -n TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 tauri="${TAURI:-$root/packaging/cli/node_modules/.bin/tauri}"
 pub_line="$(printf '%s' "$UPDATER_PUBKEY" | base64 -d | tail -n 1)"
@@ -26,7 +28,9 @@ artifacts=("$dir"/*.app.tar.gz "$dir"/*_setup.exe "$dir"/*.msi "$dir"/*.AppImage
 
 for artifact in "${artifacts[@]}"; do
   if [ ! -f "$artifact.sig" ]; then
-    "$tauri" signer sign --app-version "$version" "$artifact" >/dev/null
+    TAURI_SIGNING_PRIVATE_KEY="${TAURI_SIGNING_PRIVATE_KEY:?}" \
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" \
+      "$tauri" signer sign --app-version "$version" "$artifact" >/dev/null
   fi
   [ -s "$artifact.sig" ] || { echo "::error::no signature for $artifact"; exit 1; }
 

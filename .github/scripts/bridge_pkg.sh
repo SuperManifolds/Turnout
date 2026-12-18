@@ -32,6 +32,9 @@ here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source-path=SCRIPTDIR source=bridge_lib.sh
 source "$here/bridge_lib.sh"
 
+[ -f /.dockerenv ] && [ "${TURNOUT_DISPOSABLE_BRIDGE:-}" = 1 ] \
+  || fail "run only in a fresh disposable Docker container with TURNOUT_DISPOSABLE_BRIDGE=1"
+
 bin=/usr/bin/turnout-tauri
 data_dir="$HOME/.local/share/io.sorlie.turnout"
 store="$data_dir/settings.json"

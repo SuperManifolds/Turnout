@@ -5,88 +5,61 @@
 
 //! Linux `AppImage`. Compiled on every Unix so the tests run on the macOS lane too.
 
+use std::fs::File;
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
 
 use crate::error::{Error, Result};
 
-const BACKUP_DIR_MODE: u32 = 0o700;
-const BACKUP_NAME: &str = "current_app.AppImage";
+const ELF64_LE: &[u8] = b"\x7fELF\x02\x01";
+const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
 
-/// Replaces the `AppImage` at `appimage` (`$APPIMAGE`) with `package`, keeping its file mode.
-/// The current file is first moved aside into a temp dir on the same volume and moved back
-/// if anything fails.
+/// Keep the launch path intact until the complete executable is ready on its volume.
 pub(super) fn install(appimage: &Path, package: &Path) -> Result<()> {
-    let appimage_dev = appimage.metadata()?.dev();
-    for location in tmp_dir_locations(appimage) {
-        // A location that cannot be used moves on to the next one.
-        let Ok(tmp_dir) = tempfile::Builder::new()
-            .prefix("turnout_current_app")
-            .tempdir_in(&location)
-        else {
-            continue;
-        };
-        let same_volume = tmp_dir
-            .path()
-            .metadata()
-            .is_ok_and(|meta| meta.dev() == appimage_dev);
-        if !same_volume {
-            continue;
-        }
-        std::fs::set_permissions(
-            tmp_dir.path(),
-            std::fs::Permissions::from_mode(BACKUP_DIR_MODE),
-        )?;
+    let permissions = appimage.metadata()?.permissions();
+    let parent = appimage.parent().ok_or(Error::TempDirNotOnSameVolume)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    io::copy(&mut File::open(package)?, staged.as_file_mut())?;
+    check_architecture(staged.as_file())?;
+    staged.as_file().set_permissions(permissions)?;
+    staged.as_file().sync_all()?;
+    staged.persist(appimage).map_err(|err| err.error)?;
+    #[cfg(target_os = "linux")]
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
 
-        let backup = tmp_dir.path().join(BACKUP_NAME);
-        let permissions = std::fs::metadata(appimage)?.permissions();
-        match std::fs::rename(appimage, &backup) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::CrossesDevices => continue,
-            Err(err) => return Err(err.into()),
-        }
-        let written = std::fs::copy(package, appimage)
-            .and_then(|_| std::fs::set_permissions(appimage, permissions));
-        if let Err(err) = written {
-            // Put the previous AppImage back before reporting the failure.
-            std::fs::rename(&backup, appimage)?;
-            return Err(err.into());
-        }
-        return Ok(());
+fn check_architecture(image: &File) -> Result<()> {
+    let machine = match std::env::consts::ARCH {
+        "x86_64" => EM_X86_64,
+        "aarch64" => EM_AARCH64,
+        _ => return Err(Error::UnsupportedPlatform),
+    };
+    // e_machine follows the 16-byte ELF identifier and two-byte e_type.
+    let mut header = [0; 20];
+    image.read_exact_at(&mut header, 0)?;
+    if !header.starts_with(ELF64_LE) || header[18..] != machine.to_le_bytes() {
+        return Err(Error::WrongArchitecture);
     }
-    Err(Error::TempDirNotOnSameVolume)
-}
-
-/// Directories to try, in order, for the backup: the system temp dir, the user cache dir
-/// and the directory holding the `AppImage`.
-fn tmp_dir_locations(appimage: &Path) -> Vec<PathBuf> {
-    [
-        Some(std::env::temp_dir()),
-        cache_dir(),
-        appimage.parent().map(Path::to_path_buf),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
-}
-
-/// `$XDG_CACHE_HOME`, else `$HOME/.cache`.
-fn cache_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::home_dir().map(|home| home.join(".cache")))
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
 
     use super::*;
+    use crate::target::BundleKind;
+    use crate::test_support::{fixture, fixture_name};
 
     const INSTALLED: &[u8] = b"\x7fELF installed AppImage";
-    const NEW: &[u8] = b"\x7fELF new AppImage";
+
+    fn new_image() -> Vec<u8> {
+        fixture(fixture_name(BundleKind::AppImage))
+    }
 
     fn setup(mode: u32) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -94,15 +67,29 @@ mod tests {
         std::fs::write(&appimage, INSTALLED).expect("write");
         std::fs::set_permissions(&appimage, std::fs::Permissions::from_mode(mode)).expect("chmod");
         let package = dir.path().join("download.AppImage");
-        std::fs::write(&package, NEW).expect("write");
+        std::fs::write(&package, new_image()).expect("write");
         (dir, appimage, package)
+    }
+
+    #[test]
+    fn the_launch_path_remains_readable_until_the_copy_completes() {
+        let (_dir, appimage, package) = setup(0o755);
+        std::fs::copy(package, &appimage).expect("write");
+        // Reading from the launch path makes a premature rename fail deterministically.
+        let previous = std::fs::metadata(&appimage).expect("installed").ino();
+        install(&appimage, &appimage).expect("copy completed before rename");
+        assert_ne!(
+            std::fs::metadata(&appimage).expect("updated").ino(),
+            previous
+        );
+        assert_eq!(std::fs::read(appimage).expect("read"), new_image());
     }
 
     #[test]
     fn writes_the_new_appimage_and_keeps_its_mode() {
         let (_dir, appimage, package) = setup(0o750);
         install(&appimage, &package).expect("installs");
-        assert_eq!(std::fs::read(&appimage).expect("read"), NEW);
+        assert_eq!(std::fs::read(&appimage).expect("read"), new_image());
         let mode = std::fs::metadata(&appimage)
             .expect("meta")
             .permissions()
@@ -127,6 +114,6 @@ mod tests {
         let (dir, _, package) = setup(0o755);
         let err = install(&dir.path().join("gone.AppImage"), &package).expect_err("missing");
         assert!(matches!(err, Error::Io(_)), "{err}");
-        assert_eq!(std::fs::read(&package).expect("read"), NEW);
+        assert_eq!(std::fs::read(&package).expect("read"), new_image());
     }
 }

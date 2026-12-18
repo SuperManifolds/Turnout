@@ -25,11 +25,11 @@ kind=AppImage
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source-path=SCRIPTDIR source=bridge_lib.sh
 source "$here/bridge_lib.sh"
+bridge_home
 
 app="$HOME/Applications/Turnout.AppImage"
-data_dir="$HOME/.local/share/io.sorlie.turnout"
+data_dir="$XDG_DATA_HOME/io.sorlie.turnout"
 store="$data_dir/settings.json"
-work="$(mktemp -d)"
 log="$work/probe.log"
 app_log="$work/app.log"
 marker=__TAURI_BUNDLE_TYPE_VAR_APP
@@ -39,6 +39,7 @@ check_mounted() {
   local exe
   exe="$(exe_of "$1")"
   [[ "$exe" == /tmp/.mount_*/usr/bin/turnout-tauri ]] || fail "pid $1 runs $exe, not the AppImage"
+  grep -Fzxq "APPIMAGE=$app" "/proc/$1/environ" || fail "pid $1 is not running $app"
 }
 
 # Fails unless the binary inside the AppImage at $1 carries the AppImage marker.
@@ -63,6 +64,7 @@ mkdir -p "$(dirname "$app")" "$data_dir"
 install -m 755 "$old" "$app"
 cp "$fixture" "$store"
 
+[ -z "$(instance_pid)" ] || fail "quit the running Turnout before starting the bridge"
 echo "::group::probe"
 # The probe restarts into $APPIMAGE, which inherits its output.
 APPIMAGE="$app" PROBE_LOG="$log" timeout 300 "$probe" > "$app_log" 2>&1 || true
@@ -93,5 +95,6 @@ cmp -s "$app" "$NEXT_APPIMAGE" || fail "$app is not N+1's AppImage"
 check_installed "$NEXT_VERSION"
 check_tiles "$TILE_URLS"
 python3 "$here/store_intact.py" "$work/store-before-forward.json" "$store" --launched
+stop_instance "$INSTANCE"
 echo "::endgroup::"
-echo "AppImage forward bridge passed: $version -> $NEXT_VERSION at $app, running as pid $INSTANCE"
+echo "AppImage forward bridge passed: $version -> $NEXT_VERSION at $app"

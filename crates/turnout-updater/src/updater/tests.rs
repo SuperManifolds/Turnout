@@ -10,7 +10,7 @@ use crate::bundle::InstallContext;
 use crate::install::InstallOutcome;
 use crate::target::BundleKind;
 use crate::test_support::{
-    FakeRunner, FakeServer, Reply, fixture, fixture_text, manifest_json, test_config,
+    FakeRunner, FakeServer, Reply, fixture, fixture_name, fixture_text, manifest_json, test_config,
 };
 use crate::verify::TrustedKey;
 
@@ -18,18 +18,6 @@ const SIGNED_VERSION: Version = Version::new(1, 2, 3);
 const MANIFEST_PATH: &str = "/latest.json";
 const PAYLOAD_PATH: &str = "/download/Turnout.bin";
 const STALL_READ_TIMEOUT: Duration = Duration::from_millis(300);
-
-/// The fixture for each bundle kind.
-fn fixture_name(bundle: BundleKind) -> &'static str {
-    match bundle {
-        BundleKind::App => "Turnout.app.tar.gz",
-        BundleKind::Nsis => "Turnout-setup.exe",
-        BundleKind::Msi => "Turnout.msi",
-        BundleKind::AppImage => "Turnout.AppImage",
-        BundleKind::Deb => "Turnout.deb",
-        BundleKind::Rpm => "Turnout.rpm",
-    }
-}
 
 const ALL_BUNDLES: [BundleKind; 6] = [
     BundleKind::App,
@@ -446,7 +434,7 @@ async fn a_flipped_byte_fails_verification() {
     for index in [0, 31, 63] {
         let harness = Harness::new();
         harness.publish_fixture(BundleKind::AppImage);
-        let mut tampered = fixture("Turnout.AppImage");
+        let mut tampered = fixture(fixture_name(BundleKind::AppImage));
         tampered[index] ^= 0x01;
         harness.server.route(PAYLOAD_PATH, Reply::Ok(tampered));
         let err = failed_download(&harness, BundleKind::AppImage).await;
@@ -821,6 +809,45 @@ async fn a_failed_shell_execute_removes_the_installer() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn signed_wrong_cpu_payloads_leave_the_install_untouched() {
+    for (bundle, suffix, installed) in [
+        (
+            BundleKind::App,
+            "app.tar.gz",
+            "Turnout.app/Contents/MacOS/turnout-tauri",
+        ),
+        (BundleKind::AppImage, "AppImage", "Turnout.AppImage"),
+    ] {
+        let harness = Harness::new();
+        let path = harness.apps.path().join(installed);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, b"installed").expect("write");
+        let prefix = if cfg!(target_arch = "aarch64") {
+            "Turnout"
+        } else {
+            "Turnout_arm64"
+        };
+        harness.publish(
+            &SIGNED_VERSION,
+            &current_key(bundle),
+            &fixture_text(&format!("{prefix}.{suffix}.sig.b64")),
+        );
+        harness.server.route(
+            PAYLOAD_PATH,
+            Reply::Ok(fixture(&format!("{prefix}.{suffix}"))),
+        );
+        let updater = harness.updater(bundle);
+        let update = updater.check().await.expect("check").expect("offer");
+        let package = updater.download(&update, |_| {}).await.expect("signed");
+        let error = updater.install(package).expect_err("wrong CPU");
+        assert!(matches!(error, Error::WrongArchitecture), "{error}");
+        assert_eq!(std::fs::read(&path).expect("read"), b"installed");
+        assert_eq!(harness.runner.calls(), Vec::new());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn installs_an_appimage_over_appimage_env() {
     let harness = Harness::new();
     let appimage = harness.apps.path().join("Turnout.AppImage");
@@ -831,7 +858,7 @@ async fn installs_an_appimage_over_appimage_env() {
 
     assert_eq!(
         std::fs::read(&appimage).expect("read"),
-        fixture("Turnout.AppImage")
+        fixture(fixture_name(BundleKind::AppImage))
     );
     assert_eq!(
         outcome,

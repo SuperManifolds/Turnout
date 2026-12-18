@@ -32,6 +32,13 @@ A manual run requires a tag input and creates a signed draft too:
 Pull requests that touch the pipeline use a throwaway updater key, skip Apple
 signing and create no release.
 
+Linux packaging runs without the updater key. `package_linux.sh` verifies each
+linuxdeploy download against its SHA-256 and reuses its type-2 runtime. When
+updating the pin, check both architectures' runtime sizes and ELF section
+offsets. A fresh GitHub-hosted job signs the six Linux assets for each build.
+`verify_release.py` checks the Mach-O and AppImage runtime architectures as
+well as the signatures.
+
 A throwaway rehearsal is cleaned up with
 `gh release delete <tag> -R SuperManifolds/Turnout --yes --cleanup-tag`.
 
@@ -44,8 +51,10 @@ the Apple Silicon probe and bridge. Fork pull requests use GitHub's
 
 The self-hosted runner keeps Cargo output under
 `$RUNNER_WORKSPACE/turnout-target/` in separate `ci` and `release` directories.
-It skips the GitHub Actions Cargo caches. The bridge installs into a temporary
-home directory.
+It skips the GitHub Actions Cargo caches. The macOS and AppImage bridges each
+create their own temporary home and data directories. Run installer bridges
+only on disposable systems: Windows requires a GitHub-hosted runner, and
+deb/rpm require a fresh Docker container with `TURNOUT_DISPOSABLE_BRIDGE=1`.
 
 Each signed build imports the certificate into a private keychain under
 `$RUNNER_TEMP`. The bundle step passes that keychain to `codesign` without
@@ -92,8 +101,15 @@ A suggested order: `darwin-aarch64,darwin-aarch64-app`, then add
 `darwin-x86_64,darwin-x86_64-app`, then `windows-x86_64-nsis`, then
 `windows-x86_64,windows-x86_64-msi`, then the Linux keys per arch, then all.
 
-To stop a stage, upload the previous stage's `latest.json` again. Installs that
-already updated stay updated: an update never goes backwards.
+To stop a stage, upload the previous stage's `latest.json` again, omitting
+both the affected bundle key and its bare fallback. Turnout rechecks before
+downloading, including after wake. If a platform is missing or the manifest
+offers no update, an open prompt cannot install the withdrawn build.
+
+For an emergency withdrawal, also take the affected asset offline at its
+tag-pinned URL. v0.8.x can fall back to the original offer even after the
+manifest changes. Neither step can recall a completed download or roll back
+an installed update.
 
 ## Known limits
 

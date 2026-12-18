@@ -95,12 +95,16 @@ def rpm_binary(artifact: Path, _work: Path) -> list[bytes]:
     return [run("bsdtar", "-xOf", str(artifact), "./usr/bin/turnout-tauri")]
 
 
-def app_tar_binary(artifact: Path, _work: Path) -> list[bytes]:
-    with tarfile.open(artifact) as tar:
-        for member in tar.getmembers():
+def read_app_executable(artifact: Path, size: int = -1) -> bytes:
+    with tarfile.open(artifact, mode="r|gz") as tar:
+        for member in tar:
             if member.isfile() and member.name.endswith("/Contents/MacOS/turnout-tauri"):
-                return [tar.extractfile(member).read()]
+                return tar.extractfile(member).read(size)
     raise RuntimeError("no Contents/MacOS/turnout-tauri")
+
+
+def app_tar_binary(artifact: Path, _work: Path) -> list[bytes]:
+    return [read_app_executable(artifact)]
 
 
 def appimage_binary(artifact: Path, work: Path) -> list[bytes]:

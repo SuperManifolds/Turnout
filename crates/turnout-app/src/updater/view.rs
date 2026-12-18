@@ -62,6 +62,7 @@ pub(super) fn status_line(status: &UpdateStatus, up_to_date: bool) -> Option<Str
         UpdateStatus::Idle if up_to_date => Some(UP_TO_DATE.to_owned()),
         UpdateStatus::Idle => None,
         UpdateStatus::Checking => Some("Checking for updates".to_owned()),
+        UpdateStatus::Available { update } => Some(prompt_message(&update.version)),
         UpdateStatus::Errored { error, step } => Some(error_text(error, *step)),
         other => chip_label(other),
     }
@@ -185,25 +186,27 @@ impl Render for UpdatePrompt {
                     .child(PROMPT_TITLE),
             )
             .child(div().child(prompt_message(&update.version)))
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(BUTTON_GAP))
-                    .child(
-                        Button::new(LATER_ID)
-                            .label(LATER_LABEL)
-                            .outline()
-                            .on_click(on_updater(&self.updater, AutoUpdater::dismiss)),
-                    )
-                    .child(
-                        Button::new(INSTALL_ID)
-                            .label(INSTALL_LABEL)
-                            .primary()
-                            .on_click(on_updater(&self.updater, AutoUpdater::install)),
-                    ),
-            )
+            .child(consent_controls(&self.updater))
     }
+}
+
+fn consent_controls(updater: &Entity<AutoUpdater>) -> gpui::Div {
+    div()
+        .flex()
+        .justify_end()
+        .gap(px(BUTTON_GAP))
+        .child(
+            Button::new(LATER_ID)
+                .label(LATER_LABEL)
+                .outline()
+                .on_click(on_updater(updater, AutoUpdater::dismiss)),
+        )
+        .child(
+            Button::new(INSTALL_ID)
+                .label(INSTALL_LABEL)
+                .primary()
+                .on_click(on_updater(updater, AutoUpdater::install)),
+        )
 }
 
 impl Render for UpdateSettings {
@@ -246,5 +249,9 @@ impl Render for UpdateSettings {
             .when_some(line, |section, line| {
                 section.child(div().text_color(muted).child(SharedString::from(line)))
             })
+            .when(
+                matches!(status, UpdateStatus::Available { .. }),
+                |section| section.child(consent_controls(&self.updater)),
+            )
     }
 }
