@@ -29,6 +29,9 @@ env:
 
 jobs:
   create-prerelease:
+    # Off on the GPUI branch, which has no Tauri app to build, until the GPUI
+    # release pipeline replaces this workflow. Every other job needs this one.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     outputs:
       release_id: ${{ steps.create.outputs.id }}

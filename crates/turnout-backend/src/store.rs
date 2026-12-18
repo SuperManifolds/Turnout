@@ -1,5 +1,5 @@
 //! The settings store the backend reads and writes: one flat JSON object of
-//! keys shared with the app (`settings.json`). The app shell supplies it.
+//! keys shared with the app (`settings.json`), opened by `turnout-settings`.
 
 use serde_json::Value;
 
@@ -12,4 +12,18 @@ pub trait SettingsStore: Send + Sync {
     fn set(&self, key: &str, value: Value);
     /// Writes the store to disk.
     fn save(&self) -> Result<(), String>;
+}
+
+impl SettingsStore for turnout_settings::Store {
+    fn get(&self, key: &str) -> Option<Value> {
+        turnout_settings::Store::get(self, key)
+    }
+
+    fn set(&self, key: &str, value: Value) {
+        turnout_settings::Store::set(self, key, value);
+    }
+
+    fn save(&self) -> Result<(), String> {
+        turnout_settings::Store::save(self).map_err(|e| e.to_string())
+    }
 }

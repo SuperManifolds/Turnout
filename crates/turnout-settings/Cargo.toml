@@ -1,0 +1,17 @@
+[package]
+name = "turnout-settings"
+version = "0.8.0"
+edition = "2024"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+dirs-next = "2.0"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3.20"

@@ -143,6 +143,9 @@ const WORKER_RESTART_DELAY_SECS: u64 = 1;
 /// rather than spinning forever (each restart burns a `WORKER_RESTART_DELAY_SECS`
 /// sleep + a re-render attempt); the renderer degrades to fewer workers.
 const MAX_WORKER_RESTARTS: u32 = 10;
+/// How long dropping the [`OrmHandle`] waits for the render workers to finish
+/// their current render and drop their renderers. A hung render is left behind.
+const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const CACHE_CONTROL: &str = "public, max-age=3600";
 /// Number of independently locked PNG cache shards. Requests are spread across
 /// shards by key hash so lookups and inserts rarely contend on a single lock.
@@ -362,6 +365,59 @@ struct Dispatch {
     queues: Mutex<Queues>,
     waiters: Mutex<Waiters>,
     cv: Condvar,
+    /// Set once, under the `queues` lock, when the server stops: workers return
+    /// and drop their renderers.
+    stopping: AtomicBool,
+    /// Render worker threads still running, and the signal of each one ending.
+    running: Mutex<usize>,
+    stopped: Condvar,
+}
+
+impl Dispatch {
+    fn new() -> Self {
+        Self {
+            queues: Mutex::new(Queues {
+                main: VecDeque::new(),
+                prefetch: VecDeque::new(),
+            }),
+            waiters: Mutex::new(HashMap::new()),
+            cv: Condvar::new(),
+            stopping: AtomicBool::new(false),
+            running: Mutex::new(0),
+            stopped: Condvar::new(),
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Tells every worker to stop and waits up to `timeout` for them to end, so
+    /// no renderer is still working when the process exits.
+    fn stop_workers(&self, timeout: Duration) {
+        {
+            let _queues = self.queues.lock().unpoison();
+            self.stopping.store(true, Ordering::SeqCst);
+        }
+        self.cv.notify_all();
+        let running = self.running.lock().unpoison();
+        let (running, wait) = self
+            .stopped
+            .wait_timeout_while(running, timeout, |running| *running > 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if wait.timed_out() {
+            tracing::warn!(
+                "{} ORM render workers were still busy at shutdown",
+                *running
+            );
+        }
+    }
+
+    /// Counts a worker thread that ends, waking a waiting [`stop_workers`](Self::stop_workers).
+    fn worker_ended(&self) {
+        *self.running.lock().unpoison() -= 1;
+        self.stopped.notify_all();
+    }
 }
 
 /// State shared across the render workers, PNG encoders, the HTTP layer, and the
@@ -541,6 +597,14 @@ pub struct OrmHandle {
     _shutdown_tx: watch::Sender<bool>,
     shared: Arc<OrmShared>,
     cache: Arc<TileCache>,
+    dispatch: Arc<Dispatch>,
+}
+
+/// Stops the render workers along with the HTTP server.
+impl Drop for OrmHandle {
+    fn drop(&mut self) {
+        self.dispatch.stop_workers(WORKER_STOP_TIMEOUT);
+    }
 }
 
 impl OrmHandle {
@@ -640,6 +704,17 @@ pub fn disabled_reason(
         .or_else(|| handle.and_then(OrmHandle::render_failure))
 }
 
+/// The ORM base URL to render from: `base` trimmed and without a trailing
+/// slash, so callers can append `/path`, or [`DEFAULT_ORM_BASE`] when unset.
+#[must_use]
+pub fn resolve_base(base: Option<&str>) -> String {
+    let raw = base
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_ORM_BASE);
+    raw.trim_end_matches('/').to_string()
+}
+
 pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + Sync>> {
     // mbgl's Vulkan backend crashes the whole process (an uncatchable C++ access
     // violation in `vk::DispatchLoaderDynamic::init`) when the Vulkan loader is
@@ -660,11 +735,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
         return Err("no working Vulkan GPU found (device creation failed); the OpenRailwayMap overlay can't render. Updating your graphics drivers usually fixes this.".into());
     }
 
-    let dispatch = Arc::new(Dispatch {
-        queues: Mutex::new(Queues { main: VecDeque::new(), prefetch: VecDeque::new() }),
-        waiters: Mutex::new(HashMap::new()),
-        cv: Condvar::new(),
-    });
+    let dispatch = Arc::new(Dispatch::new());
 
     let cache_dir = dirs_next::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -794,7 +865,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
 
     let state = Arc::new(OrmTileState {
         cache: Arc::clone(&cache),
-        dispatch,
+        dispatch: Arc::clone(&dispatch),
         shared: Arc::clone(&shared),
         watch,
         worker_count,
@@ -808,12 +879,14 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
             rt.block_on(run_server(listener, state2, shutdown_rx));
         })?;
 
-    Ok(OrmHandle { _shutdown_tx: shutdown_tx, shared, cache })
+    Ok(OrmHandle { _shutdown_tx: shutdown_tx, shared, cache, dispatch })
 }
 
 /// Starts render worker `i`, restarting it after a panic up to [`MAX_WORKER_RESTARTS`] times.
 fn spawn_render_worker(i: usize, ctx: Arc<WorkerCtx>) -> std::io::Result<()> {
-    std::thread::Builder::new()
+    *ctx.dispatch.running.lock().unpoison() += 1;
+    let dispatch = Arc::clone(&ctx.dispatch);
+    let spawned = std::thread::Builder::new()
         .name(format!("orm-render-{i}"))
         .spawn(move || {
             let slot = ctx.watch.register(i);
@@ -823,8 +896,9 @@ fn spawn_render_worker(i: usize, ctx: Arc<WorkerCtx>) -> std::io::Result<()> {
                     render_worker_inner(i, &ctx, &slot);
                 }));
                 match result {
-                    // Clean exit: the renderer is disabled, or the watchdog
-                    // replaced this worker while its render hung.
+                    // Clean exit: the renderer is disabled, the server is
+                    // stopping, or the watchdog replaced this worker while its
+                    // render hung.
                     Ok(()) => {
                         tracing::debug!("worker {i} exited cleanly");
                         break;
@@ -851,8 +925,12 @@ fn spawn_render_worker(i: usize, ctx: Arc<WorkerCtx>) -> std::io::Result<()> {
                     }
                 }
             }
-        })?;
-    Ok(())
+            ctx.dispatch.worker_ended();
+        });
+    if spawned.is_err() {
+        dispatch.worker_ended();
+    }
+    spawned.map(|_| ())
 }
 
 /// Replaces render workers whose render never returns (see `orm_watchdog`). A hung
@@ -861,6 +939,9 @@ fn run_watchdog(ctx: &Arc<WorkerCtx>) {
     let mut reported = false;
     loop {
         std::thread::sleep(WATCHDOG_INTERVAL);
+        if ctx.dispatch.is_stopping() {
+            return;
+        }
         if ctx.shared.take_due_trim(Instant::now()) {
             release_freed_memory();
         }
@@ -1094,14 +1175,18 @@ fn rebase_style(json: &str, base: &str) -> String {
 
 /// Blocks until a key is available, returning `(key, is_prefetch)`. Real requests
 /// (`main`, newest-first) take priority over speculative prefetches.
-fn pop_key_blocking(dispatch: &Dispatch) -> (Key, bool) {
+/// `None` once the server is stopping.
+fn pop_key_blocking(dispatch: &Dispatch) -> Option<(Key, bool)> {
     let mut q = dispatch.queues.lock().unpoison();
     loop {
+        if dispatch.is_stopping() {
+            return None;
+        }
         if let Some(k) = q.main.pop_back() {
-            return (k, false);
+            return Some((k, false));
         }
         if let Some(k) = q.prefetch.pop_back() {
-            return (k, true);
+            return Some((k, true));
         }
         q = dispatch.cv.wait(q).unpoison();
     }
@@ -1287,11 +1372,14 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
         LruCache::new(NonZeroUsize::new(FAILED_KEY_MEMORY).expect("nonzero"));
 
     loop {
+        if dispatch.is_stopping() {
+            return;
+        }
         // When both queues are empty, warm one unbuilt style (all 7 over successive
         // idle passes, `standard` first) then re-check so a real request never waits
         // behind a style build. Park only once every style for this generation is built.
-        let (key, is_prefetch) = if let Some(k) = try_pop_key(dispatch) {
-            k
+        let next = if let Some(k) = try_pop_key(dispatch) {
+            Some(k)
         } else {
             refresh_generation(&mut renderers, shared, &mut current_gen);
             match warm_renderer(&mut renderers, cache_path, shared) {
@@ -1312,6 +1400,9 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
                     return;
                 }
             }
+        };
+        let Some((key, is_prefetch)) = next else {
+            return;
         };
         let style = Arc::clone(&key.0);
         let (z, x, y) = (key.1, key.2, key.3);
@@ -1665,9 +1756,26 @@ impl OrmHandle {
     /// keeps these settings whatever the app is set to later.
     #[must_use]
     pub fn tilejson_url(&self) -> String {
-        let port = self.shared.bound_port.load(Ordering::SeqCst);
-        let options = turnout_core::orm_url::encode(&self.orm_options(), &url_base_state("orm"));
-        format!("http://127.0.0.1:{port}/orm/tilejson.json?{options}")
+        self.link_url(&self.query())
+    }
+
+    /// The canonical query for the current ORM options: the options that differ
+    /// from the style's defaults, as `turnout_core::orm_url::encode` writes them.
+    #[must_use]
+    pub fn query(&self) -> String {
+        turnout_core::orm_url::encode(&self.orm_options(), &url_base_state("orm"))
+    }
+
+    /// The `TileJSON` URL of a link frozen to `query`.
+    #[must_use]
+    pub fn link_url(&self, query: &str) -> String {
+        format!("http://127.0.0.1:{}/orm/tilejson.json?{query}", self.port())
+    }
+
+    /// The port the server is bound to. Set before [`start_blocking`] returns.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.shared.bound_port.load(Ordering::SeqCst)
     }
 
     /// Returns the port the ORM tile server actually bound to. The server binds on a
@@ -1735,6 +1843,27 @@ mod tests {
         let key = style_key("orm", Some("tracks=usage&nimbyScale=140"));
         assert_eq!(view_state(&embedded_default_state(), &key).get(NIMBY_SCALE_KEY), Some(&json!(140)));
         assert_eq!(embedded_default_state().get(NIMBY_SCALE_KEY), Some(&json!(100)), "the style declares 100%");
+    }
+
+    #[test]
+    fn stopping_wakes_idle_workers_and_waits_for_them() {
+        let dispatch = Arc::new(Dispatch::new());
+        let workers: Vec<_> = (0..3)
+            .map(|_| {
+                *dispatch.running.lock().unpoison() += 1;
+                let dispatch = Arc::clone(&dispatch);
+                std::thread::spawn(move || {
+                    let popped = pop_key_blocking(&dispatch);
+                    dispatch.worker_ended();
+                    popped.is_none()
+                })
+            })
+            .collect();
+        dispatch.stop_workers(Duration::from_secs(60));
+        assert_eq!(*dispatch.running.lock().unpoison(), 0, "every worker ended");
+        for worker in workers {
+            assert!(worker.join().expect("worker thread"), "an idle worker gets no key");
+        }
     }
 
     fn test_shared() -> OrmShared {
@@ -1944,6 +2073,7 @@ mod tests {
             _shutdown_tx: watch::channel(false).0,
             shared: Arc::new(test_shared()),
             cache: Arc::new(png_cache()),
+            dispatch: Arc::new(Dispatch::new()),
         };
         let generation = || handle.shared.generation.load(Ordering::SeqCst);
         let preset = json!({"tracks": "speed", "signals": ["main"], "platforms": "none"});

@@ -12,7 +12,7 @@ use crate::wms;
 
 mod persist;
 
-pub use persist::AppleCreds;
+pub use persist::{AppleCreds, SavedLayer};
 use persist::{
     HeldEntry, StoredGroup, StoredOverlays, load_saved, plan_group_ids, restore_layers, save_groups,
 };
@@ -25,6 +25,19 @@ pub struct OverlayState {
     /// The id the next new group gets. Only ever grows, and is saved with the
     /// groups, so an id (and its port) is never handed out twice.
     next_group_id: Mutex<u32>,
+    /// Stored groups the last restore couldn't serve because their port was
+    /// taken.
+    unserved: Mutex<Vec<UnservedGroup>>,
+}
+
+/// A stored group the restore couldn't serve on its fixed port. It stays saved
+/// and is never moved to another port.
+#[derive(Clone, Debug)]
+pub struct UnservedGroup {
+    pub id: u32,
+    pub name: String,
+    pub port: u16,
+    pub reason: String,
 }
 
 struct TileGroup {
@@ -73,6 +86,7 @@ impl OverlayState {
             groups: Mutex::new(Vec::new()),
             held_groups: Mutex::new(Vec::new()),
             next_group_id: Mutex::new(0),
+            unserved: Mutex::new(Vec::new()),
         }
     }
 
@@ -96,6 +110,7 @@ impl OverlayState {
             let _ = g.handle.shutdown_tx.send(true);
         }
         self.held_groups.lock().unpoison().clear();
+        self.unserved.lock().unpoison().clear();
     }
 
     /// Keeps a stored group entry this session doesn't serve, to write it back.
@@ -539,6 +554,41 @@ pub fn apply_apple_credentials(
     status
 }
 
+/// The stored groups the last restore couldn't serve because their port was taken.
+pub fn unserved_groups(state: &OverlayState) -> Vec<UnservedGroup> {
+    state.unserved.lock().unpoison().clone()
+}
+
+/// A layer's stored form, to put it back later with [`restore_layer`]. `None`
+/// when there is no such layer or it can't be saved (a file layer without a path).
+pub fn saved_layer(state: &OverlayState, group_id: u32, layer_id: u32) -> Option<SavedLayer> {
+    let groups = state.groups.lock().unpoison();
+    let group = groups.iter().find(|g| g.id == group_id)?;
+    let layers = group.handle.state.layers.read().unpoison();
+    layers
+        .iter()
+        .find(|l| l.id == layer_id)
+        .and_then(persist::saved_layer)
+}
+
+/// Adds a layer from its stored form to the end of group `group_id`, as a
+/// restore would, and saves.
+pub fn restore_layer(
+    state: &OverlayState,
+    store: &dyn SettingsStore,
+    group_id: u32,
+    layer: &SavedLayer,
+    apple: &AppleCreds,
+) -> CommandResult<OverlayStatus> {
+    let groups = state.groups.lock().unpoison();
+    let group = find_group(&groups, Some(group_id))?;
+    persist::restore_layer(&group.handle, layer, apple);
+    let status = build_status(&groups);
+    drop(groups);
+    save_groups(state, store);
+    Ok(status)
+}
+
 pub fn get_overlay_status(state: &OverlayState) -> OverlayStatus {
     let groups = state.groups.lock().unpoison();
     build_status(&groups)
@@ -607,6 +657,12 @@ async fn restore_groups<F, Fut>(
                     "overlay group '{}' (id {id}) isn't served this session ({e}); keeping it saved",
                     group.name
                 );
+                state.unserved.lock().unpoison().push(UnservedGroup {
+                    id,
+                    name: group.name.clone(),
+                    port,
+                    reason: e.to_string(),
+                });
                 state.hold_group(index, group.raw);
             }
         }

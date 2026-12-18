@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 turnout-core = { path = "../../core" }
+turnout-settings = { path = "../turnout-settings" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 dirs-next = "2.0"
@@ -35,6 +36,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sentry = { version = "0.49.6", default-features = false, features = ["backtrace", "contexts", "debug-images", "minidump", "panic", "reqwest", "rustls", "release-health", "tracing", "logs", "metrics"] }
 sysinfo = { version = "0.38.4", default-features = false, features = ["system", "disk"] }
 proj4rs = { version = "0.3.1", features = ["crs-definitions"] }
+
+[dev-dependencies]
+tempfile = "3.20"
 
 # Read the Vulkan driver (ICD) and implicit-layer registry for crash diagnostics.
 [target.'cfg(windows)'.dependencies]

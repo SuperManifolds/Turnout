@@ -14,17 +14,19 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use turnout_settings::keys;
+
 use crate::server_core::UnpoisonExt;
 use crate::store::SettingsStore;
 use crate::tile_server::{self, LayerKind, LayerProblem, SourceDef};
 
 use super::{MAX_GROUP_ID, OverlayState, parse_overlay_file, port_for_id};
 
-const STORE_KEY: &str = "overlay_groups";
+const STORE_KEY: &str = keys::OVERLAY_GROUPS;
 /// The group-id high-water mark: the id the next new group gets. Every id below
 /// it was handed out before, so a deleted group's id, and with it its port, is
 /// never given to another group.
-const NEXT_ID_KEY: &str = "overlay_next_group_id";
+const NEXT_ID_KEY: &str = keys::OVERLAY_NEXT_GROUP_ID;
 /// Substring unique to Apple's satellite tile host, used to tell a satellite Apple
 /// layer from a standard-map one when recovering `sat` from a legacy URL.
 const APPLE_SAT_MARKER: &str = "sat-cdn";
@@ -103,9 +105,11 @@ struct GroupFields {
     layers: Vec<Value>,
 }
 
+/// A layer in its stored form: what a save writes and a restore rebuilds. Kept
+/// by the app to put a removed layer back.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct SavedLayer {
+pub struct SavedLayer {
     name: String,
     visible: bool,
     opacity: f32,
@@ -309,7 +313,11 @@ pub(super) fn restore_layers(
     }
 }
 
-fn restore_layer(handle: &tile_server::ServerHandle, layer: &SavedLayer, apple: &AppleCreds) {
+pub(super) fn restore_layer(
+    handle: &tile_server::ServerHandle,
+    layer: &SavedLayer,
+    apple: &AppleCreds,
+) {
     // Capture the id the add actually assigned so the follow-up name/visibility/
     // opacity apply to THIS layer. A `.last()` guess would silently target the
     // previous layer whenever an add no-ops (e.g. a file whose geometry vanished
@@ -396,7 +404,7 @@ fn restore_file_layer(
 
 /// The persisted form of a live layer. File layers without a path can't be
 /// re-parsed on restore, so they have none.
-fn saved_layer(layer: &tile_server::Layer) -> Option<SavedLayer> {
+pub(super) fn saved_layer(layer: &tile_server::Layer) -> Option<SavedLayer> {
     let source = match &layer.source {
         SourceDef::Kmz { path: Some(p) } => SavedSource::Kmz { path: p.clone() },
         SourceDef::Shp { path: Some(p) } => SavedSource::Shp { path: p.clone() },
