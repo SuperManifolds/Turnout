@@ -26,6 +26,7 @@ mod navigation;
 mod pages;
 #[cfg(all(test, feature = "test-support"))]
 mod ui_tests;
+pub mod updates;
 mod view;
 
 use gpui_kit::{App, IntoElement, RenderOnce, Window};
@@ -36,7 +37,7 @@ use crate::assets::Lucide;
 pub use backend::fake;
 pub use backend::{BoxFuture, SettingsBackend};
 pub use navigation::{CATEGORY_ID, NAVIGATION_WIDTH, SEARCH_ID, SEARCH_PLACEHOLDER, navigation};
-pub use view::{AppleRefresh, SaveState, SettingsPages, TYPING_PAUSE};
+pub use view::{AppleRefresh, AppleRefreshResult, SaveState, SettingsPages, TYPING_PAUSE};
 
 gpui_kit::actions!(
     turnout_settings,
@@ -85,7 +86,7 @@ impl SettingsCategory {
     #[must_use]
     pub fn description(self) -> &'static str {
         match self {
-            Self::General => "How Turnout looks, and how it stays up to date.",
+            Self::General => "Map theme, closing the window and updates.",
             Self::StartWithNimby => "Open Turnout whenever NIMBY Rails starts from Steam.",
             Self::MapData => "Where Turnout gets railway data, and the key Apple Maps needs.",
             Self::GraphicsCard => "The graphics card Turnout draws the rail overlay with.",
@@ -109,7 +110,19 @@ impl SettingsCategory {
     #[must_use]
     pub fn keywords(self) -> &'static [&'static str] {
         match self {
-            Self::General => &["theme", "appearance", "dark", "light", "updates", "version"],
+            Self::General => &[
+                "theme",
+                "appearance",
+                "dark",
+                "light",
+                "updates",
+                "version",
+                "keep running",
+                "menu bar",
+                "tray",
+                "close",
+                "quit",
+            ],
             Self::StartWithNimby => &["steam", "launch options", "start", "open"],
             Self::MapData => &[
                 "rail overlay server",

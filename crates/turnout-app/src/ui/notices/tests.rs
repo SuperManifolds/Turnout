@@ -176,6 +176,24 @@ fn an_old_link_to_the_first_source_is_explained(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn disabling_keep_running_requests_quit_instead_of_a_tray_notice(cx: &mut TestAppContext) {
+    let backend = FakeNotices::new();
+    let window = open(cx, backend.clone(), FakeRailBackend::new());
+    let quits = counter::<QuitOnClose>(cx);
+    backend.quit_on_close.set(true);
+    let close = cx
+        .update_window(window.into(), |_, window, cx| first_close(window, cx))
+        .expect("window");
+    cx.run_until_parked();
+    assert!(
+        !close,
+        "the app handles quitting, including any confirmation"
+    );
+    assert_eq!(quits.get(), 1);
+    assert!(!backend.tray_notice_shown());
+}
+
+#[gpui_kit::test]
 fn the_first_close_explains_the_tray_once(cx: &mut TestAppContext) {
     let notices = FakeNotices::new();
     let window = open(cx, Rc::clone(&notices), FakeRailBackend::new());

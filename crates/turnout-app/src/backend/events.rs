@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use gpui_kit::{App, AsyncApp};
-use turnout_app::ui::{notices, rail, sources};
+use turnout_app::ui::{notices, rail, settings::AppleRefreshResult, sources};
 use turnout_backend::{BackendEvent, BackendEvents};
 
 use crate::tray;
@@ -52,11 +52,15 @@ fn follow_views(cx: &mut App) {
 fn handle(event: BackendEvent, cx: &mut App) {
     match event {
         BackendEvent::SettingsChanged(_) | BackendEvent::AppleTokenRefreshed => {
+            if matches!(event, BackendEvent::AppleTokenRefreshed) {
+                cx.set_global(AppleRefreshResult(Ok(())));
+            }
             sources::refresh(cx);
             super::refresh_preview(cx);
         }
         BackendEvent::AppleTokenRefreshFailed(reason) => {
             tracing::warn!("Apple Maps key refresh failed: {reason}");
+            cx.set_global(AppleRefreshResult(Err(reason)));
         }
         BackendEvent::ServerUnavailable(problem) => {
             tracing::warn!(

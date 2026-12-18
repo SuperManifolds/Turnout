@@ -5,6 +5,7 @@ use std::time::SystemTime;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -22,6 +23,7 @@ use crate::ui::workspace;
 
 pub const TITLE: &str = "Rail overlay";
 pub const SUBTITLE: &str = "OpenRailwayMap, drawn on your computer";
+const PREVIEW_LABEL: &str = "Show on the preview map";
 const CUSTOM_LABEL: &str = "Custom";
 const CUSTOM_HINT: &str = "Your own mix, set in Customize";
 const CUSTOMIZE_LABEL: &str = "Customize";
@@ -282,6 +284,15 @@ impl Render for RailPanel {
             .id(SECTION_ID)
             .gap(px(style::SPACE_LG))
             .child(Self::header(cx))
+            .child(
+                Switch::new("rail-preview")
+                    .label(PREVIEW_LABEL)
+                    .checked(self.state.read(cx).preview_visible())
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        this.state
+                            .update(cx, |state, cx| state.set_preview_visible(*on, cx));
+                    })),
+            )
             .child(self.presets(cx))
             .child(self.customize_row(cx))
             .child(self.copy_area(cx))

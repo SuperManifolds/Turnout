@@ -77,12 +77,13 @@ pub struct Preview {
 
 impl Preview {
     /// The servers' state now.
-    pub(super) fn read(facade: &Facade) -> Self {
+    pub(super) fn read(facade: &Facade, cx: &gpui_kit::App) -> Self {
         let orm = facade.orm_port().map(|port| OrmPreview {
             port,
             style: ORM_STYLE.to_owned(),
             query: facade.orm_query().unwrap_or_default(),
-            visible: true,
+            visible: turnout_app::ui::rail::state(cx)
+                .is_none_or(|rail| rail.read(cx).preview_visible()),
         });
         Self {
             orm,
@@ -93,7 +94,7 @@ impl Preview {
 
     /// Re-reads the servers' state, telling observers only when it changed.
     pub(super) fn refresh(&mut self, facade: &Facade, cx: &mut Context<Self>) {
-        let now = Self::read(facade);
+        let now = Self::read(facade, cx);
         if now != *self {
             *self = now;
             cx.notify();
@@ -162,6 +163,15 @@ fn revision(layers: &[LayerInfo]) -> u64 {
         layer.visible.hash(&mut hasher);
         layer.opacity.to_bits().hash(&mut hasher);
         layer.source_url.hash(&mut hasher);
+        // A repaired file keeps its layer id and has no source URL.
+        matches!(
+            layer.problem,
+            Some(
+                turnout_backend::tile_server::LayerProblem::FileMissing(_)
+                    | turnout_backend::tile_server::LayerProblem::FileUnreadable(_)
+            )
+        )
+        .hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -183,6 +193,19 @@ mod tests {
             problem: None,
             source_url: Some("https://tiles.example.com/{z}/{x}/{y}.png".to_owned()),
         }
+    }
+
+    #[test]
+    fn repairing_a_file_invalidates_the_preview() {
+        let mut file = layer(1, true, [10., 59., 11., 60.]);
+        file.source_url = None;
+        file.kind = LayerKind::GeoJson;
+        file.problem = Some(turnout_backend::tile_server::LayerProblem::FileMissing(
+            "stations.geojson".into(),
+        ));
+        let missing = revision(std::slice::from_ref(&file));
+        file.problem = None;
+        assert_ne!(missing, revision(&[file]));
     }
 
     fn info(layers: Vec<LayerInfo>) -> GroupInfo {

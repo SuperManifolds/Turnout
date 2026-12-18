@@ -1,5 +1,5 @@
 //! The inspector under the Map sources list: the selected map's problem with
-//! its fix, its opacity, and Zoom to, Move up, Move down and Remove. It sits
+//! its fix, name, opacity, Zoom to, Move to, Move up, Move down and Remove. It sits
 //! outside the scrolling list, so it stays in view however long the list is.
 
 use gpui_kit::component::button::Button;
@@ -92,21 +92,24 @@ fn card(
 ) -> AnyElement {
     v_flex()
         .id(INSPECTOR_ID)
+        .test_support()
         .flex_none()
         .p(px(PADDING))
         .gap(px(GAP))
         .bg(style::raised(cx))
         .border_t_1()
         .border_color(style::hairline(cx))
-        .child(header(panel, layer, cx))
+        .child(header(panel, sid, layer, cx))
         .children(problem(panel, sid, layer, cx))
         .child(opacity(layer.id, shown, slider, cx))
         .child(actions(panel, sid, layer, place, cx))
         .into_any_element()
 }
 
-fn header(panel: &Entity<SourcesPanel>, layer: &LayerInfo, cx: &App) -> impl IntoElement {
+fn header(panel: &Entity<SourcesPanel>, sid: u32, layer: &LayerInfo, cx: &App) -> impl IntoElement {
     let close = panel.clone();
+    let move_map = panel.clone();
+    let lid = layer.id;
     h_flex()
         .gap(px(GAP))
         .child(
@@ -131,6 +134,14 @@ fn header(panel: &Entity<SourcesPanel>, layer: &LayerInfo, cx: &App) -> impl Int
                 .small()
                 .child(model::kind_label(layer.kind)),
         )
+        .child(super::edit::rename_button(panel.clone(), sid, Some(lid)))
+        .child(
+            style::button("inspector-move-to", ButtonRole::Ghost, copy::MOVE_TO, cx)
+                .disabled(panel.read(cx).snapshot.sources.len() < 2)
+                .on_click(move |_, window, cx| {
+                    super::edit::move_dialog(&move_map, sid, lid, window, cx);
+                }),
+        )
         .child(
             style::icon_button(INSPECTOR_CLOSE_ID, IconName::Close, copy::CLOSE_INSPECTOR)
                 .on_click(move |_, _, cx| close.update(cx, SourcesPanel::deselect)),
@@ -151,14 +162,14 @@ fn problem(
     let fix = note.action.map(|action| {
         let panel = panel.clone();
         let label = match action {
-            ProblemAction::Remove => copy::REMOVE_LAYER,
+            ProblemAction::Locate => copy::LOCATE,
             ProblemAction::ZoomTo => copy::ZOOM_TO,
             ProblemAction::OpenSettings => copy::OPEN_SETTINGS,
         };
         style::button(INSPECTOR_FIX_ID, ButtonRole::Secondary, label, cx).on_click(
             move |_, _, cx| {
                 panel.update(cx, |panel, cx| match action {
-                    ProblemAction::Remove => panel.change(cx, |b| b.remove_layer(sid, lid)),
+                    ProblemAction::Locate => panel.locate(sid, lid, cx),
                     ProblemAction::ZoomTo => cx.emit(SourcesEvent::ZoomTo(bbox)),
                     ProblemAction::OpenSettings => cx.emit(SourcesEvent::OpenSettings),
                 });

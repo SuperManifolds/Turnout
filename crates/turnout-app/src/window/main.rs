@@ -88,6 +88,13 @@ pub fn open_handle(cx: &mut App) -> Option<gpui_kit::AnyWindowHandle> {
     }
 }
 
+/// Linux title bar and menu closes bypass the native should-close callback.
+pub fn close(window: &mut Window, cx: &mut App) {
+    if notices::first_close(window, cx) {
+        window.remove_window();
+    }
+}
+
 /// The main window's root view. It holds no state that has to survive a
 /// close: models live in app-level globals, and the map reopens at the saved
 /// view.
@@ -194,27 +201,30 @@ impl MainWindow {
             .items_center()
             .child(leading)
             .child(workspace::page_controls());
-        TitleBar::new().child(pages).child(
-            h_flex()
-                .px(px(BAR_PADDING))
-                .gap_1()
-                .items_center()
-                .child(NimbyChip)
-                .children(self.update_chip.clone())
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(HelpMenu)
-                .child(
-                    Button::new("open-settings")
-                        .icon(IconName::Settings)
-                        .small()
-                        .ghost()
-                        .tooltip("Settings")
-                        .on_click(|_, _, cx| {
-                            super::settings::show(SettingsCategory::General, cx);
-                        }),
-                )
-                .text_color(cx.theme().foreground),
-        )
+        TitleBar::new()
+            .on_close_window(|_, window, cx| close(window, cx))
+            .child(pages)
+            .child(
+                h_flex()
+                    .px(px(BAR_PADDING))
+                    .gap_1()
+                    .items_center()
+                    .child(NimbyChip)
+                    .children(self.update_chip.clone())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(HelpMenu)
+                    .child(
+                        Button::new("open-settings")
+                            .icon(IconName::Settings)
+                            .small()
+                            .ghost()
+                            .tooltip("Settings")
+                            .on_click(|_, _, cx| {
+                                super::settings::show(SettingsCategory::General, cx);
+                            }),
+                    )
+                    .text_color(cx.theme().foreground),
+            )
     }
 }
 

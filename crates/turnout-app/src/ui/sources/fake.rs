@@ -22,6 +22,10 @@ const WORLD: [f64; 4] = [-180.0, -85.0, 180.0, 85.0];
 pub enum Call {
     CreateSource(String),
     DeleteSource(u32),
+    RenameSource(u32, String),
+    RenameLayer(u32, u32, String),
+    TransferLayer(u32, u32, u32),
+    RelinkFile(u32, u32, PathBuf),
     MoveSource(u32, Direction),
     SetSourceVisible(u32, bool),
     AddLayer(u32, NewLayer),
@@ -159,6 +163,47 @@ impl SourcesBackend for FakeSources {
     fn delete_source(&self, source: u32) -> SourcesSnapshot {
         self.record(Call::DeleteSource(source));
         self.change(|snapshot| snapshot.sources.retain(|s| s.id != source))
+    }
+
+    fn rename_source(&self, source: u32, name: String) -> SourcesSnapshot {
+        self.record(Call::RenameSource(source, name.clone()));
+        self.change_source(source, |s| s.name = name)
+    }
+
+    fn rename_layer(&self, source: u32, layer: u32, name: String) -> SourcesSnapshot {
+        self.record(Call::RenameLayer(source, layer, name.clone()));
+        self.change_layer(source, layer, |l| l.name = name)
+    }
+
+    fn transfer_layer(
+        &self,
+        source: u32,
+        layer: u32,
+        destination: u32,
+    ) -> Result<SourcesSnapshot, String> {
+        self.record(Call::TransferLayer(source, layer, destination));
+        let mut snapshot = self.snapshot.borrow_mut();
+        let mut moved = snapshot
+            .source(source)
+            .and_then(|s| s.layers.iter().find(|l| l.id == layer))
+            .cloned()
+            .ok_or("Map not found")?;
+        let dest = snapshot
+            .sources
+            .iter_mut()
+            .find(|s| s.id == destination)
+            .ok_or("Destination not found")?;
+        moved.id = dest.layers.iter().map(|l| l.id + 1).max().unwrap_or(0);
+        dest.layers.push(moved);
+        if let Some(from) = snapshot.sources.iter_mut().find(|s| s.id == source) {
+            from.layers.retain(|l| l.id != layer);
+        }
+        Ok(snapshot.clone())
+    }
+
+    fn relink_file(&self, source: u32, layer: u32, path: PathBuf) -> Reply<SourcesSnapshot> {
+        self.record(Call::RelinkFile(source, layer, path));
+        reply(self.change_layer(source, layer, |l| l.problem = None))
     }
 
     fn move_source(&self, source: u32, direction: Direction) -> SourcesSnapshot {

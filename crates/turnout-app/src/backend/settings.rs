@@ -8,7 +8,7 @@ use turnout_app::ui::settings::model::{
 use turnout_app::ui::settings::{BoxFuture, SettingsBackend};
 use turnout_backend::gpu::GpuInfo;
 use turnout_backend::nimby_launch::NimbyLaunchSetup;
-use turnout_settings::Settings;
+use turnout_settings::{CloseAction, Settings};
 
 use super::Facade;
 
@@ -67,6 +67,7 @@ impl SettingsBackend for Facade {
 /// The stored settings as the pages show them.
 fn app_settings(settings: &Settings) -> AppSettings {
     AppSettings {
+        keep_running: settings.on_close == CloseAction::KeepRunning,
         map_theme: MapTheme::from_key(&settings.map_theme),
         orm_base_url: settings.orm_base_url.clone(),
         gpu_adapter: settings.gpu_adapter.clone(),
@@ -82,6 +83,11 @@ fn app_settings(settings: &Settings) -> AppSettings {
 
 /// Writes the pages' fields into `stored`, leaving every other field alone.
 fn apply(settings: &AppSettings, stored: &mut Settings) {
+    stored.on_close = if settings.keep_running {
+        CloseAction::KeepRunning
+    } else {
+        CloseAction::Quit
+    };
     settings.map_theme.key().clone_into(&mut stored.map_theme);
     stored.orm_base_url.clone_from(&settings.orm_base_url);
     stored.gpu_adapter.clone_from(&settings.gpu_adapter);
@@ -130,10 +136,16 @@ mod tests {
         stored.network.check_for_updates = false;
         stored.orm_controls = "toolbar".to_owned();
         let mut page = app_settings(&stored);
+        page.keep_running = false;
+        page.apple.auto_refresh = true;
+        page.apple.map_version = Some("10518".into());
         page.map_theme = MapTheme::Dark;
         page.orm_base_url = Some("https://orm.example.net".to_owned());
         page.crash_reporting = false;
         apply(&page, &mut stored);
+        assert_eq!(stored.on_close, CloseAction::Quit);
+        assert!(stored.network.apple_auto_refresh);
+        assert_eq!(stored.apple_map_version.as_deref(), Some("10518"));
         assert_eq!(stored.map_theme, "dark");
         assert_eq!(
             stored.orm_base_url.as_deref(),

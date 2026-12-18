@@ -63,11 +63,20 @@ pub struct OrmLink {
     pub copied_at: String,
 }
 
+/// What to do when the user closes the main window.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseAction {
+    KeepRunning,
+    Quit,
+}
+
 /// Every setting the app reads. [`load`] reads it, [`apply_preferences`] writes
 /// the preferences in it, and each app-state field has its own setter.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    pub on_close: CloseAction,
     pub map_theme: String,
     pub apple_access_key: Option<String>,
     pub apple_map_version: Option<String>,
@@ -93,6 +102,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            on_close: CloseAction::KeepRunning,
             map_theme: DEFAULT_MAP_THEME.to_owned(),
             apple_access_key: None,
             apple_map_version: None,
@@ -124,6 +134,7 @@ fn read<T: serde::de::DeserializeOwned>(store: &Store, key: &str) -> Option<T> {
 pub fn load(store: &Store) -> Settings {
     let defaults = Settings::default();
     Settings {
+        on_close: read(store, keys::ON_CLOSE).unwrap_or(defaults.on_close),
         map_theme: read(store, keys::MAP_THEME).unwrap_or(defaults.map_theme),
         apple_access_key: read(store, keys::APPLE_ACCESS_KEY),
         apple_map_version: read(store, keys::APPLE_MAP_VERSION),
@@ -166,6 +177,7 @@ pub fn apply_preferences(store: &Store, settings: &Settings) -> std::io::Result<
     let gpu_was: Option<String> = read(store, keys::GPU_ADAPTER);
     let network = &settings.network;
     store.set(keys::CHECK_FOR_UPDATES, json!(network.check_for_updates));
+    store.set(keys::ON_CLOSE, json!(settings.on_close));
     store.set(keys::MAP_THEME, json!(settings.map_theme));
     store.set(keys::APPLE_AUTO_REFRESH, json!(network.apple_auto_refresh));
     store.set(keys::ORM_BASE_URL, json!(settings.orm_base_url));
@@ -333,6 +345,16 @@ mod tests {
         assert_eq!(settings.map_view, None);
         assert_eq!(settings.orm_links, []);
         assert_eq!(orm_options(&store)["tracks"], json!("speed"));
+    }
+
+    #[test]
+    fn keep_running_defaults_on_for_existing_users_and_persists_an_opt_out() {
+        let (_dir, store) = store_with(FIXTURE);
+        let mut settings = load(&store);
+        assert_eq!(settings.on_close, CloseAction::KeepRunning);
+        settings.on_close = CloseAction::Quit;
+        apply_preferences(&store, &settings).expect("save");
+        assert_eq!(load(&Store::open(store.path())).on_close, CloseAction::Quit);
     }
 
     #[test]

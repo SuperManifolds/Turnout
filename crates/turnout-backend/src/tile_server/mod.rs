@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
-use crate::error::{CommandError, CommandResult};
+use crate::error::CommandResult;
 use crate::server_core::{self, UnpoisonExt};
 
 use axum::Router;
@@ -21,12 +21,14 @@ use turnout_core::kml::OverlayData;
 mod activity;
 mod cache;
 mod fetch;
+mod file;
 mod health;
 mod render;
 #[cfg(test)]
 mod tests;
 
 pub use activity::NimbyActivity;
+pub(crate) use file::FileLayer;
 pub use health::{LayerHealth, LayerProblem};
 
 use activity::ServedClock;
@@ -246,14 +248,9 @@ impl ServerHandle {
     /// carries no drawable geometry (no bounding box) and nothing was added.
     #[must_use]
     pub fn add_kmz_layer(&self, data: OverlayData, path: Option<String>, kind: LayerKind) -> Option<u32> {
-        let bbox = data.bbox()?;
         let name = data.name.clone().unwrap_or_else(|| "Overlay".to_string());
-        let images = decode_images(&data);
-        let id = self.next_id();
-        let source = SourceDef::file(kind, path);
-        self.state.runtime.write().unpoison().insert(id, RuntimeData::File { data, images });
-        self.push_layer(Layer { id, name, bbox, visible: true, opacity: 1.0, source });
-        Some(id)
+        let file = FileLayer::geometry(data, path, kind)?;
+        Some(self.add_file(file, name))
     }
 
     pub(crate) fn add_wms_layer(&self, base_url: String, layer_name: String, crs: String, display_name: String) -> u32 {
@@ -293,31 +290,7 @@ impl ServerHandle {
     }
 
     pub fn add_mbtiles_layer(&self, path: String, display_name: String) -> CommandResult<u32> {
-        let conn = rusqlite::Connection::open_with_flags(
-            &path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ).map_err(|e| CommandError::Io(format!("Failed to open MBTiles: {e}")))?;
-
-        let bbox = conn.query_row(
-            "SELECT value FROM metadata WHERE name = 'bounds'",
-            [],
-            |row| row.get::<_, String>(0),
-        ).ok().and_then(|s| {
-            let parts: Vec<f64> = s.split(',').filter_map(|p| p.parse().ok()).collect();
-            if parts.len() == 4 { Some((parts[0], parts[1], parts[2], parts[3])) } else { None }
-        }).unwrap_or(WEB_MERCATOR_EXTENT);
-
-        let max_zoom = conn.query_row(
-            "SELECT MAX(zoom_level) FROM tiles", [],
-            |row| row.get::<_, u8>(0),
-        ).unwrap_or(22);
-
-        let id = self.next_id();
-        self.push_layer(Layer {
-            id, name: display_name, bbox, visible: true, opacity: 1.0,
-            source: SourceDef::MbTiles { path, max_zoom },
-        });
-        Ok(id)
+        Ok(self.add_file(FileLayer::mbtiles(path)?, display_name))
     }
 
     /// Adds a saved layer whose source couldn't be restored (a missing file, an
@@ -372,15 +345,16 @@ impl ServerHandle {
     /// Remove a layer and hand back its definition plus any runtime data, so the
     /// caller can move both to another group's server.
     #[must_use]
-    pub fn take_layer(&self, id: u32) -> Option<(Layer, Option<RuntimeData>)> {
+    pub fn take_layer(&self, id: u32) -> Option<(Layer, Option<RuntimeData>, Option<LayerHealth>)> {
         let mut layers = self.state.layers.write().unpoison();
         let idx = layers.iter().position(|l| l.id == id)?;
         let layer = layers.remove(idx);
         drop(layers);
         let runtime = self.state.runtime.write().unpoison().remove(&id);
-        self.state.health.lock().unpoison().remove(&id);
+        let health = self.state.health.lock().unpoison().remove(&id);
+        self.evict_remote_cache(id);
         self.clear_cache();
-        Some((layer, runtime))
+        Some((layer, runtime, health))
     }
 
     pub(crate) fn move_layer_up(&self, id: u32) -> bool {
@@ -403,13 +377,18 @@ impl ServerHandle {
         true
     }
 
-    pub fn insert_layer(&self, layer: Layer, runtime: Option<RuntimeData>) {
-        let mut next = self.state.next_id.lock().unpoison();
-        if layer.id >= *next {
-            *next = layer.id + 1;
+    /// Layer ids and cache keys are local to each server. Never reuse the
+    /// source id: it can already belong to a layer at the destination.
+    pub fn insert_layer(
+        &self,
+        mut layer: Layer,
+        runtime: Option<RuntimeData>,
+        health: Option<LayerHealth>,
+    ) {
+        layer.id = self.next_id();
+        if let Some(health) = health {
+            self.state.health.lock().unpoison().insert(layer.id, health);
         }
-        drop(next);
-        self.state.health.lock().unpoison().remove(&layer.id);
         if let Some(rt) = runtime {
             self.state.runtime.write().unpoison().insert(layer.id, rt);
         }

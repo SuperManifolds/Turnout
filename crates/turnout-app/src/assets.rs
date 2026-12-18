@@ -26,6 +26,7 @@ gpui_kit::assets::icon_assets!(
         Grid2x2,
         Link,
         CircleQuestionMark,
+        Pencil,
         Trash,
     ]
 );

@@ -18,8 +18,8 @@ pub use paths::{
     APP_IDENTIFIER, SETTINGS_FILE, default_path, read_raw, read_raw_default, stored_gpu_adapter,
 };
 pub use settings::{
-    MapView, NetworkSettings, ORM_CONTROLS, Onboarding, OrmLink, PreferenceChanges, Settings,
-    add_orm_link, apply_preferences, forget_orm_link, load, orm_links, orm_options,
+    CloseAction, MapView, NetworkSettings, ORM_CONTROLS, Onboarding, OrmLink, PreferenceChanges,
+    Settings, add_orm_link, apply_preferences, forget_orm_link, load, orm_links, orm_options,
     rename_orm_link, set_check_for_updates, set_existing_user_banner_dismissed, set_map_view,
     set_onboarding, set_orm_options, set_tray_notice_shown,
 };

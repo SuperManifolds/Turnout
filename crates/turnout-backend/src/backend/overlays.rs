@@ -238,6 +238,28 @@ impl Backend {
         })
     }
 
+    /// Reconnects a missing or unreadable file without deleting the layer.
+    pub fn relink_file(
+        &self,
+        group_id: u32,
+        layer_id: u32,
+        path: PathBuf,
+    ) -> impl Future<Output = CommandResult<OverlayStatus>> + Send + 'static {
+        self.spawn(move |inner| async move {
+            tokio::task::spawn_blocking(move || {
+                overlay::relink_file(
+                    &inner.overlays,
+                    inner.store.as_ref(),
+                    group_id,
+                    layer_id,
+                    path_string(&path)?,
+                )
+            })
+            .await
+            .map_err(|e| CommandError::Other(format!("Couldn't load the file: {e}")))?
+        })
+    }
+
     pub fn move_layer(
         &self,
         layer_id: u32,

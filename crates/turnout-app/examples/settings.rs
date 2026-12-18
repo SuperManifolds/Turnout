@@ -39,6 +39,11 @@ impl SettingsWindow {
         let backend = Rc::new(FakeSettings::new(sample_settings()));
         let pages = cx.new(|cx| {
             let mut pages = SettingsPages::new(backend, window, cx);
+            let updates = cx.new(|_| settings::updates::ExampleUpdates {
+                enabled: true,
+                checked: false,
+            });
+            pages.set_updates_section(updates.into(), cx);
             pages.set_category(category, cx);
             pages
         });

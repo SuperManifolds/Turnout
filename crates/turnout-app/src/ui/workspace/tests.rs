@@ -17,7 +17,7 @@ use crate::ui::notices::{self, seam::fake::FakeNotices};
 use crate::ui::rail::seam::fake::FakeRailBackend;
 use crate::ui::rail::{self, RailBackend};
 use crate::ui::sources::backend::{
-    LayerInfo, LayerKind, LayerProblem, NimbyActivity, SourceInfo, SourcesSnapshot,
+    LayerInfo, LayerKind, LayerProblem, NimbyActivity, SourceInfo, SourcesBackend, SourcesSnapshot,
 };
 use crate::ui::sources::fake::{Call, FakeSources};
 use crate::ui::sources::panel::{
@@ -282,16 +282,95 @@ fn the_sources_tab_counts_problems_and_the_inspector_fixes_the_selected_map(
     assert_eq!(
         label(cx, window, INSPECTOR_PROBLEM_ID).as_deref(),
         Some(
-            "File not found: /Users/kari/Maps/station-plans.geojson. It was moved or deleted. Put it back, or remove this map and add the file again."
+            "File not found: /Users/kari/Maps/station-plans.geojson. Choose the file at its new location to keep this map’s settings."
         )
     );
     click(cx, window, INSPECTOR_FIX_ID);
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    assert_eq!(sources.calls(), Vec::<Call>::new());
+    assert!(has(cx, window, INSPECTOR_PROBLEM_ID));
+    let dir = tempfile::tempdir().expect("temporary map folder");
+    let path = dir.path().join("station-plans.geojson");
+    std::fs::write(&path, r#"{"type":"Point","coordinates":[10.75,59.91]}"#).expect("write map");
+    click(cx, window, INSPECTOR_FIX_ID);
+    cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+    cx.run_until_parked();
+    assert_eq!(sources.calls(), vec![Call::RelinkFile(1, 2, path)]);
+    assert!(has(cx, window, INSPECTOR_ID));
+    assert!(!has(cx, window, INSPECTOR_PROBLEM_ID));
+    assert!(!has(cx, window, "workspace-badge-1"));
+    click(cx, window, "inspector-remove");
     assert!(sources.calls().contains(&Call::RemoveLayer(1, 2)));
     assert!(
         !has(cx, window, INSPECTOR_ID),
         "the removed map's inspector closes"
     );
     assert!(!has(cx, window, "workspace-badge-1"));
+}
+
+#[gpui_kit::test]
+fn renaming_a_source_and_a_layer_updates_the_inspector(cx: &mut TestAppContext) {
+    let sources = tracing_source();
+    let window = open(
+        cx,
+        finished_guide(),
+        sources.clone(),
+        FakeRailBackend::new(),
+    );
+    click_tab(cx, window, Page::MapSources);
+    click(cx, window, "layer-name-1-1");
+    cx.update(|cx| cx.set_reduce_motion(true));
+    for (button, name) in [
+        ("source-rename-1", "Old Oslo"),
+        ("inspector-rename", "Station survey"),
+    ] {
+        click(cx, window, button);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("rename-input", cx);
+            window.press("secondary-a", cx);
+            window.input(name, cx);
+            window.within("dialog").click("ok", cx);
+        })
+        .expect("open window");
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        sources.calls(),
+        vec![
+            Call::RenameSource(1, "Old Oslo".into()),
+            Call::RenameLayer(1, 1, "Station survey".into())
+        ]
+    );
+    assert_eq!(
+        label(cx, window, INSPECTOR_NAME_ID).as_deref(),
+        Some("Station survey")
+    );
+}
+
+#[gpui_kit::test]
+fn moving_a_map_keeps_the_inspector_on_the_destination(cx: &mut TestAppContext) {
+    let sources = tracing_source();
+    let window = open(
+        cx,
+        finished_guide(),
+        sources.clone(),
+        FakeRailBackend::new(),
+    );
+    click_tab(cx, window, Page::MapSources);
+    click(cx, window, "new-source");
+    click(cx, window, "layer-name-1-1");
+    cx.update(|cx| cx.set_reduce_motion(true));
+    click(cx, window, "inspector-move-to");
+    assert!(!has(cx, window, "move-to-1"));
+    click(cx, window, "move-to-2");
+    let snapshot = sources.snapshot();
+    assert_eq!(snapshot.sources[0].layers.len(), 1);
+    assert_eq!(snapshot.sources[1].layers[0].name, "Oslo 1938 survey");
+    click(cx, window, "inspector-remove");
+    assert_eq!(sources.calls().last(), Some(&Call::RemoveLayer(2, 0)));
 }
 
 #[gpui_kit::test]

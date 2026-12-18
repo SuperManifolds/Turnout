@@ -23,6 +23,7 @@ pub const ORM_CONTROLS: &str = "orm_controls";
 pub const ORM_LINKS: &str = "orm_links";
 
 // Preferences.
+pub const ON_CLOSE: &str = "on_close";
 pub const MAP_THEME: &str = "map_theme";
 pub const GPU_ADAPTER: &str = "gpu_adapter";
 pub const CHECK_FOR_UPDATES: &str = "check_for_updates";

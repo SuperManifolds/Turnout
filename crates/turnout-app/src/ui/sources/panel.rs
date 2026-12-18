@@ -26,6 +26,7 @@ use super::model::{self, HeldKind, StatusDot};
 use crate::ui::alert::{self, Alert};
 use crate::ui::style::{self, ButtonRole, Tone};
 
+mod edit;
 mod inspector;
 
 pub use inspector::{
@@ -365,6 +366,7 @@ impl SourcesPanel {
                             .min_w_0()
                             .truncate(),
                     )
+                    .child(edit::rename_button(cx.entity(), sid, None))
                     .child(
                         style::icon_button(
                             id("source-visible", sid),

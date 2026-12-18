@@ -94,6 +94,11 @@ impl NoticesBackend for Facade {
         }
     }
 
+    fn keep_running(&self) -> bool {
+        turnout_backend::Backend::settings(self).on_close
+            == turnout_settings::CloseAction::KeepRunning
+    }
+
     fn tray_notice_shown(&self) -> bool {
         turnout_backend::Backend::settings(self).tray_notice_shown
     }
