@@ -20,8 +20,6 @@ on:
   push:
     tags:
       - "v1.0.0-rc*"
-    # TEMPORARY (P7b development): test runs of the branch, like pull requests.
-    branches: [gpui/p7b]
   pull_request:
     branches: [gpui-1.0]
     paths:
