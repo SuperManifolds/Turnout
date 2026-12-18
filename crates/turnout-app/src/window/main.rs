@@ -12,7 +12,8 @@ use gpui_kit::{
 use turnout_app::map::TileMap;
 use turnout_app::map::basemap::BaseMap;
 use turnout_app::ui::help::{HelpMenu, ReportProblem};
-use turnout_app::ui::rail::NimbyChip;
+use turnout_app::ui::rail::model::ORM_PORT;
+use turnout_app::ui::rail::{self, NimbyChip};
 use turnout_app::ui::sources::panel::SourcesEvent;
 use turnout_app::ui::workspace;
 use turnout_core::web_mercator::LngLatBounds;
@@ -29,6 +30,10 @@ const HEIGHT: f32 = 800.0;
 const MIN_WIDTH: f32 = 640.0;
 const MIN_HEIGHT: f32 = 480.0;
 const TITLE_GAP: f32 = 8.0;
+const STATUS_DOT: f32 = 7.0;
+const STATUS_DOT_GAP: f32 = 6.0;
+/// Where NIMBY Rails reaches the rail overlay, shown in the status bar.
+const ORM_HOST: &str = "127.0.0.1";
 const STATUS_BAR_HEIGHT: f32 = 26.0;
 const BAR_PADDING: f32 = 12.0;
 /// Where the update prompt sits over the map, from the window's top right.
@@ -320,8 +325,23 @@ fn status_bar(cx: &App) -> impl IntoElement {
         .text_color(theme.muted_foreground)
         .border_t_1()
         .border_color(theme.status_bar_border)
-        .child(backend::status_line(cx))
-        .child(format!("Turnout {}", crate::VERSION))
+        .child(
+            h_flex()
+                .gap(px(STATUS_DOT_GAP))
+                .child(overlay_dot(cx))
+                .child(backend::status_line(cx)),
+        )
+        .child(format!("{ORM_HOST}:{ORM_PORT}"))
+}
+
+/// Green while the rail overlay draws, amber when it can't.
+fn overlay_dot(cx: &App) -> impl IntoElement {
+    let ready = rail::state(cx).is_some_and(|rail| rail.read(cx).unavailable().is_none());
+    let theme = cx.theme();
+    div()
+        .size(px(STATUS_DOT))
+        .rounded_full()
+        .bg(if ready { theme.success } else { theme.warning })
 }
 
 #[cfg(all(test, feature = "test-support"))]
