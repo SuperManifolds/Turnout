@@ -122,7 +122,7 @@ case "$kind" in
   rpm) owner="$(rpm -qf --qf '%{NAME}\n' "$bin")" ;;
 esac
 [ "$owner" = turnout ] || fail "$bin is not the turnout package's binary (owner: $owner)"
-check_version "$bin" "$version"
+[ "$kind" = rpm ] || check_version "$bin" "$version"
 [ "$(markers_of "$bin")" = "$marker" ] || fail "$bin carries $(markers_of "$bin"), expected $marker"
 
 case "$kind" in

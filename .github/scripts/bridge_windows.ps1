@@ -183,27 +183,28 @@ function Get-MsiEntries {
     }
 }
 
-# Waits until the installer has replaced the exe with $Expected and finished
-# registering it, then checks the uninstall entry or the MSI product.
+# The installers that may still run: the NSIS setup the updater downloaded, or
+# msiexec outside session 0.
+function Get-Installers {
+    Get-Process | Where-Object {
+        ($_.ProcessName -like 'Turnout*installer*') -or ($_.ProcessName -like 'Turnout*setup*') -or
+        (($_.ProcessName -eq 'msiexec') -and ($_.SessionId -ne 0))
+    }
+}
+
+# Waits for the installer to finish, then checks that the exe is $Expected and
+# that the uninstall entry or the MSI product says so. The exe only runs once no
+# installer does: a running copy makes the NSIS installer ask to close it.
 function Assert-Installed([string] $Expected, [string] $ExpectedMsi) {
     $deadline = (Get-Date).AddSeconds($InstallTimeoutSeconds)
+    while ((Get-Date) -lt $deadline -and (Get-Installers)) { Start-Sleep -Seconds 2 }
+    if (Get-Installers) { Fail "the installer is still running after $InstallTimeoutSeconds s" }
     $reported = ''
-    while ((Get-Date) -lt $deadline) {
-        if (Test-Path $exe) {
-            try { $reported = Invoke-App $exe @('--version') } catch { $reported = '' }
-            if ($reported -eq $Expected) { break }
-        }
-        Start-Sleep -Seconds 5
+    for ($attempt = 1; $attempt -le 3 -and $reported -ne $Expected; $attempt++) {
+        try { $reported = Invoke-App $exe @('--version') } catch { $reported = '' }
+        if ($reported -ne $Expected) { Start-Sleep -Seconds 5 }
     }
     if ($reported -ne $Expected) { Fail "--version printed '$reported', expected '$Expected'" }
-    # Let the installer finish writing its registry entries after the files.
-    $installers = {
-        Get-Process | Where-Object {
-            ($_.ProcessName -like "Turnout-*-installer*") -or ($_.ProcessName -like 'Turnout*setup*') -or
-            (($_.ProcessName -eq 'msiexec') -and ($_.SessionId -ne 0))
-        }
-    }
-    while ((Get-Date) -lt $deadline -and (& $installers)) { Start-Sleep -Seconds 2 }
 
     Assert-Marker $exe
     if ($Kind -eq 'nsis') {
@@ -266,11 +267,12 @@ Write-Output '::endgroup::'
 if (-not (Select-String -Path $log -SimpleMatch -Quiet "probe: installing $Version over 0.8.0")) {
     Fail "the probe did not start installing $Version"
 }
-Assert-Installed $Version $MsiVersion
 
 Write-Output "::group::relaunched $Version"
-$relaunched = Wait-Instance $StartTimeoutSeconds
+# The installer relaunches the app once it has replaced its files.
+$relaunched = Wait-Instance $InstallTimeoutSeconds
 if ($relaunched -eq 0) { Fail 'the installer did not relaunch the candidate' }
+Assert-Installed $Version $MsiVersion
 Assert-Exe $relaunched $exe
 Assert-Tiles
 Assert-StoreIntact $Fixture
