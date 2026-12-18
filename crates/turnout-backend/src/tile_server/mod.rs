@@ -30,7 +30,7 @@ mod tests;
 
 pub use activity::NimbyActivity;
 pub(crate) use file::FileLayer;
-pub use health::{LayerHealth, LayerProblem, ServerMessage};
+pub use health::{LAYER_HEALTH_TARGET, LayerHealth, LayerProblem, ServerMessage};
 
 use activity::ServedClock;
 use cache::{RemoteCache, layer_key};
@@ -750,13 +750,13 @@ fn visible_inputs(state: &TileState) -> Vec<(u32, f32, LayerInput)> {
                 SourceDef::Xyz { url_template }
                 | SourceDef::Wmts { url_template }
                 | SourceDef::Bing { url_template } => {
-                    LayerInput::Remote(RemoteReq::Xyz(url_template.clone()))
+                    LayerInput::Remote(RemoteReq::Xyz(url_template.clone(), layer.kind()))
                 }
                 SourceDef::Apple { .. } => {
                     let RuntimeData::Apple { url_template } = runtime.get(&layer.id)? else {
                         return None;
                     };
-                    LayerInput::Remote(RemoteReq::Xyz(url_template.clone()))
+                    LayerInput::Remote(RemoteReq::Xyz(url_template.clone(), LayerKind::Apple))
                 }
             };
             Some((layer.id, layer.opacity, input))
@@ -806,7 +806,7 @@ async fn remote_layer_tile(
             fetch_wms_tile(client, url, layer, crs, z.into(), x, y).await
         }
         RemoteReq::ArcGis(url, svc) => fetch_arcgis_tile(client, url, svc, z.into(), x, y).await,
-        RemoteReq::Xyz(tpl) => fetch_xyz_tile(client, tpl, z.into(), x, y).await,
+        RemoteReq::Xyz(tpl, _) => fetch_xyz_tile(client, tpl, z.into(), x, y).await,
     };
     let tile = fetched.and_then(|mut encoded| {
         let tile = decode(&encoded)?;
@@ -816,10 +816,14 @@ async fn remote_layer_tile(
     });
     let mut health = state.health.lock().unpoison();
     if state.generation.load(Ordering::Acquire) == generation {
-        health
+        let report = health
             .entry(id)
             .or_default()
             .record(tile.as_ref().map(|_| ()));
+        drop(health);
+        if let Some(report) = report {
+            report.log(state.port, id, req);
+        }
     }
     tile
 }

@@ -14,7 +14,7 @@ use crate::server_core::{self, UnpoisonExt};
 
 use super::cache::layer_key;
 use super::health::LayerProblem;
-use super::{TileState, TILE_SIZE};
+use super::{LayerKind, TILE_SIZE, TileState};
 
 /// Room for an uncompressed 512 px WMS image plus PNG overhead.
 pub(super) const MAX_TILE_BYTES: usize = 2 * 1024 * 1024;
@@ -27,7 +27,18 @@ pub(super) enum RemoteReq {
     /// Base URL, layer name and the projection the layer is requested in.
     Wms(String, String, String),
     ArcGis(String, String),
-    Xyz(String),
+    Xyz(String, LayerKind),
+}
+
+// URLs may contain credentials or tile coordinates.
+impl std::fmt::Display for RemoteReq {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Wms(_, name, _) => write!(f, "WMS layer={name}"),
+            Self::ArcGis(_, name) => write!(f, "ArcGIS service={name}"),
+            Self::Xyz(_, kind) => write!(f, "{kind:?}"),
+        }
+    }
 }
 
 fn decode_image(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
@@ -145,17 +156,13 @@ pub(super) async fn fetch_wms_tile(
         return get_map(client, base_url, layer_name, crs, [minx, miny, maxx, maxy], (TILE_SIZE, TILE_SIZE)).await;
     }
     let Some(projection) = TileProjection::for_crs(crs) else {
-        tracing::warn!("WMS layer={layer_name}: no definition for {crs}");
         return Err(LayerProblem::server("Unsupported map projection", crs));
     };
     // A tile partly outside the projection's area is outside the layer's coverage.
     let plan = projection.plan(z, x, y).ok_or(LayerProblem::NoTilesHere)?;
     let bytes = get_map(client, base_url, layer_name, crs, plan.bbox, (plan.width, plan.height)).await?;
     let source = decode_image(&bytes)
-        .map_err(|e| {
-            tracing::warn!("WMS layer={layer_name}: undecodable image: {e}");
-            LayerProblem::server_message(&bytes, StatusCode::OK, Some(layer_name))
-        })?
+        .map_err(|_| LayerProblem::server_message(&bytes, StatusCode::OK, Some(layer_name)))?
         .to_rgba8();
     let mut png = Vec::new();
     plan.warp(&source)
@@ -192,11 +199,7 @@ async fn get_map(
             ("transparent", "true"),
         ])
     })
-    .await
-    .map_err(|e| {
-        tracing::warn!("WMS fetch for layer={layer_name} gave up: {e:?}");
-        LayerProblem::from(e)
-    })?;
+    .await?;
 
     let content_type = resp
         .headers()
@@ -206,9 +209,11 @@ async fn get_map(
 
     if content_type.contains("xml") || content_type.contains("text") {
         let bytes = read_body(resp, Some(layer_name)).await?;
-        let problem = LayerProblem::server_message(&bytes, StatusCode::OK, Some(layer_name));
-        tracing::warn!("WMS error for layer={layer_name}: {problem:?}");
-        return Err(problem);
+        return Err(LayerProblem::server_message(
+            &bytes,
+            StatusCode::OK,
+            Some(layer_name),
+        ));
     }
 
     read_body(resp, Some(layer_name)).await
@@ -226,10 +231,7 @@ async fn read_body(
         return Err(oversized());
     }
     let mut body = Vec::with_capacity(length as usize);
-    while let Some(chunk) = resp.chunk().await.map_err(|e| {
-        tracing::warn!("tile body read failed: {e}");
-        LayerProblem::Network
-    })? {
+    while let Some(chunk) = resp.chunk().await.map_err(|_| LayerProblem::Network)? {
         if chunk.len() > MAX_TILE_BYTES - body.len() {
             return Err(oversized());
         }
@@ -264,25 +266,15 @@ pub(super) async fn fetch_xyz_tile(
         .replace("{y}", &y.to_string())
         .replace("{q}", &xyz_to_quadkey(z, x, y));
 
-    let resp = match server_core::response_with_retry(|| {
-        client.get(&url).header("User-Agent", "Mozilla/5.0")
-    })
-    .await
-    {
-        Ok(resp) => resp,
-        // Apple rejects an expired access key with 403. Nudge the token refresher
-        // so the next render picks up a fresh key (the background timer alone
-        // leaves a stale window after sleep or a missed refresh).
-        Err(server_core::FetchError::Forbidden) if url.contains("apple-mapkit") => {
-            super::auth_rejected();
-            tracing::warn!("Apple tile 403 (stale access key); requested a token refresh");
-            return Err(LayerProblem::Forbidden);
-        }
-        Err(e) => {
-            tracing::warn!("XYZ fetch for {url} gave up: {e:?}");
-            return Err(e.into());
-        }
-    };
+    let request = || client.get(&url).header("User-Agent", "Mozilla/5.0");
+    let resp = server_core::response_with_retry(request)
+        .await
+        .inspect_err(|error| {
+            // A stale Apple key needs a refresh even when the warning is suppressed.
+            if *error == server_core::FetchError::Forbidden && url.contains("apple-mapkit") {
+                super::auth_rejected();
+            }
+        })?;
 
     read_body(resp, None).await
 }
@@ -295,12 +287,7 @@ pub(super) async fn fetch_arcgis_tile(
 ) -> Result<Vec<u8>, LayerProblem> {
     let url = format!("{base_url}/{service_name}/MapServer/tile/{z}/{y}/{x}");
 
-    let resp = server_core::response_with_retry(|| client.get(&url))
-        .await
-        .map_err(|e| {
-            tracing::warn!("ArcGIS fetch for {url} gave up: {e:?}");
-            LayerProblem::from(e)
-        })?;
+    let resp = server_core::response_with_retry(|| client.get(&url)).await?;
 
     read_body(resp, None).await
 }

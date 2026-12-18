@@ -210,6 +210,67 @@ fn remote_tiles_report_exceptions_even_with_success_status() {
 }
 
 #[test]
+fn tile_failures_log_once_per_layer_until_recovery() {
+    const REQUESTS: usize = 24;
+    let log = tempfile::NamedTempFile::new().expect("temporary log");
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(log.reopen().expect("log writer"))
+        .finish();
+    // Keep tracing's callsite interest independent of parallel tests without a subscriber.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    tracing::subscriber::with_default(subscriber, || {
+        runtime().block_on(async {
+            let (port, _running) = upstream().await;
+            let group = group_server().await;
+            let wms = group.add_wms_layer(
+                format!("http://127.0.0.1:{port}/wms"),
+                "raudtee".into(),
+                crate::wms::DEFAULT_CRS.into(),
+                "Raudtee".into(),
+            );
+            let apple = group.add_xyz_layer_with_kind(
+                format!("http://127.0.0.1:{port}/{{z}}/{{x}}/{{y}}?source=apple-mapkit"),
+                "Apple Maps".into(),
+                LayerKind::Apple,
+            );
+            futures::future::join_all((0..REQUESTS).map(|_| get_tile(&group, REFUSED_X))).await;
+            assert_eq!(
+                group.layer_health(apple).problem,
+                Some(LayerProblem::Forbidden)
+            );
+            get_tile(&group, IMAGE_X).await;
+            assert_eq!(group.layer_health(apple).problem, None);
+            get_tile(&group, REFUSED_X).await;
+            assert_eq!(
+                group.layer_health(apple).problem,
+                Some(LayerProblem::Forbidden)
+            );
+            assert_eq!(
+                group.layer_health(wms).problem,
+                Some(LayerProblem::server_message(
+                    WMS_EXCEPTION.as_bytes(),
+                    StatusCode::OK,
+                    Some("raudtee")
+                ))
+            );
+        });
+    });
+    let trace = std::fs::read_to_string(log.path()).expect("tile logs");
+    assert_eq!(
+        trace.matches("turnout_backend::tile_server").count(),
+        4,
+        "{trace}"
+    );
+    assert_eq!(trace.matches(LAYER_HEALTH_TARGET).count(), 4, "{trace}");
+    assert_eq!(trace.matches("WMS layer=raudtee").count(), 1);
+    assert_eq!(trace.matches("Apple: Forbidden").count(), 2);
+    assert!(trace.contains(&format!("recovered after {REQUESTS} failures")));
+    assert!(!trace.contains("source=apple-mapkit"));
+}
+
+#[test]
 fn preview_requests_are_not_nimby_activity() {
     runtime().block_on(async {
         let group = group_server().await;
