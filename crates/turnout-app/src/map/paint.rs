@@ -49,6 +49,14 @@ pub(crate) struct Sprite {
     pub tile: Arc<RenderImage>,
 }
 
+pub(super) fn background(dark: bool) -> u32 {
+    if dark {
+        DARK_BACKGROUND
+    } else {
+        LIGHT_BACKGROUND
+    }
+}
+
 impl Render for TileMap {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders += 1;
@@ -65,11 +73,7 @@ impl Render for TileMap {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgba(if dark {
-                DARK_BACKGROUND
-            } else {
-                LIGHT_BACKGROUND
-            }))
+            .bg(rgba(background(dark)))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|map, event, _, cx| map.key_down(event, cx)))
             .on_mouse_down(

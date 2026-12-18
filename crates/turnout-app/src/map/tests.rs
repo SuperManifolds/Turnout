@@ -7,7 +7,7 @@ use gpui::{
     TestAppContext, VisualTestContext, point, px, size,
 };
 use turnout_core::map_camera::{Camera, Viewport};
-use turnout_core::tile_budget::DECODED_BUDGET;
+use turnout_core::tile_budget::{DECODED_BUDGET, Rung, decoded_budget};
 use turnout_core::web_mercator::{LngLat, LngLatBounds, project};
 
 use super::basemap::BaseMap;
@@ -349,6 +349,78 @@ fn a_busy_orm_server_is_asked_again_with_backoff_and_no_redraws(cx: &mut TestApp
     assert_eq!(retried, 5 * in_view);
 }
 
+fn source(id: u32) -> GroupTiles {
+    GroupTiles {
+        id,
+        tile_url: format!("http://127.0.0.1:{}/{{z}}/{{x}}/{{y}}", 17855 + id),
+        bounds: None,
+        revision: 0,
+        visible: true,
+    }
+}
+
+#[gpui::test]
+fn two_sources_and_rail_cover_both_reference_views(cx: &mut TestAppContext) {
+    let mut h = open(cx, centre_view(12.0), keyed_base()).with_orm();
+    h.map
+        .update(h.cx, |map, cx| map.set_groups(&[source(1), source(2)], cx));
+    for (width, height, scale, rung, z) in [
+        (1512.0, 982.0, 2.0, Rung::L2, 12),
+        (2560.0, 1440.0, 1.0, Rung::Parent, 11),
+    ] {
+        h.cx.simulate_scale_factor_change(scale);
+        h.cx.simulate_resize(size(px(width), px(height)));
+        h.cx.run_until_parked();
+        h.map.read_with(h.cx, |map, _| {
+            assert_eq!(map.rung(), rung);
+            assert!(map.decoded_bytes() <= DECODED_BUDGET);
+            assert_eq!(map.backlog, Vec::<TileKey>::new());
+        });
+        // Both covers straddle the world centre: four by two 512 px tiles,
+        // six by four 256 px tiles. The larger view scales them by two.
+        let expected = |level: u8, cols, rows| {
+            let mid = 1u32 << (level - 1);
+            (mid - rows..mid + rows)
+                .flat_map(|y| (mid - cols..mid + cols).map(move |x| (level, x, y)))
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(h.painted(LayerKey::Orm), expected(z, 2, 1));
+        for key in [LayerKey::Base, LayerKey::Group(1), LayerKey::Group(2)] {
+            assert_eq!(h.painted(key), expected(z + 1, 3, 2));
+        }
+    }
+}
+
+#[gpui::test]
+fn report_picture_composites_visible_tiles_without_fetching(cx: &mut TestAppContext) {
+    let h = open(cx, centre_view(12.37), keyed_base()).with_orm();
+    let mut hidden = source(2);
+    hidden.visible = false;
+    h.map
+        .update(h.cx, |map, cx| map.set_groups(&[source(1), hidden], cx));
+    h.cx.run_until_parked();
+    let requests = h.tiles.requests().len();
+    let picture = h.map.read_with(h.cx, |_, cx| {
+        TileMap::current(cx)
+            .expect("open preview")
+            .read(cx)
+            .snapshot()
+    });
+    assert_eq!(picture.dimensions(), (512, 512));
+    // Fixture blue at 96/255 over beige, then rail red at 128/255 * 0.85.
+    for (x, y) in [(0, 0), (133, 331), (511, 511)] {
+        let pixel = picture.get_pixel(x, y).0;
+        assert!(
+            pixel
+                .into_iter()
+                .zip([175, 122, 136, 255])
+                .all(|(a, b)| a.abs_diff(b) <= 2),
+            "{pixel:?}"
+        );
+    }
+    assert_eq!(h.tiles.requests().len(), requests);
+}
+
 #[gpui::test]
 fn panning_far_stays_inside_the_decoded_budget(cx: &mut TestAppContext) {
     let mut h = open(cx, centre_view(12.0), keyed_base()).with_orm();
@@ -356,11 +428,11 @@ fn panning_far_stays_inside_the_decoded_budget(cx: &mut TestAppContext) {
     for _ in 0..PAN_SCREENS {
         h.drag((500.0, 260.0), (10.0, 250.0));
         let used = h.map.read_with(h.cx, |map, _| map.decoded_bytes());
-        assert!(used <= DECODED_BUDGET, "{used} bytes decoded");
+        assert!(used <= decoded_budget(0), "{used} bytes decoded");
         peak = peak.max(used);
     }
     assert!(
-        peak > DECODED_BUDGET / 2,
+        peak > decoded_budget(0) / 2,
         "the pan must fill the budget, peak {peak}"
     );
 }

@@ -168,9 +168,19 @@ impl TileStore {
         self.slots.insert(key, slot);
     }
 
-    /// Pins the tiles this frame paints and evicts what no longer fits.
-    pub fn pin_frame(&mut self, painted: impl IntoIterator<Item = TileKey>) {
-        let evicted = self.lru.pin_frame(painted);
+    /// Pin exact tiles. Keep painted fallbacks ahead of offscreen tiles in the
+    /// LRU, but let arrivals displace them: four children can otherwise pin
+    /// all the space needed by their parent after a resize or zoom change.
+    pub fn pin_frame(&mut self, painted: &[TileKey], wanted: &HashSet<TileKey>, budget: usize) {
+        for key in painted {
+            if !wanted.contains(key) {
+                self.lru.touch(key);
+            }
+        }
+        let exact = painted.iter().copied().filter(|key| wanted.contains(key));
+        let evicted = self.lru.pin_frame(exact);
+        self.drop_keys(&evicted);
+        let evicted = self.lru.set_budget(budget);
         self.drop_keys(&evicted);
     }
 
@@ -276,6 +286,31 @@ mod tests {
         assert!(store.image(&key(2)).is_some());
         assert!(store.used() <= 2 * 16 * 16 * 4);
         assert!(store.needs_fetch(&key(0), now));
+    }
+
+    #[test]
+    fn shrinking_evicts_offscreen_then_fallback_before_exact_tiles() {
+        let bytes = 16 * 16 * 4;
+        let mut store = TileStore::new(3 * bytes);
+        let now = Instant::now();
+        let (exact, fallback, offscreen, arrival) = (key(0), key(1), key(2), key(3));
+        for k in [exact, fallback, offscreen] {
+            store.mark_pending(k);
+            store.finish(k, Outcome::Ready(tile(16)), now);
+        }
+        store.pin_frame(
+            &[exact, fallback],
+            &HashSet::from([exact, arrival]),
+            2 * bytes,
+        );
+        assert!(store.image(&offscreen).is_none());
+        assert!(store.image(&fallback).is_some());
+        store.mark_pending(arrival);
+        store.finish(arrival, Outcome::Ready(tile(16)), now);
+        assert!(store.image(&fallback).is_none());
+        assert!(store.image(&arrival).is_some());
+        assert!(store.image(&exact).is_some());
+        assert_eq!(store.used(), 2 * bytes);
     }
 
     #[test]

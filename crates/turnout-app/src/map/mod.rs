@@ -20,6 +20,7 @@ pub mod store;
 pub mod view;
 
 mod paint;
+mod snapshot;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -32,7 +33,7 @@ use gpui::{
 };
 use turnout_core::map_camera::{Camera, CameraAnimation, Viewport};
 use turnout_core::tile_budget::{
-    DECODED_BUDGET, MAX_ANCESTOR_DEPTH, Rung, VISIBLE_SHARE, choose_rung,
+    MAX_ANCESTOR_DEPTH, Rung, VISIBLE_BUDGET, choose_rung, decoded_budget,
 };
 use turnout_core::tile_cover::{TileId, cover};
 use turnout_core::tile_plan::{bleed, plan};
@@ -80,6 +81,21 @@ pub enum TileMapEvent {
 
 /// One layer's draw list for a frame.
 pub(crate) type LayerPaint = Vec<paint::Sprite>;
+
+struct FramePlan {
+    rung: Rung,
+    paints: Vec<LayerPaint>,
+    painted: Vec<TileKey>,
+    wanted: HashSet<TileKey>,
+    backlog: Vec<TileKey>,
+    visible_bytes: usize,
+}
+
+/// The main window owns the map. Reports in another window can find it
+/// without keeping its decoded tiles alive after the main window closes.
+struct OpenMap(gpui::WeakEntity<TileMap>);
+
+impl gpui::Global for OpenMap {}
 
 pub struct TileMap {
     services: MapServices,
@@ -141,7 +157,7 @@ impl TileMap {
             base_failed: false,
             orm: None,
             groups: Vec::new(),
-            store: TileStore::new(DECODED_BUDGET),
+            store: TileStore::new(decoded_budget(0)),
             requests: HashMap::new(),
             drag: None,
             pinch: Pinch::native(),
@@ -158,7 +174,15 @@ impl TileMap {
         };
         map.camera.clamp(ZOOM_LIMITS);
         map.set_base(base, cx);
+        let handle = cx.weak_entity();
+        cx.set_global(OpenMap(handle));
         map
+    }
+
+    /// The open preview, if its window is still alive.
+    #[must_use]
+    pub fn current(cx: &App) -> Option<Entity<Self>> {
+        cx.try_global::<OpenMap>()?.0.upgrade()
     }
 
     pub fn set_base(&mut self, base: BaseMap, cx: &mut Context<Self>) {
@@ -363,30 +387,44 @@ impl TileMap {
     /// frame's layout, so a resize draws at the new size in the same frame.
     fn plan_at(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) -> Vec<LayerPaint> {
         self.bounds = bounds;
-        self.plan_frame(cx)
-    }
-
-    /// Plans this frame's draw lists and starts the fetches it needs.
-    fn plan_frame(&mut self, cx: &mut Context<Self>) -> Vec<LayerPaint> {
         let Some(vp) = self.viewport() else {
             return Vec::new();
         };
-        let layers = self.visible_layers();
+        let frame = self.plan_frame(vp, &self.visible_layers());
+        self.store.pin_frame(
+            &frame.painted,
+            &frame.wanted,
+            decoded_budget(frame.visible_bytes),
+        );
+        for cancelled in self.store.retain_wanted(&frame.wanted) {
+            self.requests.remove(&cancelled);
+        }
+        self.rung = frame.rung;
+        self.painted = frame.painted;
+        self.backlog = frame.backlog;
+        self.fetch_backlog(cx);
+        frame.paints
+    }
+
+    /// The same plan serves both the window and a report picture. Only the
+    /// window changes pins, cancels requests or starts new ones.
+    fn plan_frame(&self, vp: Viewport, layers: &[Layer]) -> FramePlan {
         let demands: Vec<_> = layers.iter().map(Layer::demand).collect();
-        self.rung = choose_rung(vp, self.scale, &demands, DECODED_BUDGET);
-        let policy = self.rung.level_policy(self.scale);
-        let sharp = self.rung.sharp_layers(self.scale, &demands);
-        let tile_cap = self.l4_tile_cap(&layers);
+        let rung = choose_rung(&self.camera, vp, self.scale, &demands);
+        let policy = rung.level_policy(self.scale);
+        let sharp = rung.sharp_layers(self.scale, &demands);
+        let mut visible_bytes = 0;
 
         let mut paints = Vec::with_capacity(layers.len());
         let mut painted = Vec::new();
         let mut wanted = HashSet::new();
         let mut backlog = Vec::new();
-        for (layer, sharp) in layers.iter().zip(sharp) {
+        for ((layer, demand), sharp) in layers.iter().zip(demands).zip(sharp) {
             let ratio = if sharp { 2 } else { 1 };
-            let mut cells = cover(&self.camera, vp, &layer.grid, policy);
-            if let Some(cap) = tile_cap.as_ref() {
-                cells.truncate(cap(layer, ratio));
+            let tile_bytes = demand.tile_bytes(sharp);
+            let mut cells = cover(&self.camera, vp, &rung.grid(layer.grid), policy);
+            if rung == Rung::L4 {
+                cells.truncate(VISIBLE_BUDGET / layers.len() / tile_bytes);
             }
             let variants = layer.variants(ratio);
             let lookup = |id: TileId| {
@@ -428,19 +466,23 @@ impl TileMap {
                     ratio,
                     id: cell.id,
                 };
-                if wanted.insert(key) && self.store.image(&key).is_none() {
+                if !wanted.insert(key) {
+                    continue;
+                }
+                visible_bytes += tile_bytes;
+                if self.store.image(&key).is_none() {
                     backlog.push(key);
                 }
             }
         }
-        self.store.pin_frame(painted.iter().copied());
-        for cancelled in self.store.retain_wanted(&wanted) {
-            self.requests.remove(&cancelled);
+        FramePlan {
+            rung,
+            paints,
+            painted,
+            wanted,
+            backlog,
+            visible_bytes,
         }
-        self.painted = painted;
-        self.backlog = backlog;
-        self.fetch_backlog(cx);
-        paints
     }
 
     /// Starts the fetches of the last frame's backlog that are due and fit
@@ -472,24 +514,6 @@ impl TileMap {
             }
         }
         self.wake_for_retry(now, cx);
-    }
-
-    /// At rung L4, how many tiles of a layer fit its share of the visible
-    /// budget, loading centre-out.
-    fn l4_tile_cap(&self, layers: &[Layer]) -> Option<impl Fn(&Layer, u8) -> usize + use<>> {
-        if self.rung != Rung::L4 || layers.is_empty() {
-            return None;
-        }
-        let share = DECODED_BUDGET as f64 * VISIBLE_SHARE / layers.len() as f64;
-        Some(move |layer: &Layer, ratio: u8| {
-            let px = if ratio == 2 {
-                layer.sharp_px.unwrap_or(layer.standard_px)
-            } else {
-                layer.standard_px
-            };
-            let bytes = f64::from(px) * f64::from(px) * 4.0;
-            (share / bytes) as usize
-        })
     }
 
     fn request_tile(&mut self, key: TileKey, layer: &Layer, cx: &mut Context<Self>) {
