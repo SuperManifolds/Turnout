@@ -489,6 +489,27 @@ async fn accepting_installs_and_restarts_from_the_relaunch_path(cx: &mut TestApp
     assert!(harness.server.was_requested(PAYLOAD_PATH));
 }
 
+#[cfg(feature = "test-support")]
+#[gpui::test]
+async fn accepting_offers_installs_without_the_prompt(cx: &mut TestAppContext) {
+    allow_network(cx);
+    let harness = Harness::new(BundleKind::Deb);
+    harness.publish(&OFFERED);
+    let updater = harness.auto_updater(manual_only(), cx);
+    updater.update(cx, |updater, _| updater.accept_offers = true);
+    let restart = cx.expect_restart();
+
+    poll(&updater, CheckType::Automatic, cx);
+    let (path, _) = restart.await.expect("restarted");
+
+    assert_eq!(path, Some(harness.exe()));
+    assert!(matches!(
+        status(&updater, cx),
+        UpdateStatus::ReadyToRestart { version } if version == OFFERED
+    ));
+    assert_eq!(harness.runner.calls().len(), 1, "one package install");
+}
+
 fn step_name(status: &UpdateStatus) -> &'static str {
     match status {
         UpdateStatus::Idle => "idle",

@@ -2,7 +2,8 @@
 """Check a release's updater manifest (latest.json) against its assets.
 
 Fails unless:
-- the manifest has exactly the 15 platform keys in release_manifest.py;
+- the manifest has exactly the 15 platform keys in release_manifest.py, or
+  exactly the --only subset of them (staged publishing, RELEASING.md);
 - every URL names its key's asset, pinned to the tag (or --base-url);
 - every asset is in the dist directory;
 - every signature verifies against the updater public key (minisign); and
@@ -22,7 +23,7 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from release_manifest import DEFAULT_REPO, PLATFORM_ASSETS, asset_url, release_base_url
+from release_manifest import DEFAULT_REPO, PLATFORM_ASSETS, asset_url, release_base_url, selected_assets
 
 SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 
@@ -95,8 +96,9 @@ def check_manifest(data: dict, args: argparse.Namespace) -> list[str]:
         errors.append(f"pub_date {data.get('pub_date')!r} is not RFC 3339")
 
     platforms = data.get("platforms", {})
-    missing = sorted(set(PLATFORM_ASSETS) - set(platforms))
-    extra = sorted(set(platforms) - set(PLATFORM_ASSETS))
+    expected = selected_assets(args.only)
+    missing = sorted(set(expected) - set(platforms))
+    extra = sorted(set(platforms) - set(expected))
     if missing:
         errors.append(f"missing platform keys: {', '.join(missing)}")
     if extra:
@@ -104,7 +106,7 @@ def check_manifest(data: dict, args: argparse.Namespace) -> list[str]:
 
     base_url = args.base_url or release_base_url(args.repo, args.tag)
     pub = pubkey_line(args)
-    for key in sorted(set(platforms) & set(PLATFORM_ASSETS)):
+    for key in sorted(set(platforms) & set(expected)):
         errors += check_entry(key, platforms[key], version, base_url, args.dist, pub)
     return errors
 
@@ -118,6 +120,7 @@ def main() -> None:
     key.add_argument("--config", type=Path, help="tauri.conf.json holding plugins.updater.pubkey")
     parser.add_argument("--version", help="the version the manifest must announce")
     parser.add_argument("--repo", default=DEFAULT_REPO)
+    parser.add_argument("--only", help="the comma-separated platform keys the manifest must have")
     url = parser.add_mutually_exclusive_group(required=True)
     url.add_argument("--tag")
     url.add_argument("--base-url")
@@ -129,7 +132,7 @@ def main() -> None:
         for error in errors:
             print(f"  {error}", file=sys.stderr)
         sys.exit(1)
-    print(f"{args.manifest}: {len(PLATFORM_ASSETS)} platforms verified")
+    print(f"{args.manifest}: {len(selected_assets(args.only))} platforms verified")
 
 
 if __name__ == "__main__":

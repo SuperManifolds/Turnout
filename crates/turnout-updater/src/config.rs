@@ -26,6 +26,16 @@ pub const MAX_MANIFEST_BYTES: u64 = 1 << 20;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_mins(1);
 
+/// Replaces the manifest URL in [`UpdaterConfig::with_env_overrides`]. A loopback
+/// `http://` URL is allowed. Only `test-support` builds read it: the release pipeline's
+/// forward-bridge test points an installed build at a loopback `latest.json`.
+#[cfg(any(test, feature = "test-support"))]
+pub const ENDPOINT_ENV: &str = "TURNOUT_TEST_UPDATER_ENDPOINT";
+/// Replaces the release key in [`UpdaterConfig::with_env_overrides`], in the
+/// `tauri.conf.json` format. Only `test-support` builds read it.
+#[cfg(any(test, feature = "test-support"))]
+pub const PUBKEY_ENV: &str = "TURNOUT_TEST_UPDATER_PUBKEY";
+
 /// Settings for an [`crate::Updater`]. [`UpdaterConfig::turnout`] gives the production values.
 pub struct UpdaterConfig {
     pub endpoint: Url,
@@ -72,7 +82,97 @@ impl UpdaterConfig {
         self
     }
 
+    /// Applies [`ENDPOINT_ENV`] and [`PUBKEY_ENV`] when they are set. Setting the
+    /// endpoint also allows `http://` on loopback.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_env_overrides(self) -> Result<Self> {
+        self.with_overrides(
+            std::env::var(ENDPOINT_ENV).ok().as_deref(),
+            std::env::var(PUBKEY_ENV).ok().as_deref(),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn with_overrides(mut self, endpoint: Option<&str>, pubkey: Option<&str>) -> Result<Self> {
+        if let Some(endpoint) = endpoint {
+            self.endpoint = Url::parse(endpoint).map_err(|err| {
+                crate::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{ENDPOINT_ENV} is not a URL: {err}"),
+                ))
+            })?;
+            self.allow_http_loopback = true;
+        }
+        if let Some(pubkey) = pubkey {
+            self.key = TrustedKey::from_tauri_base64(pubkey)?;
+        }
+        Ok(self)
+    }
+
     pub(crate) fn allows_http_loopback(&self) -> bool {
         self.allow_http_loopback
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{fixture, fixture_text};
+    use crate::verify::decode_signature;
+
+    const LOOPBACK_MANIFEST: &str = "http://127.0.0.1:8787/latest.json";
+
+    fn production() -> UpdaterConfig {
+        UpdaterConfig::turnout("1.0.0").expect("production config")
+    }
+
+    #[test]
+    fn no_overrides_keep_the_production_endpoint() {
+        let config = production().with_overrides(None, None).expect("config");
+        assert_eq!(config.endpoint.as_str(), TURNOUT_ENDPOINT);
+        assert!(!config.allows_http_loopback());
+    }
+
+    #[test]
+    fn an_endpoint_override_allows_loopback_http() {
+        let config = production()
+            .with_overrides(Some(LOOPBACK_MANIFEST), None)
+            .expect("config");
+        assert_eq!(config.endpoint.as_str(), LOOPBACK_MANIFEST);
+        assert!(config.allows_http_loopback());
+    }
+
+    /// Whether `config`'s key verifies the fixture payload, which the test key signed.
+    fn verifies_test_payload(config: &UpdaterConfig) -> bool {
+        let signature =
+            decode_signature(&fixture_text("payload.bin.sig.b64")).expect("fixture signature");
+        config
+            .key
+            .public_key()
+            .verify(&fixture("payload.bin"), &signature, false)
+            .is_ok()
+    }
+
+    #[test]
+    fn a_pubkey_override_replaces_the_release_key() {
+        assert!(!verifies_test_payload(&production()));
+        let config = production()
+            .with_overrides(None, Some(&fixture_text("test.pub.b64")))
+            .expect("config");
+        assert!(verifies_test_payload(&config));
+    }
+
+    #[test]
+    fn a_bad_override_is_an_error() {
+        assert!(
+            production()
+                .with_overrides(Some("not a url"), None)
+                .is_err()
+        );
+        assert!(
+            production()
+                .with_overrides(None, Some("not a key"))
+                .is_err()
+        );
     }
 }
