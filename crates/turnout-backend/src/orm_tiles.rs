@@ -1943,14 +1943,7 @@ mod tests {
     fn test_state() -> Arc<OrmTileState> {
         Arc::new(OrmTileState {
             cache: Arc::new(png_cache()),
-            dispatch: Arc::new(Dispatch {
-                queues: Mutex::new(Queues {
-                    main: VecDeque::new(),
-                    prefetch: VecDeque::new(),
-                }),
-                waiters: Mutex::new(HashMap::new()),
-                cv: Condvar::new(),
-            }),
+            dispatch: Arc::new(Dispatch::new()),
             shared: Arc::new(test_shared()),
             watch: Arc::new(RenderWatch::new(WORKER_COUNT)),
             worker_count: WORKER_COUNT,
@@ -2021,6 +2014,7 @@ mod tests {
             _shutdown_tx: watch::channel(false).0,
             shared: Arc::clone(&state.shared),
             cache: Arc::clone(&state.cache),
+            dispatch: Arc::clone(&state.dispatch),
         };
         handle.set_orm_options(
             json!({"tracks": "maxspeed", "theme": "dark"})
