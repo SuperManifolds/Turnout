@@ -151,7 +151,7 @@ fn listen(cx: &mut App) {
 fn run(command: TrayCommand, cx: &mut App) {
     match command {
         TrayCommand::Show => crate::window::main::show(cx),
-        TrayCommand::Quit => crate::lifecycle::quit(cx),
+        TrayCommand::Quit => crate::lifecycle::request_quit(cx),
     }
 }
 

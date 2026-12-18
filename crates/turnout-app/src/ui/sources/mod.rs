@@ -2,39 +2,28 @@
 //! with its link, layers, visibility, opacity, order and NIMBY Rails status.
 //!
 //! The panel reaches the backend only through
-//! [`SourcesBackend`](backend::SourcesBackend), which the backend facade
-//! implements. Until that wiring lands, the panel is built for its tests
-//! (`test-support`) and for `driver` builds, where [`init`] installs it over
-//! [`NoSources`](backend::NoSources), or over sample data when
-//! `TURNOUT_DEMO_SOURCES` is set. Other builds show the section header. The
-//! panel reports what it needs from the rest of the app (zoom the map, open
-//! Settings, report a problem) as [`SourcesEvent`](panel::SourcesEvent)s.
+//! [`SourcesBackend`](backend::SourcesBackend), which the app implements on
+//! the backend facade and hands over with [`install`]. Before that, the section
+//! shows its header. In `driver` builds, [`init_demo`] fills the panel with
+//! sample sources when `TURNOUT_DEMO_SOURCES` is set. The panel reports what
+//! it needs from the rest of the app (zoom the map, open Settings, report a
+//! problem) as [`SourcesEvent`](panel::SourcesEvent)s.
 
-#[cfg(any(feature = "driver", all(test, feature = "test-support")))]
 mod add_dialog;
-#[cfg(any(feature = "driver", all(test, feature = "test-support")))]
-mod backend;
-#[cfg(any(feature = "driver", all(test, feature = "test-support")))]
+pub mod backend;
 mod copy;
 #[cfg(any(feature = "driver", all(test, feature = "test-support")))]
 mod fake;
-#[cfg(any(feature = "driver", all(test, feature = "test-support")))]
 mod model;
-#[cfg(any(feature = "driver", all(test, feature = "test-support")))]
-mod panel;
+pub mod panel;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
 
-#[cfg(any(feature = "driver", all(test, feature = "test-support")))]
 use std::rc::Rc;
 
-use gpui_kit::{App, IntoElement, RenderOnce, Window};
-#[cfg(any(feature = "driver", all(test, feature = "test-support")))]
-use gpui_kit::{AppContext as _, Entity, Global};
+use gpui_kit::{App, AppContext as _, Entity, Global, IntoElement, RenderOnce, Window};
 
-#[cfg(any(feature = "driver", all(test, feature = "test-support")))]
 use backend::SourcesBackend;
-#[cfg(any(feature = "driver", all(test, feature = "test-support")))]
 use panel::SourcesPanel;
 
 const TITLE: &str = "Your map sources";
@@ -46,30 +35,38 @@ const SUBTITLE: &str = "Each one shows up as one map source in NIMBY Rails. \
 const DEMO_VARIABLE: &str = "TURNOUT_DEMO_SOURCES";
 
 /// The panel, shared by every main window that opens.
-#[cfg(any(feature = "driver", all(test, feature = "test-support")))]
 struct Sources(Entity<SourcesPanel>);
 
-#[cfg(any(feature = "driver", all(test, feature = "test-support")))]
 impl Global for Sources {}
 
-/// Installs the panel over the seam with no servers, or over sample data
-/// when `TURNOUT_DEMO_SOURCES` is set.
+/// Replaces the panel with one over sample data when `TURNOUT_DEMO_SOURCES`
+/// is set.
 #[cfg(feature = "driver")]
-pub fn init(cx: &mut App) {
+pub fn init_demo(cx: &mut App) {
     let demo = std::env::var_os(DEMO_VARIABLE).is_some_and(|v| !v.is_empty());
-    let backend: Rc<dyn SourcesBackend> = if demo {
-        Rc::new(fake::demo())
-    } else {
-        Rc::new(backend::NoSources)
-    };
-    install(backend, cx);
+    if demo {
+        install(Rc::new(fake::demo()), cx);
+    }
 }
 
 /// Creates the panel over `backend` and makes it the one the sidebar shows.
-#[cfg(any(feature = "driver", all(test, feature = "test-support")))]
-fn install(backend: Rc<dyn SourcesBackend>, cx: &mut App) {
+pub fn install(backend: Rc<dyn SourcesBackend>, cx: &mut App) {
     let panel = cx.new(|cx| SourcesPanel::new(backend, cx));
     cx.set_global(Sources(panel));
+}
+
+/// The installed panel, if any.
+#[must_use]
+pub fn panel(cx: &App) -> Option<Entity<SourcesPanel>> {
+    cx.try_global::<Sources>().map(|sources| sources.0.clone())
+}
+
+/// Re-reads the sources from the backend, for changes it doesn't push (layer
+/// health, NIMBY Rails activity). The panel redraws only when they changed.
+pub fn refresh(cx: &mut App) {
+    if let Some(panel) = panel(cx) {
+        panel.update(cx, SourcesPanel::refresh);
+    }
 }
 
 /// The sidebar section under the rail overlay: the installed panel, or the
@@ -79,7 +76,6 @@ pub struct SourcesSection;
 
 impl RenderOnce for SourcesSection {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        #[cfg(any(feature = "driver", all(test, feature = "test-support")))]
         if let Some(sources) = cx.try_global::<Sources>() {
             return sources.0.clone().into_any_element();
         }

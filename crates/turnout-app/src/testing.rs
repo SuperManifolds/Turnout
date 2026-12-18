@@ -14,7 +14,7 @@ pub fn init_app(cx: &mut TestAppContext) -> Rc<FakeBackend> {
     cx.update(|cx| {
         gpui_kit::init(cx);
         theme::init(cx);
-        backend::install(installed, cx);
+        backend::install_backend(installed, cx);
         lifecycle::init(None, cx);
         window::init(cx);
         menu::init(cx);

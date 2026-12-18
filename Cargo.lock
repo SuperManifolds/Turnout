@@ -9274,8 +9274,11 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "tray-icon",
+ "turnout-backend",
  "turnout-core",
+ "turnout-settings",
  "turnout-updater",
  "windows-sys 0.61.2",
 ]

@@ -264,7 +264,9 @@ mod gpui_tests {
         testing::init_app(cx);
         cx.update(main::show);
         cx.run_until_parked();
-        let window = cx.update(main::handle).expect("the main window opened");
+        let window = cx
+            .update(main::open_handle)
+            .expect("the main window opened");
         VisualTestContext::from_window(window, cx).deactivate_window();
         let is_active = |cx: &mut TestAppContext| {
             cx.update_window(window, |_, window, _| window.is_window_active())

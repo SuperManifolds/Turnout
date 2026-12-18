@@ -4,14 +4,14 @@
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Selectable, TitleBar, h_flex, v_flex};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Context, Entity, FontWeight, Global, InteractiveElement,
-    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, div, px, size,
+    AnyElement, AnyWindowHandle, App, AppContext, Context, Entity, FontWeight, Global,
+    InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, px, size,
 };
 
 use super::Kind;
-use crate::theme;
-use crate::ui::settings::{SettingsCategory, SettingsPage};
+use crate::ui::settings::{SettingsCategory, SettingsPage, SettingsPages};
+use crate::{backend, theme, updater};
 
 const WIDTH: f32 = 720.0;
 const HEIGHT: f32 = 560.0;
@@ -63,6 +63,9 @@ fn opened(result: gpui_kit::Result<()>, _: &mut App) {
 
 /// The settings window's root view.
 pub struct SettingsWindow {
+    /// The pages, when the tile servers run. Without them the window shows
+    /// each page's title and the help page.
+    pages: Option<Entity<SettingsPages>>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -71,11 +74,48 @@ impl SettingsWindow {
         let appearance = cx.observe_window_appearance(window, |_, window, cx| {
             theme::follow_appearance(window, cx);
         });
-        let selection = cx.observe_global::<SelectedCategory>(|_, cx| cx.notify());
+        let pages = open_pages(window, cx);
+        let selection = cx.observe_global::<SelectedCategory>(|this: &mut Self, cx| {
+            let category = selected(cx);
+            if let Some(pages) = &this.pages {
+                pages.update(cx, |pages, cx| pages.set_category(category, cx));
+            }
+            cx.notify();
+        });
         Self {
+            pages,
             _subscriptions: [appearance, selection],
         }
     }
+
+    fn page(&self, selected: SettingsCategory) -> AnyElement {
+        match &self.pages {
+            Some(pages) => pages.clone().into_any_element(),
+            None => SettingsPage(selected).into_any_element(),
+        }
+    }
+}
+
+/// The settings pages over the running servers, on the selected page, with the
+/// updater's section on the Updates page.
+fn open_pages(
+    window: &mut Window,
+    cx: &mut Context<SettingsWindow>,
+) -> Option<Entity<SettingsPages>> {
+    let settings = backend::settings_backend(cx)?;
+    let category = selected(cx);
+    let pages = cx.new(|cx| {
+        let mut pages = SettingsPages::new(settings, window, cx);
+        pages.set_category(category, cx);
+        pages
+    });
+    if let Some(updater) = updater::global(cx) {
+        let section: Entity<updater::UpdateSettings> = updater::settings_section(&updater, cx);
+        pages.update(cx, |pages, cx| {
+            pages.set_updates_section(section.into(), cx);
+        });
+    }
+    Some(pages)
 }
 
 impl Render for SettingsWindow {
@@ -109,7 +149,7 @@ impl Render for SettingsWindow {
                             .h_full()
                             .p(px(PADDING))
                             .overflow_y_scroll()
-                            .child(SettingsPage(selected)),
+                            .child(self.page(selected)),
                     ),
             );
         super::frame(content)

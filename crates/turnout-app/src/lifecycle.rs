@@ -42,6 +42,29 @@ pub fn is_quitting(cx: &App) -> bool {
         .is_some_and(|lifecycle| lifecycle.quitting)
 }
 
+/// Quits Turnout when the user asks (the tray's Quit item, the app menu):
+/// in the main window, it first asks whether to quit while NIMBY Rails is
+/// using Turnout's tiles.
+pub fn request_quit(cx: &mut App) {
+    let Some(main) = crate::window::main::open_handle(cx) else {
+        quit(cx);
+        return;
+    };
+    let answer = main.update(cx, |_, window, cx| {
+        crate::ui::notices::confirm_quit(window, cx)
+    });
+    let Ok(answer) = answer else {
+        quit(cx);
+        return;
+    };
+    cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {
+        if answer.await {
+            cx.update(quit);
+        }
+    })
+    .detach();
+}
+
 /// Quits Turnout: removes the tray icon, stops the servers, then quits GPUI.
 pub fn quit(cx: &mut App) {
     if is_quitting(cx) {

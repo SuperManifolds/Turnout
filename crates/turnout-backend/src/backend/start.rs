@@ -78,7 +78,7 @@ impl Backend {
 
         let backend = Self {
             handle: runtime.handle().clone(),
-            runtime: Some(runtime),
+            runtime: Mutex::new(Some(runtime)),
             inner,
         };
         Ok((backend, receiver))

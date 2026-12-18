@@ -3,13 +3,20 @@
 //! and the Lucide icons gpui-kit bundles.
 
 use std::borrow::Cow;
+use std::time::Duration;
 
+use gpui_kit::base::input::CursorBlink;
 use gpui_kit::component::{Theme, ThemeRegistry};
 use gpui_kit::{App, Window};
 
 const THEME_SET: &str = include_str!("../assets/themes/turnout.json");
 const LIGHT_THEME: &str = "Turnout One Light";
 const DARK_THEME: &str = "Turnout One Dark";
+/// A focused caret stops blinking this long after the last keystroke or click.
+/// Every blink redraws the window, and a redraw keeps the GPU driver's working
+/// memory (about 170 MiB on Apple Silicon) allocated, so an idle window must
+/// stop drawing.
+const CURSOR_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 const FONTS: [&[u8]; 2] = [
     include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf"),
     include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf"),
@@ -25,7 +32,13 @@ pub fn init(cx: &mut App) {
     if let Err(error) = install_themes(cx) {
         tracing::error!("theme: {error}");
     }
+    Theme::update(cx, |theme| theme.cursor_blink = cursor_blink());
     Theme::sync_system_appearance(None, cx);
+}
+
+/// The caret: gpui-kit's blink, stopping after [`CURSOR_IDLE_TIMEOUT`].
+fn cursor_blink() -> CursorBlink {
+    CursorBlink::default().with_idle_timeout(CURSOR_IDLE_TIMEOUT)
 }
 
 fn install_themes(cx: &mut App) -> Result<(), String> {
@@ -55,6 +68,13 @@ pub fn follow_appearance(window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_caret_stops_blinking_when_idle() {
+        let blink = cursor_blink();
+        assert!(!blink.is_steady());
+        assert_eq!(blink.idle_timeout(), Some(CURSOR_IDLE_TIMEOUT));
+    }
 
     #[test]
     fn the_theme_set_names_both_themes() {

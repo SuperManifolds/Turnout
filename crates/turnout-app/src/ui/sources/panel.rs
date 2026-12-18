@@ -105,6 +105,14 @@ impl SourcesPanel {
         cx.notify();
     }
 
+    /// Applies the backend's snapshot if it differs from the one shown.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.backend.snapshot();
+        if snapshot != self.snapshot {
+            self.apply(snapshot, cx);
+        }
+    }
+
     pub(super) fn show_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.error = Some(error);
         cx.notify();

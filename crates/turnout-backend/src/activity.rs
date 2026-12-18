@@ -1,7 +1,6 @@
 //! What NIMBY Rails fetched from each server, for the UI's "is NIMBY Rails
-//! using this link" status. The servers don't record it yet, so the backend's
-//! `nimby_activity` returns no entries; the recording lands with the tile and
-//! ORM behaviour changes.
+//! using this link" status. The backend's `nimby_activity` reads it from the
+//! ORM server's per-link record and each group server's served clocks.
 
 use std::time::SystemTime;
 
