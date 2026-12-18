@@ -42,6 +42,17 @@ The `.nrclip` CLI tools live on the `archive/nrclip-tools` branch.
 
 ## Development Workflow
 
+### macOS CI
+
+CI runs the macOS tests on `agent-mac` for pushes, manual runs and pull
+requests from branches in this repository. Fork pull requests run the same
+tests on GitHub's `macos-latest`. The job compares the PR head repository
+with `github.repository` before selecting the self-hosted runner.
+
+Keep approval required for all external contributors. Check every workflow
+change before approving a fork run: a PR can change the runner selection or
+add a workflow. Never approve one that sends fork code to `agent-mac`.
+
 ### Code Quality
 
 Before submitting changes, ensure your code passes quality checks:

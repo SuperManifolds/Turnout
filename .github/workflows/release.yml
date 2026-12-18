@@ -148,14 +148,19 @@ jobs:
           - platform: windows
             # windows-latest breaks mbgl's vcpkg bootstrap (see ci.yml).
             runner: windows-2022
-    runs-on: ${{ matrix.runner }}
+    # Share this gate with probe and bridge. Fork PRs use GitHub-hosted
+    # macos-latest, and the Intel lanes always use macos-15-intel.
+    runs-on: &trusted-runner >-
+      ${{ matrix.runner == 'macos-latest' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+          fromJSON('["self-hosted", "macOS", "ARM64", "turnout-mac"]') || matrix.runner }}
     timeout-minutes: 180
     env:
       VERSION: ${{ needs.keys.outputs.version }}
       NEXT_VERSION: ${{ needs.keys.outputs.next_version }}
       UPDATER_PUBKEY: ${{ needs.keys.outputs.pubkey }}
       THROWAWAY_PUBKEY: ${{ needs.keys.outputs.throwaway_pubkey }}
-      TARGET_DIR: target/${{ matrix.rust_target && format('{0}/', matrix.rust_target) || '' }}release
+      TARGET_DIR: target/release
       EXE: ${{ matrix.platform == 'windows' && 'turnout-tauri.exe' || 'turnout-tauri' }}
       # The names of the forward-bridge test hooks (crates/turnout-updater/src/config.rs,
       # crates/turnout-app/src/updater/bridge.rs). Only test-support builds hold them.
@@ -168,7 +173,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Use the runner's Rust toolchain and local build directory
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_DIR=$RUNNER_WORKSPACE/turnout-target/release" >> "$GITHUB_ENV"
+
       - name: Install Rust
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_target }}
@@ -187,7 +199,10 @@ jobs:
 
       - name: Install build tools (macOS)
         if: runner.os == 'macOS'
-        run: brew install ninja webp jpeg-turbo libpng
+        run: |
+          for formula in ninja webp jpeg-turbo libpng; do
+            brew list --versions "$formula" || brew install "$formula"
+          done
 
       - name: Set up MSVC environment (Windows)
         if: runner.os == 'Windows'
@@ -215,6 +230,7 @@ jobs:
       # the cargo registry and git checkouts (maplibre's submodules, and on
       # Windows its vcpkg libs) carry over; the debug target/ is unused.
       - name: Resolve cache key
+        if: runner.environment == 'github-hosted'
         shell: bash
         run: |
           rev=$(grep -oE 'maplibre-native-rs\?rev=[0-9a-f]+' Cargo.lock | head -1 | sed 's/.*rev=//')
@@ -223,7 +239,7 @@ jobs:
           echo "CACHE_PREFIX=${{ runner.os }}-cargo-rs${toolchain}-mln${rev}-" >> "$GITHUB_ENV"
 
       - name: Restore cargo (ci.yml lane)
-        if: runner.os != 'Linux' || runner.arch == 'X64'
+        if: runner.environment == 'github-hosted' && (runner.os != 'Linux' || runner.arch == 'X64')
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -252,10 +268,12 @@ jobs:
       # libpng, jpeg-turbo and webp dylibs there although no symbol from them is
       # used, and the app wouldn't start on a Mac without Homebrew. Dropping
       # unused dylibs at link time removes them; the otool check below holds it.
-      - name: Link only used dylibs (macOS)
+      - name: Set build output and link only used dylibs (macOS)
         if: runner.os == 'macOS'
         shell: bash
-        run: echo "RUSTFLAGS=-C link-arg=-Wl,-dead_strip_dylibs" >> "$GITHUB_ENV"
+        run: |
+          echo "RUSTFLAGS=-C link-arg=-Wl,-dead_strip_dylibs" >> "$GITHUB_ENV"
+          echo "TARGET_DIR=${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/target}/${{ matrix.rust_target }}/release" >> "$GITHUB_ENV"
 
       # A candidate tag builds at the candidate's version (the keys job). A
       # release tag's version is already the committed one.
@@ -301,16 +319,50 @@ jobs:
             echo "SENTRY_AUTH_TOKEN not set, skipping the debug symbol upload"
             exit 0
           fi
-          npm install -g @sentry/cli@3
           # --no-zips: build dependencies leave archives in the target dir that
           # sentry-cli can't read, and the binaries and their debug files are
           # never zipped.
-          sentry-cli debug-files upload --include-sources --no-zips "$TARGET_DIR"
+          if [ "$RUNNER_OS" = macOS ]; then
+            # The persistent target directory also holds past builds.
+            npx --yes --package @sentry/cli@3 sentry-cli debug-files upload --include-sources --no-zips \
+              "$TARGET_DIR/$EXE" "$TARGET_DIR/$EXE.dSYM"
+          else
+            npm install -g @sentry/cli@3
+            sentry-cli debug-files upload --include-sources --no-zips "$TARGET_DIR"
+          fi
 
       - name: Warn about a failed Sentry upload
         if: steps.sentry_symbols.outcome == 'failure'
         shell: bash
         run: echo "::warning title=Sentry upload failed::Debug symbols did not reach Sentry; crashes from this build will not symbolicate."
+
+      # Tauri's APPLE_CERTIFICATE import edits the user's keychain search
+      # list. Pass only the identity to Tauri and scope codesign to this job.
+      - name: Import Apple certificate (macOS)
+        if: runner.os == 'macOS' && env.RELEASE_RUN == 'true'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          signing="$RUNNER_TEMP/turnout-signing"
+          mkdir "$signing"
+          keychain="$signing/turnout.keychain-db"
+          password=$(openssl rand -hex 32)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          trap 'rm -f "$signing/cert.p12"' EXIT
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$signing/cert.p12"
+          security import "$signing/cert.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          cat > "$signing/codesign" <<'EOF'
+          #!/bin/bash
+          exec /usr/bin/codesign --keychain "$RUNNER_TEMP/turnout-signing/turnout.keychain-db" "$@"
+          EOF
+          chmod 700 "$signing/codesign"
 
       # The updater artifacts are signed with the real key on release runs and
       # the throwaway one on pull requests. Apple signing and notarization run
@@ -323,26 +375,37 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY || needs.keys.outputs.private_key }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.RELEASE_RUN == 'true' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
-          SECRET_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          SECRET_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          SECRET_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          SECRET_APPLE_ID: ${{ secrets.APPLE_ID }}
-          SECRET_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          SECRET_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          SECRET_APPLE_SIGNING_IDENTITY: ${{ env.RELEASE_RUN == 'true' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          SECRET_APPLE_ID: ${{ env.RELEASE_RUN == 'true' && secrets.APPLE_ID || '' }}
+          SECRET_APPLE_PASSWORD: ${{ env.RELEASE_RUN == 'true' && secrets.APPLE_PASSWORD || '' }}
+          SECRET_APPLE_TEAM_ID: ${{ env.RELEASE_RUN == 'true' && secrets.APPLE_TEAM_ID || '' }}
         run: |
           set -euo pipefail
           if [ "$RELEASE_RUN" = true ]; then
-            for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            export PATH="$RUNNER_TEMP/turnout-signing:$PATH"
+            for name in APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
               secret="SECRET_$name"
               export "$name=${!secret}"
             done
           fi
+          bundle="$TARGET_DIR/bundle"
+          rm -rf "$bundle"
           "$TAURI" bundle --bundles app,dmg --target ${{ matrix.rust_target }}
-          bundle="$GITHUB_WORKSPACE/target/${{ matrix.rust_target }}/release/bundle"
           mkdir -p "$GITHUB_WORKSPACE/dist"
           cp "$bundle/macos/Turnout.app.tar.gz" "$GITHUB_WORKSPACE/dist/Turnout_${{ matrix.asset_arch }}.app.tar.gz"
           cp "$bundle/macos/Turnout.app.tar.gz.sig" "$GITHUB_WORKSPACE/dist/Turnout_${{ matrix.asset_arch }}.app.tar.gz.sig"
           cp "$bundle"/dmg/*.dmg "$GITHUB_WORKSPACE/dist/Turnout_${{ matrix.asset_arch }}.dmg"
+
+      - name: Delete signing keychain (macOS)
+        if: always() && runner.os == 'macOS' && env.RELEASE_RUN == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          signing="$RUNNER_TEMP/turnout-signing"
+          trap 'rm -rf "$signing"' EXIT
+          if [ -f "$signing/turnout.keychain-db" ]; then
+            security delete-keychain "$signing/turnout.keychain-db"
+          fi
 
       - name: Bundle (Windows)
         if: runner.os == 'Windows'
@@ -413,7 +476,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         run: |
           set -euo pipefail
-          bundle="$GITHUB_WORKSPACE/target/${{ matrix.rust_target }}/release/bundle"
+          bundle="$TARGET_DIR/bundle"
           rm -rf "$bundle/macos"
           "$TAURI" bundle --bundles app --target ${{ matrix.rust_target }}
           mkdir -p "$GITHUB_WORKSPACE/next"
@@ -470,11 +533,18 @@ jobs:
             runner: macos-latest
           - lane: macos-x86_64
             runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
+    runs-on: *trusted-runner
     steps:
       - uses: actions/checkout@v4
 
+      - name: Use the runner's Rust toolchain and local build directory
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_DIR=$RUNNER_WORKSPACE/turnout-target/release/probe" >> "$GITHUB_ENV"
+
       - name: Install Rust
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install WebKitGTK (Linux)
@@ -484,6 +554,7 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev
 
       - uses: actions/cache@v4
+        if: runner.environment == 'github-hosted'
         with:
           path: |
             ~/.cargo/registry/index
@@ -500,7 +571,7 @@ jobs:
           set -euo pipefail
           cargo build --release --locked --manifest-path packaging/bridge-probe/Cargo.toml
           mkdir -p probe
-          cp packaging/bridge-probe/target/release/turnout-tauri* probe/
+          cp "${CARGO_TARGET_DIR:-packaging/bridge-probe/target}"/release/turnout-tauri* probe/
           rm -f probe/*.d probe/*.pdb
 
       - uses: actions/upload-artifact@v4
@@ -595,7 +666,7 @@ jobs:
             platform: macos-x86
             old: Turnout_x64.app.tar.gz
     name: bridge (${{ matrix.bundle }}, ${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
+    runs-on: *trusted-runner
     timeout-minutes: 60
     env:
       VERSION: ${{ needs.keys.outputs.version }}
@@ -722,6 +793,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # The bridge replaces ~/Applications/Turnout.app and seeds the settings file.
+          export HOME="$RUNNER_TEMP/bridge-home"
           chmod +x probe/turnout-tauri forward/turnout-tauri
           SIGNED=$([ "$RELEASE_RUN" = true ] && echo 1 || echo 0) \
           TILE_URLS="$GITHUB_WORKSPACE/tile-urls.txt" FORWARD_BIN="$GITHUB_WORKSPACE/forward/turnout-tauri" \
