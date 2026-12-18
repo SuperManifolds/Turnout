@@ -567,6 +567,33 @@ pub fn link_status(activity: Option<&OrmActivity>, now: SystemTime) -> LinkStatu
     }
 }
 
+/// What NIMBY Rails did lately with any rail overlay link, for the title
+/// bar: the most recent tiles, a failure, or an opened link.
+#[must_use]
+pub fn nimby_summary(rows: &[LinkRow], now: SystemTime) -> LinkStatus {
+    let seen = rows.iter().filter_map(|row| row.activity.as_ref());
+    if seen.clone().any(|activity| activity.last_failed) {
+        return status(StatusKind::Failing, NIMBY_FAILING.to_owned());
+    }
+    let latest = seen.clone().filter_map(|activity| activity.last_tile).max();
+    if let Some(at) = latest {
+        let age = now.duration_since(at).unwrap_or_default();
+        let kind = if age <= RECENT {
+            StatusKind::Recent
+        } else {
+            StatusKind::Earlier
+        };
+        return status(kind, format!("NIMBY Rails loaded tiles {}", ago(age)));
+    }
+    if seen
+        .clone()
+        .any(|activity| activity.last_tilejson.is_some())
+    {
+        return status(StatusKind::Opened, NIMBY_OPENED.to_owned());
+    }
+    status(StatusKind::NotSeen, NIMBY_NOT_SEEN.to_owned())
+}
+
 fn status(kind: StatusKind, text: String) -> LinkStatus {
     LinkStatus { kind, text }
 }
@@ -605,6 +632,9 @@ pub struct LinkRow {
     pub activity: Option<OrmActivity>,
 }
 
+const NIMBY_FAILING: &str = "Some NIMBY Rails tiles failed";
+const NIMBY_OPENED: &str = "NIMBY Rails opened a link, no tiles yet";
+const NIMBY_NOT_SEEN: &str = "NIMBY Rails hasn't loaded tiles yet";
 const FOLLOWS_APP_DETAIL: &str = "Follows Turnout's current settings";
 const OLD_LINK_NAME: &str = "Old link";
 const UNLISTED_NAME: &str = "Link in use in NIMBY Rails, not in this list";
@@ -791,6 +821,33 @@ mod tests {
         )
         .expect("valid options");
         assert_eq!(options_summary(&options), "Speed · km/h · 140 %");
+    }
+
+    #[test]
+    fn the_title_bar_names_the_latest_tiles_and_any_failure() {
+        let now = SystemTime::now();
+        let row = |activity: Option<OrmActivity>| LinkRow {
+            name: "ORM Speed".to_owned(),
+            detail: String::new(),
+            url: None,
+            kind: LinkKind::Copied,
+            activity,
+        };
+        assert_eq!(nimby_summary(&[], now).kind, StatusKind::NotSeen);
+        let mut old = seen(Some("tracks=speed"), ORM_VIEW);
+        old.last_tile = Some(now - Duration::from_mins(90));
+        let mut fresh = seen(Some("tracks=usage"), ORM_VIEW);
+        fresh.last_tile = Some(now - Duration::from_mins(2));
+        let rows = [row(Some(old)), row(Some(fresh.clone())), row(None)];
+        assert_eq!(
+            nimby_summary(&rows, now).text,
+            "NIMBY Rails loaded tiles 2 min ago"
+        );
+        fresh.last_failed = true;
+        assert_eq!(
+            nimby_summary(&[row(Some(fresh))], now).kind,
+            StatusKind::Failing
+        );
     }
 
     #[test]

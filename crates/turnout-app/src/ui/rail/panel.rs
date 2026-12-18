@@ -372,7 +372,7 @@ fn status_line(index: usize, status: &LinkStatus, cx: &App) -> impl IntoElement 
 }
 
 /// A filled dot for tiles NIMBY Rails loaded, a hollow one for nothing seen.
-fn status_dot(kind: StatusKind, cx: &App) -> Div {
+pub(super) fn status_dot(kind: StatusKind, cx: &App) -> Div {
     let theme = cx.theme();
     let dot = div().size(px(STATUS_DOT)).rounded_full();
     let colour: Option<Hsla> = match kind {

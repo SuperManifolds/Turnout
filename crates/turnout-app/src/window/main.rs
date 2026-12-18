@@ -12,6 +12,7 @@ use gpui_kit::{
 use turnout_app::map::TileMap;
 use turnout_app::map::basemap::BaseMap;
 use turnout_app::ui::help::{HelpMenu, ReportProblem};
+use turnout_app::ui::rail::NimbyChip;
 use turnout_app::ui::sources::panel::SourcesEvent;
 use turnout_app::ui::workspace;
 use turnout_core::web_mercator::LngLatBounds;
@@ -187,6 +188,7 @@ impl MainWindow {
                 .px(px(BAR_PADDING))
                 .gap_1()
                 .items_center()
+                .child(NimbyChip)
                 .children(self.update_chip.clone())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(HelpMenu)
@@ -262,13 +264,14 @@ fn follow_sources(cx: &mut Context<MainWindow>) -> Vec<Subscription> {
     ]
 }
 
-/// Redraws the tabs and the panel when the page or the guide's progress
-/// changes.
+/// Redraws the tabs, the panel and the NIMBY Rails chip when the page, the
+/// guide's progress or the rail overlay's links change.
 fn follow_workspace(cx: &mut Context<MainWindow>) -> Vec<Subscription> {
     let workspace =
         workspace::state(cx).map(|workspace| cx.observe(&workspace, |_, _, cx| cx.notify()));
     let guide = get_started::state(cx).map(|guide| cx.observe(&guide, |_, _, cx| cx.notify()));
-    workspace.into_iter().chain(guide).collect()
+    let rail = crate::ui::rail::state(cx).map(|rail| cx.observe(&rail, |_, _, cx| cx.notify()));
+    workspace.into_iter().chain(guide).chain(rail).collect()
 }
 
 fn system_dark(window: &Window) -> bool {

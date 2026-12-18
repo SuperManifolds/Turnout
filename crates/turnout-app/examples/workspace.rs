@@ -103,6 +103,8 @@ impl Render for Layout {
                 h_flex()
                     .px(px(BAR_PADDING))
                     .gap_1()
+                    .items_center()
+                    .child(rail::NimbyChip)
                     .child(turnout_app::ui::help::HelpMenu)
                     .child(
                         Button::new("settings")

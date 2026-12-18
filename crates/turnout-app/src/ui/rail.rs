@@ -26,8 +26,13 @@ mod state;
 mod tests;
 
 use std::rc::Rc;
+use std::time::SystemTime;
 
-use gpui_kit::{App, AppContext, Entity, Global, IntoElement, RenderOnce, Window};
+use gpui_kit::component::{ActiveTheme, h_flex};
+use gpui_kit::{
+    App, AppContext, Entity, Global, InteractiveElement, IntoElement, ParentElement, RenderOnce,
+    Role, StatefulInteractiveElement, Styled, TestSupportExt, Window, px,
+};
 
 pub use customize::{CustomizePage, OPTION_ID, PAGE_ID as CUSTOMIZE_PAGE_ID, RESET_ID, SIZE_ID};
 pub use panel::{
@@ -36,6 +41,11 @@ pub use panel::{
 };
 pub use seam::{OrmActivity, OrmLink, RailBackend};
 pub use state::RailState;
+
+/// Element id of the title bar's NIMBY Rails status.
+pub const NIMBY_CHIP_ID: &str = "nimby-chip";
+const CHIP_GAP: f32 = 6.0;
+const CHIP_PADDING_X: f32 = 8.0;
 
 /// The key the page keeps its panel under in each window.
 const PANEL_KEY: &str = "rail-panel";
@@ -61,6 +71,32 @@ pub fn state(cx: &App) -> Option<Entity<RailState>> {
 pub fn refresh(cx: &mut App) {
     if let Some(state) = state(cx) {
         state.update(cx, RailState::refresh);
+    }
+}
+
+/// The title bar's word on NIMBY Rails: a status dot and what the game did
+/// lately with the rail overlay's links. Empty before [`init`].
+#[derive(IntoElement)]
+pub struct NimbyChip;
+
+impl RenderOnce for NimbyChip {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(state) = state(cx) else {
+            return gpui_kit::Empty.into_any_element();
+        };
+        let summary = model::nimby_summary(&state.read(cx).rows(), SystemTime::now());
+        h_flex()
+            .id(NIMBY_CHIP_ID)
+            .role(Role::Status)
+            .test_support()
+            .aria_label(summary.text.clone())
+            .gap(px(CHIP_GAP))
+            .px(px(CHIP_PADDING_X))
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(panel::status_dot(summary.kind, cx))
+            .child(summary.text)
+            .into_any_element()
     }
 }
 
