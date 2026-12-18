@@ -103,6 +103,8 @@ pub struct TileMap {
     animation: Option<CameraAnimation>,
     idle: Option<Task<()>>,
     retry_wake: Option<(Instant, Task<()>)>,
+    /// Tiles the last frame wants and has no image of, by layer, centre-out.
+    backlog: Vec<TileKey>,
     rung: Rung,
     focus: FocusHandle,
     search: Entity<SearchBox>,
@@ -150,6 +152,7 @@ impl TileMap {
             animation: None,
             idle: None,
             retry_wake: None,
+            backlog: Vec::new(),
             rung: Rung::L2,
             focus: cx.focus_handle(),
             search,
@@ -378,12 +381,11 @@ impl TileMap {
         let policy = self.rung.level_policy(self.scale);
         let sharp = self.rung.sharp_layers(self.scale, &demands);
         let tile_cap = self.l4_tile_cap(&layers);
-        let now = Instant::now();
 
         let mut paints = Vec::with_capacity(layers.len());
         let mut painted = Vec::new();
         let mut wanted = HashSet::new();
-        let mut fetches: Vec<(TileKey, Layer)> = Vec::new();
+        let mut backlog = Vec::new();
         for (layer, sharp) in layers.iter().zip(sharp) {
             let ratio = if sharp { 2 } else { 1 };
             let mut cells = cover(&self.camera, vp, &layer.grid, policy);
@@ -426,7 +428,6 @@ impl TileMap {
                 ops: sprites,
             });
 
-            let mut candidates = Vec::new();
             for cell in &cells {
                 let key = TileKey {
                     layer: layer.key,
@@ -434,37 +435,51 @@ impl TileMap {
                     ratio,
                     id: cell.id,
                 };
-                if wanted.insert(key)
-                    && self.store.image(&key).is_none()
-                    && self.store.needs_fetch(&key, now)
-                {
-                    candidates.push(key);
+                if wanted.insert(key) && self.store.image(&key).is_none() {
+                    backlog.push(key);
                 }
             }
+        }
+        self.store.pin_frame(painted.iter().copied());
+        for cancelled in self.store.retain_wanted(&wanted) {
+            self.requests.remove(&cancelled);
+        }
+        self.painted = painted;
+        self.backlog = backlog;
+        self.fetch_backlog(cx);
+        paints
+    }
+
+    /// Starts the fetches of the last frame's backlog that are due and fit
+    /// their layer's in-flight limit. It doesn't redraw: only an arriving
+    /// tile changes the picture.
+    fn fetch_backlog(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        for layer in self.visible_layers() {
             let in_flight = self
                 .requests
                 .keys()
                 .filter(|k| k.layer == layer.key)
                 .count();
             let room = layer.max_in_flight.saturating_sub(in_flight);
-            candidates.truncate(room);
+            let mut due: Vec<TileKey> = self
+                .backlog
+                .iter()
+                .filter(|k| k.layer == layer.key && k.revision == layer.revision)
+                .filter(|k| self.store.image(k).is_none() && self.store.needs_fetch(k, now))
+                .take(room)
+                .copied()
+                .collect();
             if layer.key == LayerKey::Orm {
                 // The ORM server takes the newest request first: send the
                 // farthest first so the centre renders first.
-                candidates.reverse();
+                due.reverse();
             }
-            fetches.extend(candidates.into_iter().map(|key| (key, layer.clone())));
+            for key in due {
+                self.request_tile(key, &layer, cx);
+            }
         }
-        self.store.pin_frame(painted.iter().copied());
-        for cancelled in self.store.retain_wanted(&wanted) {
-            self.requests.remove(&cancelled);
-        }
-        for (key, layer) in fetches {
-            self.request_tile(key, &layer, cx);
-        }
-        self.painted = painted;
         self.wake_for_retry(now, cx);
-        paints
     }
 
     /// At rung L4, how many tiles of a layer fit its share of the visible
@@ -521,15 +536,19 @@ impl TileMap {
         if let Outcome::Failed(error) = &outcome {
             if key.layer == LayerKey::Base && *error == TileError::Watermark {
                 self.base_failed = true;
+                cx.notify();
             }
             cx.emit(TileMapEvent::LayerError(key.layer, error.clone()));
         }
         let ready = matches!(outcome, Outcome::Ready(_));
-        self.store.finish(key, outcome, Instant::now());
+        self.store
+            .finish(key, outcome, cx.background_executor().now());
         if ready {
             self.drop_replaced(key);
+            cx.notify();
+        } else {
+            self.fetch_backlog(cx);
         }
-        cx.notify();
     }
 
     /// Frees the previous revision's copies of a tile that just arrived.
@@ -563,7 +582,7 @@ impl TileMap {
             cx.background_executor().timer(wait).await;
             this.update(cx, |map, cx| {
                 map.retry_wake = None;
-                cx.notify();
+                map.fetch_backlog(cx);
             })
             .ok();
         });

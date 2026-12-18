@@ -2,7 +2,7 @@
 //! and ratio, and a geocoder with fixed answers. Used by tests, the snapshot
 //! test and the map example.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use futures::future::{BoxFuture, FutureExt as _, ready};
@@ -33,6 +33,8 @@ impl From<LayerKey> for Kind {
 #[derive(Default)]
 pub struct FixtureTiles {
     images: HashMap<(Kind, u8), Arc<Vec<u8>>>,
+    /// Kinds answered as the busy ORM server does, with a 204.
+    evicted: HashSet<Kind>,
     requests: Mutex<Vec<TileRequest>>,
 }
 
@@ -44,8 +46,16 @@ impl FixtureTiles {
         self
     }
 
+    /// Answers every `kind` request with a 204, as the ORM server does when its
+    /// queue drops the request.
+    #[must_use]
+    pub fn evicting(mut self, kind: Kind) -> Self {
+        self.evicted.insert(kind);
+        self
+    }
+
     /// Solid tiles of the real sizes: base 256/512 px, groups 256 px, ORM
-    /// 512/1024 px, each in its own colour.
+    /// 512 px, each in its own colour.
     #[must_use]
     pub fn solid() -> Self {
         Self::default()
@@ -53,7 +63,6 @@ impl FixtureTiles {
             .with(Kind::Base, 2, solid_png(512, [226, 222, 214, 255]))
             .with(Kind::Group, 1, solid_png(256, [40, 120, 200, 96]))
             .with(Kind::Orm, 1, solid_png(512, [200, 40, 40, 128]))
-            .with(Kind::Orm, 2, solid_png(1024, [200, 40, 40, 128]))
     }
 
     /// Every request so far, in order.
@@ -68,15 +77,17 @@ impl FixtureTiles {
 
 impl TileSource for FixtureTiles {
     fn fetch(&self, request: TileRequest) -> BoxFuture<'static, Result<Fetched, TileError>> {
-        let image = self
-            .images
-            .get(&(request.layer.into(), request.ratio))
-            .cloned();
+        let kind = Kind::from(request.layer);
+        let image = self.images.get(&(kind, request.ratio)).cloned();
         self.requests
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(request);
-        let fetched = image.map_or(Fetched::Empty, |png| Fetched::Bytes(png.to_vec()));
+        let fetched = if self.evicted.contains(&kind) {
+            Fetched::Evicted
+        } else {
+            image.map_or(Fetched::Empty, |png| Fetched::Bytes(png.to_vec()))
+        };
         ready(Ok(fetched)).boxed()
     }
 }

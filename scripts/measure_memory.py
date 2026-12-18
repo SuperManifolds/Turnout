@@ -21,7 +21,7 @@ Scenarios (each from a fresh launch):
        layers (`seed-settings`), the S2 list in a loop and panning. Reports the max.
 
 Panning (S2b, S5) is either `driver` (gpui-kit driver commands written to the app's
-stdin) or `http` (the tiles a pan asks for, fetched over HTTP: the preview's @2x ORM
+stdin) or `http` (the tiles a pan asks for, fetched over HTTP: the preview's @1x ORM
 tiles and each map source's tiles for the S2 list). `http` loads the backend as a
 pan does but not the webview's own map.
 
@@ -82,7 +82,7 @@ S2_BLOCK = (5, 2)
 # A copied ORM link with the default options, as NIMBY Rails requests it.
 S2_STYLE = "orm"
 S2_QUERY = "tracks=usage"
-PREVIEW_SUFFIX = "@2x"
+PREVIEW_SUFFIX = "@1x"
 FETCH_CONCURRENCY = 6
 FETCH_TIMEOUT_SECS = 120
 

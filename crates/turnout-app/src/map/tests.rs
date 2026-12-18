@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
@@ -10,7 +11,7 @@ use turnout_core::tile_budget::DECODED_BUDGET;
 use turnout_core::web_mercator::{LngLat, LngLatBounds, project};
 
 use super::basemap::BaseMap;
-use super::fixture::{FixtureGeocoder, FixtureTiles};
+use super::fixture::{FixtureGeocoder, FixtureTiles, Kind};
 use super::layer::{GroupTiles, LayerKey, OrmPreview};
 use super::search::Place;
 use super::store::TileKey;
@@ -39,11 +40,21 @@ fn open_with(
     base: BaseMap,
     geocoder: FixtureGeocoder,
 ) -> Harness<'_> {
+    open_with_tiles(cx, view, base, geocoder, FixtureTiles::solid())
+}
+
+fn open_with_tiles(
+    cx: &mut TestAppContext,
+    view: MapView,
+    base: BaseMap,
+    geocoder: FixtureGeocoder,
+    tiles: FixtureTiles,
+) -> Harness<'_> {
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(true);
     });
-    let tiles = Arc::new(FixtureTiles::solid());
+    let tiles = Arc::new(tiles);
     let views = Arc::new(MemoryViewStore::new(Some(view)));
     let services = MapServices {
         tiles: tiles.clone(),
@@ -148,17 +159,8 @@ fn a_fixed_viewport_draws_the_expected_tiles(cx: &mut TestAppContext) {
     assert_eq!(h.painted(LayerKey::Base), base);
 
     let urls: BTreeSet<String> = h.tiles.requests().into_iter().map(|r| r.url).collect();
-    // The test window's scale picks `@1x` or `@2x` ORM tiles; y comes before x.
-    let ratio = h.map.read_with(h.cx, |map, _| {
-        map.painted()
-            .iter()
-            .find(|k| k.layer == LayerKey::Orm)
-            .map(|k| k.ratio)
-    });
-    let orm_url = format!(
-        "http://127.0.0.1:17854/orm/2/1/2@{}x.png?tracks=usage",
-        ratio.expect("ORM painted")
-    );
+    // ORM tiles are always `@1x`, whatever the window's scale; y comes before x.
+    let orm_url = "http://127.0.0.1:17854/orm/2/1/2@1x.png?tracks=usage".to_owned();
     assert!(urls.contains(&orm_url), "{urls:?}");
     assert!(
         urls.iter()
@@ -274,6 +276,37 @@ fn an_idle_map_does_not_redraw(cx: &mut TestAppContext) {
     h.cx.executor().advance_clock(IDLE_DELAY * 4);
     h.cx.run_until_parked();
     assert_eq!(h.map.read_with(h.cx, |map, _| map.renders()), renders);
+}
+
+#[gpui::test]
+fn a_busy_orm_server_is_asked_again_with_backoff_and_no_redraws(cx: &mut TestAppContext) {
+    let tiles = FixtureTiles::solid().evicting(Kind::Orm);
+    let geocoder = FixtureGeocoder::new(Ok(Vec::new()));
+    let h = open_with_tiles(cx, centre_view(3.0), keyed_base(), geocoder, tiles).with_orm();
+    let orm_requests = |h: &Harness| {
+        h.tiles
+            .requests()
+            .into_iter()
+            .filter(|r| r.layer == LayerKey::Orm)
+            .map(|r| r.id)
+            .collect::<Vec<_>>()
+    };
+    let asked = orm_requests(&h);
+    let in_view = asked.iter().collect::<BTreeSet<_>>().len();
+    assert!(in_view > 0, "the overlay asked for its tiles");
+    let renders = h.map.read_with(h.cx, |map, _| map.renders());
+    // 204s at 0.25, 0.75, 1.75, 3.75 and 7.75 s: five retries per tile in 10 s.
+    for _ in 0..40 {
+        h.cx.executor().advance_clock(Duration::from_millis(250));
+        h.cx.run_until_parked();
+    }
+    assert_eq!(
+        h.map.read_with(h.cx, |map, _| map.renders()),
+        renders,
+        "a 204 changes nothing on screen"
+    );
+    let retried = orm_requests(&h).len() - asked.len();
+    assert_eq!(retried, 5 * in_view);
 }
 
 #[gpui::test]

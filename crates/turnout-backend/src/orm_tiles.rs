@@ -28,9 +28,8 @@ pub const DEFAULT_ORM_BASE: &str = "https://orm.sorlie.io";
 /// Host baked into the tile, sprite and glyph URLs of the bundled `orm.json` by
 /// `scripts/build_orm_style.py`. The runtime replaces it with the configured base.
 pub const STYLE_SOURCE_BASE: &str = "https://openrailwaymap.app";
-/// Encoded PNG bytes the tile cache keeps, across every stripe. Preview `@2x`
-/// tiles are about four times the bytes of NIMBY Rails tiles, so the bound is on
-/// bytes, not entries.
+/// Encoded PNG bytes the tile cache keeps, across every stripe. Tiles range from
+/// under a kilobyte to over 100 KB, so the bound is on bytes, not entries.
 const PNG_CACHE_BYTES: usize = 48 * 1024 * 1024;
 /// Render worker threads, each with its own mbgl renderer. One renderer peaks at
 /// about 300-330 MiB footprint while rendering and keeps 90-135 MiB after (macOS,
@@ -51,8 +50,8 @@ const HTTP_WORKER_THREADS: usize = 4;
 /// from, so this keeps the queue focused on the current viewport.
 const MAIN_QUEUE_CAP: usize = 64;
 /// Rendered tiles waiting for a PNG encoder. Each holds its raw pixels (1 MiB at
-/// 512 px, 4 MiB for an `@2x` tile); a full queue makes the render worker wait for
-/// an encoder instead of piling up images.
+/// 512 px); a full queue makes the render worker wait for an encoder instead of
+/// piling up images.
 const ENCODE_QUEUE_CAP: usize = 4;
 /// Max pending speculative neighbour renders. Drained only when the main queue is
 /// empty (a pan pause), so they never delay a real request.
@@ -62,15 +61,15 @@ const PREFETCH_QUEUE_CAP: usize = 128;
 /// evicts rows, and renderer memory is the same at 16 and 512 MiB.
 const MBGL_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 const TILE_SIZE: u32 = 512;
-/// Tile URLs ending in `@1x.png` or `@2x.png` are for a screen (the preview map):
-/// they render at that pixel ratio, `@2x` being a tile of the same area with twice
-/// the pixels each way so high-density screens show it sharp, and always at 100%
-/// of [`NIMBY_SCALE_KEY`] so the preview keeps the website's scale. A URL without
-/// one is for NIMBY Rails.
-const SCREEN_SUFFIXES: [(&str, f32); 2] = [("@1x", 1.0), ("@2x", 2.0)];
-/// Marks a screen tile's style key with its pixel ratio. A prefix keeps the key's
-/// URL options (`orm?tracks=maxspeed`) last, where they are parsed.
-const SCREEN_KEY_PREFIXES: [(&str, f32); 2] = [("1x:", 1.0), ("2x:", 2.0)];
+/// Tile URLs ending in `@1x.png` or `@2x.png` are for a screen (the preview map).
+/// They render at 100% of [`NIMBY_SCALE_KEY`] so the preview keeps the website's
+/// scale. Both render at [`PIXEL_RATIO`], as the same tile: a sharp `@2x` tile
+/// needs a renderer of its own, about 120 MB more, and the preview asks for `@1x`
+/// only. A URL without one is for NIMBY Rails.
+const SCREEN_SUFFIXES: [&str; 2] = ["@1x", "@2x"];
+/// Marks a screen tile's style key. A prefix keeps the key's URL options
+/// (`orm?tracks=maxspeed`) last, where they are parsed.
+const SCREEN_KEY_PREFIX: &str = "screen:";
 /// The option that sizes lines, labels and icons in the tiles NIMBY Rails gets, in
 /// percent. NIMBY shows each 512 px tile at 256 to 512 screen pixels (it treats
 /// them as 256 px tiles), so at 100 its overlay is 0.5 to 1x the website's size.
@@ -84,27 +83,21 @@ fn tile_label(style: &str, z: u8) -> TileLabel<'_> {
     TileLabel {
         view,
         zoom: z,
-        pixel_ratio: screen.unwrap_or(PIXEL_RATIOS[0]),
-        client: if screen.is_some() { "preview" } else { "nimby" },
+        pixel_ratio: PIXEL_RATIO,
+        client: if screen { "preview" } else { "nimby" },
     }
 }
 
-/// The style key for a screen tile of `style` at `pixel_ratio`.
-fn screen_key(style: &str, pixel_ratio: f32) -> Arc<str> {
-    let prefix = SCREEN_KEY_PREFIXES
-        .iter()
-        .find(|(_, ratio)| (*ratio - pixel_ratio).abs() < f32::EPSILON)
-        .map_or("1x:", |(prefix, _)| *prefix);
-    Arc::from(format!("{prefix}{style}"))
+/// The style key for a screen tile of `style`.
+fn screen_key(style: &str) -> Arc<str> {
+    Arc::from(format!("{SCREEN_KEY_PREFIX}{style}"))
 }
 
-/// A style key's screen pixel ratio (`None` for a NIMBY Rails tile) and the key
-/// without its screen mark.
-fn split_screen(style: &str) -> (Option<f32>, &str) {
-    SCREEN_KEY_PREFIXES
-        .iter()
-        .find_map(|(prefix, ratio)| style.strip_prefix(prefix).map(|rest| (Some(*ratio), rest)))
-        .unwrap_or((None, style))
+/// Whether a style key is a screen tile's, and the key without its screen mark.
+fn split_screen(style: &str) -> (bool, &str) {
+    style
+        .strip_prefix(SCREEN_KEY_PREFIX)
+        .map_or((false, style), |rest| (true, rest))
 }
 /// PNG settings for rendered tiles. Default deflate without a filter packs the
 /// overlay's flat colour runs best: on 210 tiles from every view it writes 4x fewer
@@ -113,17 +106,21 @@ fn split_screen(style: &str) -> (Option<f32>, &str) {
 const PNG_COMPRESSION: image::codecs::png::CompressionType =
     image::codecs::png::CompressionType::Default;
 const PNG_FILTER: image::codecs::png::FilterType = image::codecs::png::FilterType::NoFilter;
+/// The encode buffer's starting size, about a typical tile's PNG.
+const PNG_BUFFER_START: usize = 48 * 1024;
 const MAX_NATIVE_ZOOM: u8 = 19;
 /// Rendered z19 parents kept for overzoom reuse. All children of one parent (4 at
 /// z20, 16 at z21, 64 at z22) crop from a single render instead of each triggering
 /// their own. A handful of parents cover a deep-zoom viewport plus panning slack.
 const PARENT_CACHE_CAPACITY: usize = 32;
 const RENDER_TIMEOUT_SECS: u64 = 30;
-/// The pixel ratios a worker keeps a renderer for: NIMBY Rails and `@1x` tiles
-/// render at 1, `@2x` tiles at 2. A renderer holds its own Vulkan device and mbgl
-/// caches (about 150 MB RAM and 70 MB GPU memory), and serves every style key at
-/// its ratio, so a worker holds at most one per ratio.
-const PIXEL_RATIOS: [f32; 2] = [1.0, 2.0];
+/// The pixel ratio every tile renders at. A renderer holds its own GPU device and
+/// mbgl caches and serves every style key, so a worker keeps one.
+const PIXEL_RATIO: f32 = 1.0;
+/// A worker drops its renderer once it has rendered nothing for this long, and
+/// builds it again for the next tile: a style load, 0.2 s on an M5 Max. An idle
+/// renderer holds 80-150 MiB of the app's footprint on macOS.
+const RENDERER_IDLE: Duration = Duration::from_secs(60);
 /// How long after renderers are dropped the watchdog trims the heap. Their memory
 /// is freed on mbgl's threads after the drop, so an immediate trim finds little.
 const TRIM_DELAY: Duration = Duration::from_secs(5);
@@ -199,6 +196,19 @@ type TileCache = server_core::TileCache<Key>;
 
 fn png_cache() -> TileCache {
     TileCache::with_max_bytes(PNG_CACHE_BYTES, CACHE_STRIPES)
+}
+
+/// Encodes a rendered tile as PNG, in a buffer trimmed to the PNG's length. The
+/// tile cache counts a tile's length, while a [`Bytes`] made from a `Vec` keeps
+/// the whole allocation: untrimmed, an empty 1 KB tile would hold
+/// [`PNG_BUFFER_START`] and a large one up to twice its length.
+fn encode_png(raw: &RawImage) -> Option<Vec<u8>> {
+    let mut png = Vec::with_capacity(PNG_BUFFER_START);
+    let encoder =
+        image::codecs::png::PngEncoder::new_with_quality(&mut png, PNG_COMPRESSION, PNG_FILTER);
+    raw.write_with_encoder(encoder).ok()?;
+    png.shrink_to_fit();
+    Some(png)
 }
 
 /// The queue from the render workers to the PNG encoders, holding at most
@@ -313,14 +323,14 @@ fn parent_coords(z: u8, x: u32, y: u32) -> (u8, u32, u32) {
     }
 }
 
-/// The tile x, and the screen pixel ratio its URL asks for (`1234@2x.png`), or
-/// `None` for a tile for NIMBY Rails (`1234.png`).
-fn tile_x(x_png: &str) -> (u32, Option<f32>) {
+/// The tile x, and whether its URL is a screen tile's (`1234@1x.png`) rather
+/// than NIMBY Rails' (`1234.png`).
+fn tile_x(x_png: &str) -> (u32, bool) {
     let x = x_png.strip_suffix(".png").unwrap_or(x_png);
     let (x, screen) = SCREEN_SUFFIXES
         .iter()
-        .find_map(|(suffix, ratio)| x.strip_suffix(suffix).map(|x| (x, Some(*ratio))))
-        .unwrap_or((x, None));
+        .find_map(|suffix| x.strip_suffix(suffix).map(|x| (x, true)))
+        .unwrap_or((x, false));
     (x.parse().unwrap_or(0), screen)
 }
 
@@ -818,15 +828,9 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
                 };
 
                 timing.encode_start = SystemTime::now();
-                let mut png_buf = Vec::with_capacity(48 * 1024);
-                let encoder = image::codecs::png::PngEncoder::new_with_quality(
-                    &mut png_buf,
-                    PNG_COMPRESSION,
-                    PNG_FILTER,
-                );
-                let outcome = if raw.write_with_encoder(encoder).is_ok() {
+                let outcome = if let Some(png) = encode_png(&raw) {
                     timing.encode_end = SystemTime::now();
-                    TileResult::Png(Bytes::from(png_buf), Some(timing))
+                    TileResult::Png(Bytes::from(png), Some(timing))
                 } else {
                     TileResult::Failed
                 };
@@ -1033,7 +1037,7 @@ impl std::error::Error for StyleLoadError {}
 
 type TileRenderer = maplibre_native::ImageRenderer<maplibre_native::Tile>;
 
-/// A worker's renderer for one pixel ratio. It loads the style once, with each
+/// A worker's renderer. It loads the style once, with each
 /// option gate as a `global-state` visibility expression, and serves every style
 /// key (views, URL options, screen tiles) by switching its `global-state` to the
 /// key's options. A hidden layer costs a render nothing. A switch can move a
@@ -1071,13 +1075,6 @@ impl StyleRenderer {
     }
 }
 
-/// The [`PIXEL_RATIOS`] index of a style key's pixel ratio.
-fn ratio_index(style: &str) -> usize {
-    let (screen, _) = split_screen(style);
-    let ratio = screen.unwrap_or(PIXEL_RATIOS[0]);
-    PIXEL_RATIOS.iter().position(|r| (r - ratio).abs() < f32::EPSILON).unwrap_or(0)
-}
-
 /// The option values a style key renders with: its [`view_state`], with a screen
 /// tile's NIMBY scale at [`NIMBY_SCALE_SCREEN`].
 fn render_state(
@@ -1086,13 +1083,13 @@ fn render_state(
 ) -> serde_json::Map<String, serde_json::Value> {
     let (screen, style) = split_screen(style);
     let mut state = view_state(shared, style);
-    if screen.is_some() {
+    if screen {
         state.insert(NIMBY_SCALE_KEY.to_owned(), serde_json::Value::from(NIMBY_SCALE_SCREEN));
     }
     state
 }
 
-fn build_renderer(cache_path: &std::path::Path, pixel_ratio: f32, shared: &OrmShared) -> RendererResult {
+fn build_renderer(cache_path: &std::path::Path, shared: &OrmShared) -> RendererResult {
     use maplibre_native::{ImageRendererBuilder, ResourceOptions};
     use std::num::NonZeroU32;
 
@@ -1105,7 +1102,7 @@ fn build_renderer(cache_path: &std::path::Path, pixel_ratio: f32, shared: &OrmSh
     // GPU); it now returns an error instead of crashing the process.
     let mut r = ImageRendererBuilder::new()
         .with_size(tile_size, tile_size)
-        .with_pixel_ratio(pixel_ratio)
+        .with_pixel_ratio(PIXEL_RATIO)
         .with_resource_options(resource_opts)
         .build_tile_renderer()?;
     let source = turnout_core::orm_style::gates_to_visibility(&resolve_style_source(style, shared));
@@ -1199,6 +1196,66 @@ fn pop_key_blocking(dispatch: &Dispatch) -> Option<(Key, bool)> {
     }
 }
 
+/// How a wait for a key ended.
+enum Popped {
+    Key(Key, bool),
+    TimedOut,
+    Stopping,
+}
+
+/// As [`pop_key_blocking`], waiting at most `timeout`.
+fn pop_key_timeout(dispatch: &Dispatch, timeout: Duration) -> Popped {
+    let deadline = Instant::now() + timeout;
+    let mut q = dispatch.queues.lock().unpoison();
+    loop {
+        if dispatch.is_stopping() {
+            return Popped::Stopping;
+        }
+        if let Some(k) = q.main.pop_back() {
+            return Popped::Key(k, false);
+        }
+        if let Some(k) = q.prefetch.pop_back() {
+            return Popped::Key(k, true);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Popped::TimedOut;
+        }
+        q = dispatch
+            .cv
+            .wait_timeout(q, left)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+    }
+}
+
+/// Waits for the next key. A worker holding a renderer waits up to
+/// [`RENDERER_IDLE`], then drops it, stops keeping one warm, and waits on.
+/// `None` once the server is stopping.
+fn wait_for_key(
+    id: usize,
+    dispatch: &Dispatch,
+    renderer: &mut Option<StyleRenderer>,
+    keep_warm: &mut bool,
+    shared: &OrmShared,
+) -> Option<(Key, bool)> {
+    if renderer.is_some() {
+        match pop_key_timeout(dispatch, RENDERER_IDLE) {
+            Popped::Key(key, is_prefetch) => return Some((key, is_prefetch)),
+            Popped::Stopping => return None,
+            Popped::TimedOut => {
+                tracing::debug!(
+                    "worker {id} idle for {}s, dropping its renderer",
+                    RENDERER_IDLE.as_secs()
+                );
+                drop_renderer(renderer, shared);
+                *keep_warm = false;
+            }
+        }
+    }
+    pop_key_blocking(dispatch)
+}
+
 /// Non-blocking variant of `pop_key_blocking`: returns `None` when both queues are
 /// empty so the caller can do idle work (style warming) before parking.
 fn try_pop_key(dispatch: &Dispatch) -> Option<(Key, bool)> {
@@ -1255,23 +1312,23 @@ fn fail_waiters(dispatch: &Dispatch, key: &Key) {
     }
 }
 
-/// A worker's renderers, one per [`PIXEL_RATIOS`] entry, each built on first use.
-type Renderers = [Option<StyleRenderer>; PIXEL_RATIOS.len()];
-
-/// Rebuilds every renderer when a generation bump (a base URL or option change) is
-/// observed.
-fn refresh_generation(renderers: &mut Renderers, shared: &OrmShared, current_gen: &mut u64) {
+/// Drops the renderer when a generation bump (a base URL or option change) is
+/// observed, so it rebuilds against the current style source.
+fn refresh_generation(
+    renderer: &mut Option<StyleRenderer>,
+    shared: &OrmShared,
+    current_gen: &mut u64,
+) {
     let generation = shared.generation.load(Ordering::SeqCst);
     if generation != *current_gen {
-        drop_renderers(renderers, shared);
+        drop_renderer(renderer, shared);
         *current_gen = generation;
     }
 }
 
-/// Drops every renderer, and has the watchdog return their memory to the OS.
-fn drop_renderers(renderers: &mut Renderers, shared: &OrmShared) {
-    if renderers.iter().any(Option::is_some) {
-        *renderers = Renderers::default();
+/// Drops the renderer, and has the watchdog return its memory to the OS.
+fn drop_renderer(renderer: &mut Option<StyleRenderer>, shared: &OrmShared) {
+    if renderer.take().is_some() {
         shared.request_trim();
     }
 }
@@ -1294,52 +1351,31 @@ fn release_freed_memory() {
 /// What a worker does after building a renderer failed.
 #[derive(Debug, PartialEq)]
 enum BuildFailure {
-    /// Drop this worker's renderers to free GPU memory, then build again.
-    FreeAndRetry,
     /// Fail this tile and keep serving: the GPU has worked, it is short of memory.
     FailTile,
     /// No renderer was ever built: the GPU can't render, so ORM is disabled.
     Disable,
 }
 
-fn on_build_failure(worker_had_renderers: bool, retried: bool, ever_built: bool) -> BuildFailure {
-    if worker_had_renderers && !retried {
-        BuildFailure::FreeAndRetry
-    } else if ever_built {
+fn on_build_failure(ever_built: bool) -> BuildFailure {
+    if ever_built {
         BuildFailure::FailTile
     } else {
         BuildFailure::Disable
     }
 }
 
-/// Builds the renderer for `pixel_ratio`, freeing this worker's other renderer and
-/// trying again once if the first build fails.
-fn build_with_retry(
-    renderers: &mut Renderers,
+/// Builds a worker's renderer, saying what to do about a failed build.
+fn build(
     cache_path: &std::path::Path,
-    pixel_ratio: f32,
     shared: &OrmShared,
 ) -> Result<StyleRenderer, (BuildFailure, Box<dyn std::error::Error + Send + Sync>)> {
-    let mut retried = false;
-    loop {
-        match build_renderer(cache_path, pixel_ratio, shared) {
-            Ok(r) => {
-                shared.renderer_built.store(true, Ordering::SeqCst);
-                return Ok(r);
-            }
-            Err(e) => match on_build_failure(
-                renderers.iter().any(Option::is_some),
-                retried,
-                shared.renderer_built.load(Ordering::SeqCst),
-            ) {
-                BuildFailure::FreeAndRetry => {
-                    tracing::debug!("{pixel_ratio}x renderer build failed ({e}); freeing this worker's renderers");
-                    drop_renderers(renderers, shared);
-                    retried = true;
-                }
-                failure => return Err((failure, e)),
-            },
+    match build_renderer(cache_path, shared) {
+        Ok(r) => {
+            shared.renderer_built.store(true, Ordering::SeqCst);
+            Ok(r)
         }
+        Err(e) => Err((on_build_failure(shared.renderer_built.load(Ordering::SeqCst)), e)),
     }
 }
 
@@ -1352,19 +1388,17 @@ fn note_disabled(id: usize, shared: &OrmShared, e: &(dyn std::error::Error + Sen
     }
 }
 
-/// Builds the first pixel ratio's renderer if it isn't built. `Ok(true)` built it,
-/// `Ok(false)` it was built; `Err` carries what the worker does about a failed
-/// build. The `@2x` renderer is built on its first tile, as most sessions never
-/// ask for one.
+/// Builds the renderer if it isn't built. `Ok(true)` built it, `Ok(false)` it was
+/// built; `Err` carries what the worker does about a failed build.
 fn warm_renderer(
-    renderers: &mut Renderers,
+    renderer: &mut Option<StyleRenderer>,
     cache_path: &std::path::Path,
     shared: &OrmShared,
 ) -> Result<bool, (BuildFailure, Box<dyn std::error::Error + Send + Sync>)> {
-    if renderers[0].is_some() {
+    if renderer.is_some() {
         return Ok(false);
     }
-    renderers[0] = Some(build_with_retry(renderers, cache_path, PIXEL_RATIOS[0], shared)?);
+    *renderer = Some(build(cache_path, shared)?);
     Ok(true)
 }
 
@@ -1372,7 +1406,10 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
     let WorkerCtx { dispatch, cache, cache_path, encode_tx, shared, parent_cache, watch } = ctx;
     tracing::debug!("worker {id} starting");
 
-    let mut renderers = Renderers::default();
+    let mut renderer: Option<StyleRenderer> = None;
+    // Keep a renderer built while idle: from the start, and again from the next
+    // tile after an idle drop.
+    let mut keep_warm = true;
     let mut render_count: u64 = 0;
     let mut current_gen = shared.generation.load(Ordering::SeqCst);
     let mut failed_recently: LruCache<Key, ()> =
@@ -1382,20 +1419,24 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
         if dispatch.is_stopping() {
             return;
         }
-        // When both queues are empty, warm one unbuilt style (all 7 over successive
-        // idle passes, `standard` first) then re-check so a real request never waits
-        // behind a style build. Park only once every style for this generation is built.
+        // When both queues are empty, build the renderer if it should be warm,
+        // then re-check so a real request never waits behind a style build.
         let next = if let Some(k) = try_pop_key(dispatch) {
             Some(k)
         } else {
-            refresh_generation(&mut renderers, shared, &mut current_gen);
-            match warm_renderer(&mut renderers, cache_path, shared) {
+            refresh_generation(&mut renderer, shared, &mut current_gen);
+            let warmed = if keep_warm {
+                warm_renderer(&mut renderer, cache_path, shared)
+            } else {
+                Ok(false)
+            };
+            match warmed {
                 Ok(true) => continue,
-                Ok(false) => pop_key_blocking(dispatch),
+                Ok(false) => wait_for_key(id, dispatch, &mut renderer, &mut keep_warm, shared),
                 // Short of GPU memory: skip warming and serve requests as they come.
-                Err((BuildFailure::FailTile | BuildFailure::FreeAndRetry, e)) => {
+                Err((BuildFailure::FailTile, e)) => {
                     tracing::debug!("worker {id}: warm-up build failed, waiting for requests: {e}");
-                    pop_key_blocking(dispatch)
+                    wait_for_key(id, dispatch, &mut renderer, &mut keep_warm, shared)
                 }
                 Err((BuildFailure::Disable, e)) => {
                     // The graphics backend can't initialize; ORM can't render.
@@ -1411,12 +1452,13 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
         let Some((key, is_prefetch)) = next else {
             return;
         };
+        keep_warm = true;
         let style = Arc::clone(&key.0);
         let (z, x, y) = (key.1, key.2, key.3);
 
-        // A base URL or option change bumps the generation; drop every renderer so
-        // they rebuild lazily against the current style source.
-        refresh_generation(&mut renderers, shared, &mut current_gen);
+        // A base URL or option change bumps the generation; drop the renderer so
+        // it rebuilds lazily against the current style source.
+        refresh_generation(&mut renderer, shared, &mut current_gen);
 
         // Already rendered (a duplicate queue entry, or produced by another worker /
         // an earlier prefetch): serve any waiters from cache and move on.
@@ -1452,14 +1494,12 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
             continue;
         }
 
-        let ratio = ratio_index(&style);
-        if renderers[ratio].is_none() {
-            let pixel_ratio = PIXEL_RATIOS[ratio];
-            tracing::debug!("worker {id} loading the {pixel_ratio}x renderer");
-            match build_with_retry(&mut renderers, cache_path, pixel_ratio, shared) {
+        if renderer.is_none() {
+            tracing::debug!("worker {id} loading its renderer");
+            match build(cache_path, shared) {
                 Ok(r) => {
-                    renderers[ratio] = Some(r);
-                    tracing::debug!("worker {id} {pixel_ratio}x renderer loaded");
+                    renderer = Some(r);
+                    tracing::debug!("worker {id} renderer loaded");
                 }
                 Err((BuildFailure::Disable, e)) => {
                     note_disabled(id, shared, &*e);
@@ -1468,7 +1508,7 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
                 Err((_, e)) => {
                     // The GPU has rendered before and is short of memory now: fail
                     // this tile, keep the worker, and let pressure ease first.
-                    tracing::warn!("worker {id}: {pixel_ratio}x renderer failed to build, failing tile '{style}': {e}");
+                    tracing::warn!("worker {id}: renderer failed to build, failing tile '{style}': {e}");
                     fail_waiters(dispatch, &key);
                     std::thread::sleep(RENDERER_RETRY_DELAY);
                     continue;
@@ -1500,7 +1540,7 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
         let raw_result = if let Some(parent) = cached_parent {
             Ok(crop_and_upscale(&parent, z, x, y))
         } else {
-            let renderer = renderers[ratio].as_mut().expect("just built");
+            let renderer = renderer.as_mut().expect("just built");
             renderer.switch_to(&style, shared);
             renderer
                 .renderer
@@ -1567,7 +1607,7 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
                     "worker {id} failed z={render_z} x={render_x} y={render_y}: \
                      {e} ({render_ms}ms)"
                 );
-                renderers[ratio] = None;
+                renderer = None;
                 // A render error aborts the whole tile (mbgl Tile mode is strict),
                 // and the webview never re-requests a tile it saw an error for —
                 // so grant each key one requeue before failing its waiters.
@@ -1643,10 +1683,7 @@ async fn serve_tile(
     }
     let style = style_key(&style, query.as_deref());
     let (x, screen) = tile_x(&x_png);
-    let style = match screen {
-        Some(ratio) => screen_key(&style, ratio),
-        None => style,
-    };
+    let style = if screen { screen_key(&style) } else { style };
     let key: Key = (Arc::clone(&style), z, x, y);
 
     // Fast path: check cache before acquiring the waiters lock.
@@ -1733,10 +1770,10 @@ async fn serve_tile(
 fn served_tile(
     state: &OrmTileState,
     style: &Arc<str>,
-    screen: Option<f32>,
+    screen: bool,
     png: Bytes,
 ) -> Response {
-    if screen.is_none() {
+    if !screen {
         state
             .shared
             .nimby
@@ -1833,15 +1870,32 @@ mod tests {
     }
 
     #[test]
+    fn an_encoded_tile_holds_no_spare_capacity() {
+        let empty = RawImage::from_pixel(TILE_SIZE, TILE_SIZE, Rgba([0, 0, 0, 0]));
+        let png = encode_png(&empty).expect("encodes");
+        assert!(
+            png.len() < PNG_BUFFER_START,
+            "an empty tile is small: {} bytes",
+            png.len()
+        );
+        assert_eq!(png.capacity(), png.len());
+        let decoded = image::load_from_memory(&png).expect("decodes").to_rgba8();
+        assert_eq!(decoded, empty);
+    }
+
+    #[test]
     fn screen_tiles_get_their_own_style_key() {
-        assert_eq!(tile_x("4090.png"), (4090, None), "a NIMBY Rails tile");
-        assert_eq!(tile_x("4090@1x.png"), (4090, Some(1.0)));
-        assert_eq!(tile_x("4090@2x.png"), (4090, Some(2.0)));
-        let key = screen_key(&style_key("orm", Some("tracks=maxspeed")), 2.0);
-        assert_eq!(&*key, "2x:orm?tracks=maxspeed");
-        assert_eq!(split_screen(&key), (Some(2.0), "orm?tracks=maxspeed"), "the URL options stay last");
-        assert_eq!(split_screen(&screen_key("orm", 1.0)), (Some(1.0), "orm"));
-        assert_eq!(split_screen("orm"), (None, "orm"));
+        assert_eq!(tile_x("4090.png"), (4090, false), "a NIMBY Rails tile");
+        assert_eq!(tile_x("4090@1x.png"), (4090, true));
+        assert_eq!(tile_x("4090@2x.png"), (4090, true), "the same tile as @1x");
+        let key = screen_key(&style_key("orm", Some("tracks=maxspeed")));
+        assert_eq!(&*key, "screen:orm?tracks=maxspeed");
+        assert_eq!(
+            split_screen(&key),
+            (true, "orm?tracks=maxspeed"),
+            "the URL options stay last"
+        );
+        assert_eq!(split_screen("orm"), (false, "orm"));
     }
 
     #[test]
@@ -1969,7 +2023,7 @@ mod tests {
     fn serve_cached_tile(state: &Arc<OrmTileState>, x_png: &str, query: &str) -> StatusCode {
         let (x, screen) = tile_x(x_png);
         let style = style_key("orm", Some(query));
-        let style = screen.map_or_else(|| Arc::clone(&style), |ratio| screen_key(&style, ratio));
+        let style = if screen { screen_key(&style) } else { style };
         state
             .cache
             .put((style, 14, x, 5), Bytes::from_static(b"png"));
@@ -2371,23 +2425,12 @@ mod tests {
     }
 
     #[test]
-    fn style_keys_share_a_renderer_per_pixel_ratio() {
-        let url = style_key("orm", Some("tracks=maxspeed"));
-        let one_x = [Arc::from("orm"), Arc::from("signals"), Arc::clone(&url), screen_key(&url, 1.0)];
-        for key in &one_x {
-            assert_eq!(ratio_index(key), 0, "{key}");
-        }
-        assert_eq!(ratio_index(&screen_key("orm", 2.0)), 1);
-        assert_eq!(ratio_index(&screen_key(&url, 2.0)), 1);
-    }
-
-    #[test]
     fn screen_tiles_render_at_the_website_scale() {
         use serde_json::json;
         let url = style_key("orm", Some("tracks=usage&nimbyScale=140"));
         let shared = embedded_default_state();
         assert_eq!(render_state(&shared, &url).get(NIMBY_SCALE_KEY), Some(&json!(140)));
-        let screen = render_state(&shared, &screen_key(&url, 2.0));
+        let screen = render_state(&shared, &screen_key(&url));
         assert_eq!(screen.get(NIMBY_SCALE_KEY), Some(&json!(NIMBY_SCALE_SCREEN)));
         assert_eq!(screen.get("tracks"), Some(&json!("usage")), "the URL options still apply");
     }
@@ -2404,12 +2447,26 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_wait_times_out_and_a_queued_key_ends_it() {
+        let dispatch = Dispatch::new();
+        let wait = Duration::from_millis(20);
+        assert!(matches!(pop_key_timeout(&dispatch, wait), Popped::TimedOut));
+        let key: Key = (Arc::from("orm"), 14, 1, 2);
+        dispatch
+            .queues
+            .lock()
+            .unpoison()
+            .main
+            .push_back(key.clone());
+        assert!(matches!(pop_key_timeout(&dispatch, wait), Popped::Key(k, false) if k == key));
+        dispatch.stopping.store(true, Ordering::SeqCst);
+        assert!(matches!(pop_key_timeout(&dispatch, wait), Popped::Stopping));
+    }
+
+    #[test]
     fn a_failed_build_only_disables_orm_when_nothing_ever_rendered() {
-        assert_eq!(on_build_failure(true, false, true), BuildFailure::FreeAndRetry);
-        assert_eq!(on_build_failure(true, true, true), BuildFailure::FailTile, "retried once already");
-        assert_eq!(on_build_failure(false, false, true), BuildFailure::FailTile, "GPU memory pressure");
-        assert_eq!(on_build_failure(false, false, false), BuildFailure::Disable, "no usable GPU");
-        assert_eq!(on_build_failure(true, true, false), BuildFailure::Disable);
+        assert_eq!(on_build_failure(true), BuildFailure::FailTile, "GPU memory pressure");
+        assert_eq!(on_build_failure(false), BuildFailure::Disable, "no usable GPU");
     }
 
     #[test]

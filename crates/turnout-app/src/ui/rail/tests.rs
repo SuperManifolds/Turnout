@@ -203,3 +203,27 @@ fn a_copy_is_refused_while_the_overlay_cannot_draw(cx: &mut TestAppContext) {
     assert_eq!(clipboard(cx), None);
     assert_eq!(backend.orm_links(), Vec::new());
 }
+
+#[gpui_kit::test]
+fn a_refresh_redraws_only_when_the_links_or_their_status_changed(cx: &mut TestAppContext) {
+    let backend = FakeRailBackend::new();
+    open(cx, Rc::clone(&backend));
+    let state = cx.update(|cx| super::state(cx)).expect("installed");
+    let redraws = Rc::new(std::cell::Cell::new(0));
+    let count = Rc::clone(&redraws);
+    let _observer = cx.update(|cx| cx.observe(&state, move |_, _| count.set(count.get() + 1)));
+
+    state.update(cx, super::RailState::refresh);
+    assert_eq!(redraws.get(), 0, "nothing changed");
+    backend.set_activity(vec![OrmActivity {
+        query: None,
+        view: ORM_VIEW.to_owned(),
+        last_tilejson: None,
+        last_tile: Some(SystemTime::now()),
+        last_failed: false,
+    }]);
+    state.update(cx, super::RailState::refresh);
+    assert_eq!(redraws.get(), 1, "NIMBY Rails loaded tiles");
+    state.update(cx, super::RailState::refresh);
+    assert_eq!(redraws.get(), 1, "still less than a minute ago");
+}

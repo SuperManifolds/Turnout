@@ -114,10 +114,16 @@ impl NoticesState {
         }
     }
 
-    /// Re-reads the ports and the rail overlay's warnings.
+    /// Re-reads the ports and the rail overlay's warnings, redrawing only when
+    /// they changed: a redraw keeps the GPU driver's memory pool for a second.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.ports = self.backend.port_problems();
-        self.warnings = self.backend.orm_warnings();
+        let ports = self.backend.port_problems();
+        let warnings = self.backend.orm_warnings();
+        if ports == self.ports && warnings == self.warnings {
+            return;
+        }
+        self.ports = ports;
+        self.warnings = warnings;
         cx.notify();
     }
 }

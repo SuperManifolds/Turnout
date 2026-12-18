@@ -226,3 +226,24 @@ fn quitting_asks_only_while_nimby_rails_uses_turnout(cx: &mut TestAppContext) {
         "Keep running keeps Turnout running"
     );
 }
+
+#[gpui_kit::test]
+fn a_refresh_redraws_only_when_a_notice_changed(cx: &mut TestAppContext) {
+    let notices = FakeNotices::new();
+    open(cx, Rc::clone(&notices), FakeRailBackend::new());
+    let state = cx.update(|cx| super::state(cx)).expect("installed");
+    let redraws = Rc::new(std::cell::Cell::new(0));
+    let count = Rc::clone(&redraws);
+    let _observer = cx.update(|cx| cx.observe(&state, move |_, _| count.set(count.get() + 1)));
+
+    state.update(cx, NoticesState::refresh);
+    assert_eq!(redraws.get(), 0, "nothing changed");
+    notices.set_warnings(OrmWarnings {
+        slow: true,
+        upstream_failing: false,
+    });
+    state.update(cx, NoticesState::refresh);
+    assert_eq!(redraws.get(), 1, "the slow notice appears");
+    state.update(cx, NoticesState::refresh);
+    assert_eq!(redraws.get(), 1);
+}

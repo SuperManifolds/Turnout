@@ -5,7 +5,10 @@ use gpui::SharedString;
 use turnout_core::tile_budget::LayerDemand;
 use turnout_core::tile_cover::{TileGrid, TileId};
 
-/// Logical size of an ORM tile: the server renders 512 px tiles at `@1x`.
+/// Logical size of an ORM tile: the server renders 512 px tiles at `@1x`. The
+/// map never asks for `@2x` ones: the server would need a second renderer for
+/// them (about 120 MB), and at the decoded budget every reference screen draws
+/// standard tiles anyway.
 pub const ORM_TILE_SIZE: f64 = 512.0;
 /// Logical size of map source and base map tiles.
 pub const RASTER_TILE_SIZE: f64 = 256.0;
@@ -125,7 +128,7 @@ impl Layer {
             origin: Origin::Loopback,
             grid: grid(ORM_TILE_SIZE, ORM_MAX_ZOOM, None),
             standard_px: 512,
-            sharp_px: Some(1024),
+            sharp_px: None,
             opacity,
             visible,
             revision: 0,
@@ -295,10 +298,23 @@ mod tests {
 
     #[test]
     fn variants_prefer_the_current_revision_and_ratio() {
+        let mut base = crate::map::basemap::BaseMap::Carto {
+            dark: false,
+            key: "k".into(),
+        }
+        .layer()
+        .expect("a keyed CARTO base map is a layer");
+        base.revision = 3;
+        base.previous_revision = Some(2);
+        assert_eq!(base.variants(2), vec![(3, 2), (3, 1), (2, 2), (2, 1)]);
         let mut orm = Layer::orm(17854, "orm", "tracks=usage", true, ORM_OPACITY);
         orm.revision = 3;
         orm.previous_revision = Some(2);
-        assert_eq!(orm.variants(2), vec![(3, 2), (3, 1), (2, 2), (2, 1)]);
+        assert_eq!(
+            orm.variants(2),
+            vec![(3, 1), (2, 1)],
+            "the rail overlay is @1x only"
+        );
         let group = Layer::group(&GroupTiles {
             id: 1,
             tile_url: "http://127.0.0.1:17854/{z}/{x}/{y}".into(),

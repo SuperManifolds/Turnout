@@ -2,12 +2,12 @@
 //! links and what NIMBY Rails fetched, read through the [`RailBackend`] seam.
 
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::{ClipboardItem, Context, Task};
 use serde_json::{Map, Value};
 
-use super::model::{self, LinkRow};
+use super::model::{self, LinkRow, LinkStatus};
 use super::seam::{OrmActivity, OrmLink, RailBackend};
 
 /// How often the links' NIMBY Rails status is re-read, so "3 min ago" stays
@@ -23,6 +23,9 @@ pub struct RailState {
     unavailable: Option<String>,
     copied: Option<OrmLink>,
     error: Option<String>,
+    /// Each row's NIMBY Rails status as of the last refresh, whose "3 min ago"
+    /// changes with time alone.
+    statuses: Vec<LinkStatus>,
     _refresh: Task<()>,
 }
 
@@ -36,7 +39,7 @@ impl RailState {
                 }
             }
         });
-        Self {
+        let mut state = Self {
             options: backend.orm_options(),
             links: backend.orm_links(),
             activity: backend.orm_activity(),
@@ -44,8 +47,11 @@ impl RailState {
             backend,
             copied: None,
             error: None,
+            statuses: Vec::new(),
             _refresh: refresh,
-        }
+        };
+        state.statuses = state.statuses(SystemTime::now());
+        state
     }
 
     /// The current option values.
@@ -145,11 +151,30 @@ impl RailState {
     }
 
     /// Re-reads the copied links, what NIMBY Rails fetched and whether the
-    /// overlay can draw.
+    /// overlay can draw. It redraws only when they or a row's status text
+    /// ("3 min ago") changed: an idle redraw keeps the GPU driver's memory pool
+    /// (about 175 MB on macOS) for a second.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.links = self.backend.orm_links();
-        self.activity = self.backend.orm_activity();
-        self.unavailable = self.backend.orm_unavailable();
-        cx.notify();
+        let links = self.backend.orm_links();
+        let activity = self.backend.orm_activity();
+        let unavailable = self.backend.orm_unavailable();
+        let changed =
+            links != self.links || activity != self.activity || unavailable != self.unavailable;
+        self.links = links;
+        self.activity = activity;
+        self.unavailable = unavailable;
+        let statuses = self.statuses(SystemTime::now());
+        if changed || statuses != self.statuses {
+            self.statuses = statuses;
+            cx.notify();
+        }
+    }
+
+    /// Each row's NIMBY Rails status as of `now`.
+    fn statuses(&self, now: SystemTime) -> Vec<LinkStatus> {
+        self.rows()
+            .iter()
+            .map(|row| model::link_status(row.activity.as_ref(), now))
+            .collect()
     }
 }

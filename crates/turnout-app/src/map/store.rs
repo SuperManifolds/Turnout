@@ -13,8 +13,11 @@ use turnout_core::tile_cover::TileId;
 use super::layer::LayerKey;
 use super::source::{TileError, image_bytes};
 
-/// Wait before asking again for a tile the ORM queue dropped (204).
+/// Wait before asking again for a tile the ORM queue dropped (204). It doubles
+/// with each drop in a row, up to [`EVICTED_RETRY_MAX`], so a busy server isn't
+/// asked four times a second for every tile in view.
 pub const EVICTED_RETRY: Duration = Duration::from_millis(250);
+pub const EVICTED_RETRY_MAX: Duration = Duration::from_secs(4);
 /// Waits before the retries of a failed tile. After the last one the tile
 /// stays failed until it leaves the view or its layer's revision changes.
 pub const FAILURE_BACKOFF: [Duration; 3] = [
@@ -43,15 +46,18 @@ pub enum Outcome {
 
 #[derive(Debug, Clone)]
 enum Slot {
-    /// A request is in flight, after `failures` failed ones.
+    /// A request is in flight, after `failures` failed ones and `evictions`
+    /// dropped ones in a row.
     Pending {
         failures: u8,
+        evictions: u8,
     },
     Ready(Arc<RenderImage>),
     Empty,
     Retry {
         at: Instant,
         failures: u8,
+        evictions: u8,
     },
     Failed,
 }
@@ -109,17 +115,31 @@ impl TileStore {
 
     /// Records that a request for `key` was sent.
     pub fn mark_pending(&mut self, key: TileKey) {
-        let failures = match self.slots.get(&key) {
-            Some(Slot::Retry { failures, .. }) => *failures,
-            _ => 0,
+        let (failures, evictions) = match self.slots.get(&key) {
+            Some(Slot::Retry {
+                failures,
+                evictions,
+                ..
+            }) => (*failures, *evictions),
+            _ => (0, 0),
         };
-        self.slots.insert(key, Slot::Pending { failures });
+        self.slots.insert(
+            key,
+            Slot::Pending {
+                failures,
+                evictions,
+            },
+        );
     }
 
     /// Records how a fetch of `key` ended. Ignored if the key is no longer
     /// pending (it left the view and was cancelled).
     pub fn finish(&mut self, key: TileKey, outcome: Outcome, now: Instant) {
-        let Some(&Slot::Pending { failures }) = self.slots.get(&key) else {
+        let Some(&Slot::Pending {
+            failures,
+            evictions,
+        }) = self.slots.get(&key)
+        else {
             return;
         };
         let slot = match outcome {
@@ -132,14 +152,16 @@ impl TileStore {
             }
             Outcome::Empty => Slot::Empty,
             Outcome::Evicted => Slot::Retry {
-                at: now + EVICTED_RETRY,
+                at: now + evicted_wait(evictions),
                 failures,
+                evictions: evictions.saturating_add(1),
             },
             Outcome::Failed(error) if error.retryable() => FAILURE_BACKOFF
                 .get(usize::from(failures))
                 .map_or(Slot::Failed, |wait| Slot::Retry {
                     at: now + *wait,
                     failures: failures + 1,
+                    evictions: 0,
                 }),
             Outcome::Failed(_) => Slot::Failed,
         };
@@ -212,6 +234,13 @@ impl TileStore {
     }
 }
 
+/// The wait before asking again for a tile dropped `evictions` times in a row
+/// before this drop.
+fn evicted_wait(evictions: u8) -> Duration {
+    let factor = 1u32.checked_shl(u32::from(evictions)).unwrap_or(u32::MAX);
+    EVICTED_RETRY.saturating_mul(factor).min(EVICTED_RETRY_MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,6 +300,32 @@ mod tests {
         assert!(!store.needs_fetch(&key(0), now));
         assert!(store.needs_fetch(&key(0), now + EVICTED_RETRY));
         assert_eq!(store.next_retry(), Some(now + EVICTED_RETRY));
+    }
+
+    #[test]
+    fn repeated_204s_back_off_up_to_a_cap() {
+        let mut store = TileStore::new(1 << 20);
+        let mut now = Instant::now();
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            store.mark_pending(key(0));
+            store.finish(key(0), Outcome::Evicted, now);
+            let at = store.next_retry().expect("retry scheduled");
+            waits.push(at - now);
+            now = at;
+        }
+        let ms: Vec<u128> = waits.iter().map(Duration::as_millis).collect();
+        assert_eq!(ms, [250, 500, 1000, 2000, 4000, 4000, 4000]);
+        store.mark_pending(key(0));
+        store.finish(key(0), Outcome::Ready(tile(4)), now);
+        store.remove(&key(0));
+        store.mark_pending(key(0));
+        store.finish(key(0), Outcome::Evicted, now);
+        assert_eq!(
+            store.next_retry(),
+            Some(now + EVICTED_RETRY),
+            "a fresh request starts over"
+        );
     }
 
     #[test]
