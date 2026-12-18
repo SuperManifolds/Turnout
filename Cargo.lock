@@ -9267,6 +9267,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rusqlite",
  "semver",
+ "sentry",
  "serde",
  "serde_json",
  "smallvec",
