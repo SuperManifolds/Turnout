@@ -8,7 +8,6 @@ mod channel;
 mod instance;
 mod lifecycle;
 mod menu;
-mod theme;
 mod tray;
 mod updater;
 mod window;
@@ -16,7 +15,7 @@ mod window;
 mod testing;
 
 use gpui_kit::{App, QuitMode};
-use turnout_app::ui;
+use turnout_app::{theme, ui};
 
 use crate::backend::{CrashReporting, Started};
 use crate::instance::{Claim, Listener};

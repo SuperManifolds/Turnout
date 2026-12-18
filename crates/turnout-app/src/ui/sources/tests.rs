@@ -277,14 +277,20 @@ fn a_broken_layer_shows_its_reason(cx: &mut TestAppContext) {
             Some("File not found: /maps/survey.kmz.")
         );
         assert_eq!(
+            window.find("layer-problem-text-1-1").label(),
+            Some("Can't reach tiles.example.com.")
+        );
+        assert!(
+            window.try_find("layer-problem-step-1-0").is_none(),
+            "the row keeps its height until it's opened"
+        );
+        window.click("layer-problem-text-1-0", cx);
+        window.render_frame(cx);
+        assert_eq!(
             window.find("layer-problem-step-1-0").label(),
             Some(
                 "It was moved or deleted. Put it back, or remove this map and add the file again."
             )
-        );
-        assert_eq!(
-            window.find("layer-problem-text-1-1").label(),
-            Some("Can't reach tiles.example.com.")
         );
         window.click("problem-remove-1-0", cx);
     })

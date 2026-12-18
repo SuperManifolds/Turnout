@@ -1,8 +1,7 @@
 //! The settings window: a list of pages on the left, the selected page on the
 //! right. Pages come from `ui::settings`.
 
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Selectable, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, TitleBar, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext, Context, Entity, FontWeight, Global,
     InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
@@ -10,15 +9,15 @@ use gpui_kit::{
 };
 
 use super::Kind;
-use crate::ui::settings::{SettingsCategory, SettingsPage, SettingsPages};
+use crate::ui::settings::{self, SettingsCategory, SettingsPage, SettingsPages};
+use crate::ui::style;
 use crate::{backend, theme, updater};
 
 const WIDTH: f32 = 720.0;
 const HEIGHT: f32 = 560.0;
 const MIN_WIDTH: f32 = 560.0;
 const MIN_HEIGHT: f32 = 420.0;
-const NAV_WIDTH: f32 = 230.0;
-const PADDING: f32 = 16.0;
+const PADDING: f32 = style::SPACE_2XL;
 const TITLE: &str = "Settings";
 
 /// The page the settings window shows. App-wide, so the menu can pick a page
@@ -128,10 +127,11 @@ impl Render for SettingsWindow {
             .bg(theme.background)
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
+            .text_size(px(style::TEXT_BODY))
             .child(
                 TitleBar::new().child(
                     div()
-                        .text_sm()
+                        .text_size(px(style::TEXT_BODY))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(TITLE),
                 ),
@@ -141,7 +141,11 @@ impl Render for SettingsWindow {
                     .flex_1()
                     .min_h_0()
                     .items_start()
-                    .child(navigation(selected, cx))
+                    .child(settings::navigation(
+                        selected,
+                        |category, _, cx| select(category, cx),
+                        cx,
+                    ))
                     .child(
                         div()
                             .id("settings-page")
@@ -154,34 +158,6 @@ impl Render for SettingsWindow {
             );
         super::frame(content)
     }
-}
-
-fn navigation(selected: SettingsCategory, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    v_flex()
-        .id("settings-navigation")
-        .w(px(NAV_WIDTH))
-        .h_full()
-        .flex_shrink_0()
-        .p(px(PADDING / 2.0))
-        .gap_1()
-        .bg(theme.sidebar)
-        .border_r_1()
-        .border_color(theme.sidebar_border)
-        .children(
-            SettingsCategory::ALL
-                .iter()
-                .enumerate()
-                .map(|(index, &category)| {
-                    Button::new(("settings-category", index))
-                        .icon(category.icon())
-                        .label(category.title())
-                        .ghost()
-                        .w_full()
-                        .selected(category == selected)
-                        .on_click(move |_, _, cx| select(category, cx))
-                }),
-        )
 }
 
 #[cfg(all(test, feature = "test-support"))]
@@ -201,9 +177,9 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             for index in 0..SettingsCategory::ALL.len() {
-                assert!(window.try_find(("settings-category", index)).is_some());
+                assert!(window.try_find((settings::CATEGORY_ID, index)).is_some());
             }
-            window.click(("settings-category", SettingsCategory::ALL.len() - 1), cx);
+            window.click((settings::CATEGORY_ID, SettingsCategory::ALL.len() - 1), cx);
         })
         .expect("the settings window is open");
         assert_eq!(cx.update(|cx| selected(cx)), SettingsCategory::Privacy);

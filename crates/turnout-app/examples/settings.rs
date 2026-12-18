@@ -7,19 +7,18 @@
 
 use std::rc::Rc;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Selectable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, h_flex};
 use gpui_kit::{
     AppContext, Bounds, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use turnout_app::ui::settings::fake::{FakeSettings, sample_settings};
-use turnout_app::ui::settings::{SettingsCategory, SettingsPages};
+use turnout_app::ui::settings::{self, SettingsPages};
+use turnout_app::ui::style;
 
 const WIDTH: f32 = 860.0;
 const HEIGHT: f32 = 640.0;
-const NAV_WIDTH: f32 = 230.0;
-const PADDING: f32 = 16.0;
+const PADDING: f32 = style::SPACE_2XL;
 
 struct SettingsWindow {
     pages: Entity<SettingsPages>,
@@ -28,37 +27,25 @@ struct SettingsWindow {
 impl Render for SettingsWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.pages.read(cx).category();
+        let this = cx.entity();
+        let navigation = settings::navigation(
+            selected,
+            move |category, _, cx| {
+                this.update(cx, |this, cx| {
+                    this.pages
+                        .update(cx, |pages, cx| pages.set_category(category, cx));
+                    cx.notify();
+                });
+            },
+            cx,
+        );
         let theme = cx.theme();
-        let navigation = v_flex()
-            .w(px(NAV_WIDTH))
-            .h_full()
-            .p(px(PADDING / 2.0))
-            .gap_1()
-            .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(theme.sidebar_border)
-            .children(
-                SettingsCategory::ALL
-                    .iter()
-                    .enumerate()
-                    .map(|(index, &category)| {
-                        Button::new(("settings-category", index))
-                            .icon(category.icon())
-                            .label(category.title())
-                            .ghost()
-                            .w_full()
-                            .selected(category == selected)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.pages
-                                    .update(cx, |pages, cx| pages.set_category(category, cx));
-                                cx.notify();
-                            }))
-                    }),
-            );
         h_flex()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .font_family(theme.font_family.clone())
+            .text_size(px(style::TEXT_BODY))
             .child(navigation)
             .child(
                 div()
@@ -77,6 +64,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            turnout_app::theme::init(cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,

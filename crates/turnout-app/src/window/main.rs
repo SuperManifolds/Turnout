@@ -2,6 +2,9 @@
 //! beside the map, and the status bar.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::empty::{
+    Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
+};
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::{
@@ -14,7 +17,9 @@ use turnout_app::map::basemap::BaseMap;
 use turnout_app::ui::help::{HelpMenu, ReportProblem};
 use turnout_app::ui::rail::model::ORM_PORT;
 use turnout_app::ui::rail::{self, NimbyChip};
+use turnout_app::ui::settings::RestartTurnout;
 use turnout_app::ui::sources::panel::SourcesEvent;
+use turnout_app::ui::style::{self, ButtonRole};
 use turnout_app::ui::workspace;
 use turnout_core::web_mercator::LngLatBounds;
 
@@ -29,19 +34,20 @@ const WIDTH: f32 = 1200.0;
 const HEIGHT: f32 = 800.0;
 const MIN_WIDTH: f32 = 640.0;
 const MIN_HEIGHT: f32 = 480.0;
-const TITLE_GAP: f32 = 8.0;
-const STATUS_DOT: f32 = 7.0;
-const STATUS_DOT_GAP: f32 = 6.0;
+const TITLE_GAP: f32 = style::SPACE_MD;
+const STATUS_DOT: f32 = style::STATUS_DOT;
+const STATUS_DOT_GAP: f32 = style::SPACE_SM;
 /// Where NIMBY Rails reaches the rail overlay, shown in the status bar.
 const ORM_HOST: &str = "127.0.0.1";
 const STATUS_BAR_HEIGHT: f32 = 26.0;
-const BAR_PADDING: f32 = 12.0;
+const BAR_PADDING: f32 = style::SPACE_LG;
 /// Where the update prompt sits over the map, from the window's top right.
 const PROMPT_TOP: f32 = 48.0;
 const PROMPT_RIGHT: f32 = 16.0;
-const MAP_ICON_SIZE: f32 = 48.0;
 const APP_NAME: &str = "Turnout";
-const MAP_PLACEHOLDER: &str = "The map preview appears here.";
+const MAP_UNAVAILABLE_TITLE: &str = "The map preview isn't running";
+const RESTART_LABEL: &str = "Restart Turnout";
+const REPORT_LABEL: &str = "Report a problem";
 
 /// Brings the main window forward, or opens it. Idempotent.
 pub fn show(cx: &mut App) {
@@ -179,7 +185,7 @@ impl MainWindow {
         let leading = match &self.menu_bar {
             Some(menu_bar) => div().child(menu_bar.clone()),
             None => div()
-                .text_sm()
+                .text_size(px(style::TEXT_BODY))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(APP_NAME),
         };
@@ -222,6 +228,7 @@ impl Render for MainWindow {
             .bg(theme.background)
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
+            .text_size(px(style::TEXT_BODY))
             .child(self.title_bar(cx))
             .child(
                 div()
@@ -286,7 +293,7 @@ fn system_dark(window: &Window) -> bool {
     )
 }
 
-/// The map area: the map, or a placeholder while the servers aren't running.
+/// The map area: the map, or why there's none and what to do about it.
 fn map_area(map: Option<&Entity<TileMap>>, cx: &App) -> impl IntoElement {
     if let Some(map) = map {
         return div()
@@ -297,18 +304,58 @@ fn map_area(map: Option<&Entity<TileMap>>, cx: &App) -> impl IntoElement {
             .child(map.clone())
             .into_any_element();
     }
-    let theme = cx.theme();
-    v_flex()
+    let reason = backend::status_line(cx);
+    div()
         .id("map-area")
         .flex_1()
         .h_full()
-        .items_center()
-        .justify_center()
-        .gap_2()
-        .bg(theme.muted)
-        .text_color(theme.muted_foreground)
-        .child(Icon::new(IconName::Map).size(px(MAP_ICON_SIZE)))
-        .child(div().text_sm().child(MAP_PLACEHOLDER))
+        .min_w_0()
+        .flex()
+        .bg(style::background(cx))
+        .child(
+            Empty::new()
+                .border_0()
+                .header(
+                    EmptyHeader::new()
+                        .media(
+                            EmptyMedia::new().child(
+                                Icon::new(IconName::Map)
+                                    .size(px(style::ICON_EMPTY))
+                                    .text_color(style::muted_text(cx)),
+                            ),
+                        )
+                        .title(EmptyTitle::new().child(MAP_UNAVAILABLE_TITLE))
+                        .description(EmptyDescription::new().child(reason)),
+                )
+                .content(
+                    EmptyContent::new().child(
+                        h_flex()
+                            .gap(px(style::SPACE_MD))
+                            .child(
+                                style::button(
+                                    "map-restart",
+                                    ButtonRole::Primary,
+                                    RESTART_LABEL,
+                                    cx,
+                                )
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(RestartTurnout), cx);
+                                }),
+                            )
+                            .child(
+                                style::button(
+                                    "map-report",
+                                    ButtonRole::Secondary,
+                                    REPORT_LABEL,
+                                    cx,
+                                )
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(ReportProblem), cx);
+                                }),
+                            ),
+                    ),
+                ),
+        )
         .into_any_element()
 }
 
@@ -320,7 +367,7 @@ fn status_bar(cx: &App) -> impl IntoElement {
         .flex_shrink_0()
         .px(px(BAR_PADDING))
         .justify_between()
-        .text_xs()
+        .text_size(px(style::TEXT_SECONDARY))
         .bg(theme.status_bar)
         .text_color(theme.muted_foreground)
         .border_t_1()

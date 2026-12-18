@@ -3,4 +3,5 @@
 
 pub mod assets;
 pub mod map;
+pub mod theme;
 pub mod ui;

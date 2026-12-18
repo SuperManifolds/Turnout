@@ -1,6 +1,11 @@
-//! Turnout's look: a theme imitating Zed's One Light and One Dark (MIT, see
-//! `assets/themes/LICENSE-one`), IBM Plex Sans (OFL, see `assets/fonts/OFL.txt`),
-//! and the Lucide icons gpui-kit bundles.
+//! Turnout's look: the light and dark theme in `assets/themes/turnout.json`
+//! (neutral surfaces, one blue accent, separate warning and error colours),
+//! IBM Plex Sans (OFL, see `assets/fonts/OFL.txt`) and the Lucide icons
+//! gpui-kit bundles. The spacing, type and radius scales the views share are
+//! in `ui::style`.
+//!
+//! The app and every example call [`init`], so screenshots of an example look
+//! like the app.
 
 use std::borrow::Cow;
 use std::time::Duration;
@@ -10,8 +15,8 @@ use gpui_kit::component::{Theme, ThemeRegistry};
 use gpui_kit::{App, Window};
 
 const THEME_SET: &str = include_str!("../assets/themes/turnout.json");
-const LIGHT_THEME: &str = "Turnout One Light";
-const DARK_THEME: &str = "Turnout One Dark";
+const LIGHT_THEME: &str = "Turnout Light";
+const DARK_THEME: &str = "Turnout Dark";
 /// A focused caret stops blinking this long after the last keystroke or click.
 /// Every blink redraws the window, and a redraw keeps the GPU driver's working
 /// memory (about 170 MiB on Apple Silicon) allocated, so an idle window must

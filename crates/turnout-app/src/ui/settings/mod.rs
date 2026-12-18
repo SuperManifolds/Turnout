@@ -22,6 +22,7 @@ mod backend;
 pub mod launch;
 pub(crate) mod layout;
 pub mod model;
+mod navigation;
 mod pages;
 #[cfg(all(test, feature = "test-support"))]
 mod ui_tests;
@@ -34,6 +35,7 @@ use crate::assets::Lucide;
 #[cfg(any(test, feature = "test-support"))]
 pub use backend::fake;
 pub use backend::{BoxFuture, SettingsBackend};
+pub use navigation::{CATEGORY_ID, NAVIGATION_WIDTH, navigation};
 pub use view::{AppleRefresh, SaveState, SettingsPages, TYPING_PAUSE};
 
 gpui_kit::actions!(
