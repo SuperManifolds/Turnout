@@ -9,6 +9,7 @@ use turnout_core::geo::{latlon_to_mercator, tile_bounds};
 use crate::reproject::{TileProjection, is_web_mercator};
 use crate::server_core::{self, UnpoisonExt};
 
+use super::health::LayerProblem;
 use super::{DecodedTile, TileState, TILE_SIZE};
 
 /// How a remote layer's tile is fetched over HTTP, resolved once per request.
@@ -110,7 +111,7 @@ pub(super) async fn fetch_wms_tile(
     layer_name: &str,
     crs: &str,
     z: u32, x: u32, y: u32,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, LayerProblem> {
     if is_web_mercator(crs) {
         let (tile_w, tile_s, tile_e, tile_n) = tile_bounds(z, x, y);
         let (minx, miny) = latlon_to_mercator(tile_s, tile_w);
@@ -119,17 +120,22 @@ pub(super) async fn fetch_wms_tile(
     }
     let Some(projection) = TileProjection::for_crs(crs) else {
         tracing::warn!("WMS layer={layer_name}: no definition for {crs}");
-        return None;
+        return Err(LayerProblem::ServerMessage(format!("Turnout can't draw the projection {crs}")));
     };
-    let plan = projection.plan(z, x, y)?;
+    // A tile partly outside the projection's area is outside the layer's coverage.
+    let plan = projection.plan(z, x, y).ok_or(LayerProblem::NoTilesHere)?;
     let bytes = get_map(client, base_url, layer_name, crs, plan.bbox, (plan.width, plan.height)).await?;
     let source = image::load_from_memory(&bytes)
-        .map_err(|e| tracing::warn!("WMS layer={layer_name}: undecodable image: {e}"))
-        .ok()?
+        .map_err(|e| {
+            tracing::warn!("WMS layer={layer_name}: undecodable image: {e}");
+            LayerProblem::ServerMessage(format!("an image Turnout can't read ({e})"))
+        })?
         .to_rgba8();
     let mut png = Vec::new();
-    plan.warp(&source).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
-    Some(png)
+    plan.warp(&source)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .map_err(|e| LayerProblem::ServerMessage(format!("an image Turnout can't read ({e})")))?;
+    Ok(png)
 }
 
 /// A WMS 1.1.1 `GetMap` image of `bbox` (`min_x, min_y, max_x, max_y` in `crs`).
@@ -140,7 +146,7 @@ async fn get_map(
     crs: &str,
     bbox: [f64; 4],
     (width, height): (u32, u32),
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, LayerProblem> {
     let [minx, miny, maxx, maxy] = bbox;
     let bbox_str = format!("{minx},{miny},{maxx},{maxy}");
     let (width, height) = (width.to_string(), height.to_string());
@@ -161,8 +167,10 @@ async fn get_map(
         ])
     })
     .await
-    .map_err(|e| tracing::warn!("WMS fetch for layer={layer_name} gave up: {e:?}"))
-    .ok()?;
+    .map_err(|e| {
+        tracing::warn!("WMS fetch for layer={layer_name} gave up: {e:?}");
+        LayerProblem::from(e)
+    })?;
 
     let content_type = resp
         .headers()
@@ -173,10 +181,19 @@ async fn get_map(
     if content_type.contains("xml") || content_type.contains("text") {
         let body = resp.text().await.ok().unwrap_or_default();
         tracing::warn!("WMS error for layer={layer_name}: {}", &body[..body.len().min(500)]);
-        return None;
+        return Err(LayerProblem::server_message(&body));
     }
 
-    Some(resp.bytes().await.ok()?.to_vec())
+    read_body(resp).await
+}
+
+/// The body of a successful tile response; a connection that drops mid-body is
+/// a network problem.
+async fn read_body(resp: reqwest::Response) -> Result<Vec<u8>, LayerProblem> {
+    resp.bytes().await.map(|b| b.to_vec()).map_err(|e| {
+        tracing::warn!("tile body read failed: {e}");
+        LayerProblem::Network
+    })
 }
 
 pub(crate) fn xyz_to_quadkey(z: u32, x: u32, y: u32) -> String {
@@ -195,7 +212,7 @@ pub(super) async fn fetch_xyz_tile(
     client: &reqwest::Client,
     url_template: &str,
     z: u32, x: u32, y: u32,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, LayerProblem> {
     let url = url_template
         .replace("{z}", &z.to_string())
         .replace("{x}", &x.to_string())
@@ -214,15 +231,15 @@ pub(super) async fn fetch_xyz_tile(
         Err(server_core::FetchError::Forbidden) if url.contains("apple-mapkit") => {
             super::auth_rejected();
             tracing::warn!("Apple tile 403 (stale access key); requested a token refresh");
-            return None;
+            return Err(LayerProblem::Forbidden);
         }
         Err(e) => {
             tracing::warn!("XYZ fetch for {url} gave up: {e:?}");
-            return None;
+            return Err(e.into());
         }
     };
 
-    Some(resp.bytes().await.ok()?.to_vec())
+    read_body(resp).await
 }
 
 pub(super) async fn fetch_arcgis_tile(
@@ -230,13 +247,15 @@ pub(super) async fn fetch_arcgis_tile(
     base_url: &str,
     service_name: &str,
     z: u32, x: u32, y: u32,
-) -> Option<Vec<u8>> {
+) -> Result<Vec<u8>, LayerProblem> {
     let url = format!("{base_url}/{service_name}/MapServer/tile/{z}/{y}/{x}");
 
     let resp = server_core::send_with_retry(|| client.get(&url))
         .await
-        .map_err(|e| tracing::warn!("ArcGIS fetch for {url} gave up: {e:?}"))
-        .ok()?;
+        .map_err(|e| {
+            tracing::warn!("ArcGIS fetch for {url} gave up: {e:?}");
+            LayerProblem::from(e)
+        })?;
 
-    Some(resp.bytes().await.ok()?.to_vec())
+    read_body(resp).await
 }

@@ -1,0 +1,206 @@
+//! Group servers against a local upstream: layer health from real fetches, the
+//! byte-bounded remote cache, and the app's preview kept out of NIMBY activity.
+
+use axum::response::Response;
+
+use super::*;
+
+/// Upstream tile columns: an image, a missing tile (404) and a refused one (403).
+const IMAGE_X: u32 = 0;
+const MISSING_X: u32 = 1;
+const REFUSED_X: u32 = 2;
+/// Zoom of every test tile; wide enough for the columns above.
+const TEST_Z: u8 = 2;
+const WMS_EXCEPTION: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ServiceExceptionReport version="1.1.1">
+  <ServiceException code="LayerNotDefined">Layer &quot;raudtee&quot; is not defined</ServiceException>
+</ServiceExceptionReport>"#;
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("test runtime")
+}
+
+fn png_tile() -> Vec<u8> {
+    let image = image::RgbaImage::from_pixel(TILE_SIZE, TILE_SIZE, image::Rgba([200, 30, 30, 255]));
+    let mut png = Vec::new();
+    image
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode a PNG");
+    png
+}
+
+async fn upstream_tile(Path((_z, x, _y)): Path<(u8, u32, u32)>) -> Response {
+    match x {
+        IMAGE_X => ([("content-type", "image/png")], png_tile()).into_response(),
+        REFUSED_X => StatusCode::FORBIDDEN.into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn wms_exception() -> Response {
+    (
+        [("content-type", "application/vnd.ogc.se_xml")],
+        WMS_EXCEPTION,
+    )
+        .into_response()
+}
+
+/// Serves `app` on an ephemeral port: the port, and the sender that keeps it running.
+async fn serve(app: Router) -> (u16, watch::Sender<bool>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind an ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    (port, server_core::spawn_with_shutdown(listener, app))
+}
+
+/// An upstream with XYZ tiles at `/{z}/{x}/{y}` and a WMS that only errors at `/wms`.
+async fn upstream() -> (u16, watch::Sender<bool>) {
+    serve(
+        Router::new()
+            .route("/{z}/{x}/{y}", get(upstream_tile))
+            .route("/wms", get(wms_exception)),
+    )
+    .await
+}
+
+/// A group server on an ephemeral port.
+async fn group_server() -> ServerHandle {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind an ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    let state = new_state(port);
+    let shutdown_tx = server_core::spawn_with_shutdown(listener, router(Arc::clone(&state)));
+    ServerHandle {
+        port,
+        state,
+        shutdown_tx,
+    }
+}
+
+/// GETs `path` from `group`, as the app's preview when `preview` is set.
+async fn get_path(group: &ServerHandle, path: &str, preview: bool) {
+    let mut request = reqwest::Client::new().get(format!("http://127.0.0.1:{}{path}", group.port));
+    if preview {
+        request = request.header(PREVIEW_HEADER, PREVIEW_HEADER_VALUE);
+    }
+    let response = request.send().await.expect("the group server answers");
+    assert_eq!(response.status(), reqwest::StatusCode::OK, "{path}");
+}
+
+async fn get_tile(group: &ServerHandle, x: u32) {
+    get_path(group, &format!("/{TEST_Z}/{x}/0"), false).await;
+}
+
+#[test]
+fn a_missing_tile_is_a_problem_only_until_the_layer_draws_one() {
+    runtime().block_on(async {
+        let (upstream, _running) = upstream().await;
+        let group = group_server().await;
+        let url = format!("http://127.0.0.1:{upstream}/{{z}}/{{x}}/{{y}}");
+        let id = group.add_xyz_layer_with_kind(url, "Topo".into(), LayerKind::Xyz);
+        let problem = || group.layer_health(id).problem;
+
+        get_tile(&group, MISSING_X).await;
+        assert_eq!(
+            problem(),
+            Some(LayerProblem::NoTilesHere),
+            "nothing drawn yet"
+        );
+        get_tile(&group, IMAGE_X).await;
+        assert_eq!(problem(), None);
+        get_tile(&group, MISSING_X).await;
+        assert_eq!(problem(), None, "a 404 inside the layer's coverage");
+        get_tile(&group, REFUSED_X).await;
+        assert_eq!(problem(), Some(LayerProblem::Forbidden));
+        get_tile(&group, IMAGE_X + 3).await;
+        assert_eq!(
+            problem(),
+            Some(LayerProblem::Forbidden),
+            "a 404 doesn't clear a refusal"
+        );
+    });
+}
+
+#[test]
+fn a_wms_error_gives_the_servers_message() {
+    runtime().block_on(async {
+        let (upstream, _running) = upstream().await;
+        let group = group_server().await;
+        let id = group.add_wms_layer(
+            format!("http://127.0.0.1:{upstream}/wms"),
+            "raudtee".into(),
+            crate::wms::DEFAULT_CRS.into(),
+            "Raudtee".into(),
+        );
+        get_tile(&group, IMAGE_X).await;
+        assert_eq!(
+            group.layer_health(id).problem,
+            Some(LayerProblem::ServerMessage(
+                "Layer \"raudtee\" is not defined".into()
+            ))
+        );
+    });
+}
+
+#[test]
+fn preview_requests_are_not_nimby_activity() {
+    runtime().block_on(async {
+        let group = group_server().await;
+        let tile = format!("/{TEST_Z}/{IMAGE_X}/0");
+
+        get_path(&group, "/tilejson.json", true).await;
+        get_path(&group, &tile, true).await;
+        assert_eq!(group.nimby_activity(), NimbyActivity::default());
+
+        get_path(&group, "/tilejson.json", false).await;
+        let activity = group.nimby_activity();
+        assert!(activity.tilejson.is_some());
+        assert_eq!(activity.tile, None, "NIMBY opened the link, no tiles yet");
+
+        get_path(&group, &tile, false).await;
+        assert!(group.nimby_activity().tile.is_some());
+    });
+}
+
+#[test]
+fn a_group_keeps_its_decoded_remote_tiles_within_the_byte_budget() {
+    let group = detached(PREFERRED_PORT);
+    let tile_bytes = (TILE_SIZE * TILE_SIZE * 4) as usize;
+    let tiles = 2 * REMOTE_CACHE_BYTES / tile_bytes;
+    for x in 0..u32::try_from(tiles).expect("tile count") {
+        put_remote_cached(
+            &group.state,
+            1,
+            12,
+            x,
+            0,
+            (vec![0; tile_bytes], TILE_SIZE, TILE_SIZE),
+        );
+    }
+    let cache = group.state.remote_cache.lock().unpoison();
+    assert_eq!(cache.bytes(), REMOTE_CACHE_BYTES);
+    assert_eq!(cache.len(), REMOTE_CACHE_BYTES / tile_bytes);
+}
+
+#[test]
+fn a_layer_leaving_a_group_takes_its_health_with_it() {
+    let source = || SourceDef::Kmz {
+        path: Some("/Users/ingrid/gone.kmz".into()),
+    };
+    let missing = LayerProblem::FileMissing("/Users/ingrid/gone.kmz".into());
+    let group = detached(PREFERRED_PORT);
+
+    let removed = group.add_unavailable_layer(source(), "Gone".into(), missing.clone());
+    assert_eq!(group.layer_health(removed).problem, Some(missing.clone()));
+    assert!(group.remove_layer(removed));
+    assert_eq!(group.layer_health(removed), LayerHealth::default());
+
+    let moved = group.add_unavailable_layer(source(), "Moved".into(), missing);
+    assert!(group.take_layer(moved).is_some());
+    assert_eq!(group.layer_health(moved), LayerHealth::default());
+}
