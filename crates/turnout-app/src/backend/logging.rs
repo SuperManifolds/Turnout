@@ -9,6 +9,7 @@ use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer, LogLayer};
 use tracing::Level;
 use tracing_subscriber::prelude::*;
 use turnout_backend::log_tail;
+use turnout_backend::tile_server::LAYER_HEALTH_TARGET;
 
 /// The level logged when `RUST_LOG` isn't set.
 const DEFAULT_FILTER: &str = "info";
@@ -115,7 +116,11 @@ impl<S> tracing_subscriber::layer::Filter<S> for SentryFilter {
         meta: &tracing::Metadata<'_>,
         _: &tracing_subscriber::layer::Context<'_, S>,
     ) -> bool {
-        meta.is_event() && *meta.level() <= self.level
+        // Only the first warning for a layer problem goes to Sentry. Keep
+        // summaries and recoveries on stderr and in the diagnostic tail.
+        meta.is_event()
+            && *meta.level() <= self.level
+            && !(meta.target() == LAYER_HEALTH_TARGET && *meta.level() == Level::INFO)
     }
 
     fn event_enabled(
@@ -186,6 +191,50 @@ mod tests {
                 .iter()
                 .all(|crumb| crumb.message.as_deref().is_some_and(closed_window_message))
         );
+    }
+
+    #[test]
+    fn only_the_initial_layer_warning_reaches_sentry() {
+        use sentry::protocol::{EnvelopeItem, ItemContainer};
+
+        let envelopes = sentry::test::with_captured_envelopes(|| {
+            let subscriber = tracing_subscriber::registry()
+                .with(LogLayer::new().with_filter(SentryFilter {
+                    level: Level::INFO,
+                    noisy_level: Some(Level::ERROR),
+                }))
+                .with(BreadcrumbLayer::new().with_filter(SentryFilter {
+                    level: Level::INFO,
+                    noisy_level: Some(Level::INFO),
+                }));
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::warn!(target: LAYER_HEALTH_TARGET, "Apple: Forbidden");
+                tracing::info!(target: LAYER_HEALTH_TARGET, "Apple: 24 failures so far: Forbidden");
+                tracing::info!(target: LAYER_HEALTH_TARGET, "Apple recovered after 24 failures");
+                // Inspect the breadcrumbs attached to a subsequent report.
+                sentry::capture_message("Map report", sentry::Level::Info);
+            });
+        });
+        let mut logs = Vec::new();
+        let mut crumbs = Vec::new();
+        for item in envelopes.iter().flat_map(|envelope| envelope.items()) {
+            match item {
+                EnvelopeItem::ItemContainer(ItemContainer::Logs(items)) => {
+                    logs.extend(items.iter().map(|log| log.body.as_str()));
+                }
+                EnvelopeItem::Event(event) => {
+                    crumbs.extend(
+                        event
+                            .breadcrumbs
+                            .iter()
+                            .map(|crumb| crumb.message.as_deref()),
+                    );
+                }
+                _ => (),
+            }
+        }
+        assert_eq!(logs, ["Apple: Forbidden"]);
+        assert_eq!(crumbs, [Some("Apple: Forbidden")]);
     }
 
     #[test]

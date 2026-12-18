@@ -1,12 +1,17 @@
 //! Why a layer isn't drawing, kept per layer so the UI can say so in words.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use serde::Serialize;
 
 use crate::server_core::FetchError;
+
+/// Sentry receives the initial warning. Follow-up info lines stay in the local log.
+pub const LAYER_HEALTH_TARGET: &str = module_path!();
+const SUMMARY_INTERVAL: Duration = Duration::from_mins(5);
 
 /// Longest server error message kept, in characters. Enough for a sentence,
 /// short enough for a line under a layer row.
@@ -96,6 +101,9 @@ pub struct LayerHealth {
     /// Whether a tile was ever fetched. Once one was, a missing tile is sparse
     /// coverage, not a problem.
     served: bool,
+    /// Cumulative for the current problem, including the initial warning.
+    failures: u64,
+    last_report: Option<Instant>,
 }
 
 impl LayerHealth {
@@ -104,20 +112,65 @@ impl LayerHealth {
     pub(super) fn unavailable(problem: LayerProblem) -> Self {
         Self {
             problem: Some(problem),
-            served: false,
+            ..Self::default()
         }
     }
 
     /// Records one fetch: a success clears the problem, a failure sets it. A
     /// missing tile counts only while the layer has never served one.
-    pub(super) fn record(&mut self, outcome: Result<(), &LayerProblem>) {
+    pub(super) fn record<'a>(
+        &mut self,
+        outcome: Result<(), &'a LayerProblem>,
+    ) -> Option<LayerReport<'a>> {
         match outcome {
             Ok(()) => {
-                self.problem = None;
                 self.served = true;
+                self.problem.take()?;
+                self.last_report = None;
+                Some(LayerReport::Recovered(std::mem::take(&mut self.failures)))
             }
-            Err(LayerProblem::NoTilesHere) if self.served => {}
-            Err(problem) => self.problem = Some(problem.clone()),
+            Err(LayerProblem::NoTilesHere) if self.served => None,
+            Err(problem) => self.failure(problem, Instant::now()),
+        }
+    }
+
+    fn failure<'a>(&mut self, problem: &'a LayerProblem, now: Instant) -> Option<LayerReport<'a>> {
+        if self.problem.as_ref() != Some(problem) {
+            self.problem = Some(problem.clone());
+            self.failures = 1;
+            self.last_report = Some(now);
+            return Some(LayerReport::Problem(problem));
+        }
+        self.failures = self.failures.saturating_add(1);
+        if self
+            .last_report
+            .is_some_and(|last| now.duration_since(last) < SUMMARY_INTERVAL)
+        {
+            return None;
+        }
+        self.last_report = Some(now);
+        Some(LayerReport::Summary(problem, self.failures))
+    }
+}
+
+/// Decided under the health lock, logged after releasing it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LayerReport<'a> {
+    Problem(&'a LayerProblem),
+    Summary(&'a LayerProblem, u64),
+    Recovered(u64),
+}
+
+impl LayerReport<'_> {
+    pub(super) fn log(self, port: u16, id: u32, source: &impl std::fmt::Display) {
+        match self {
+            Self::Problem(problem) => tracing::warn!(port, id, "{source}: {problem:?}"),
+            Self::Summary(problem, count) => {
+                tracing::info!(port, id, "{source}: {count} failures so far: {problem:?}");
+            }
+            Self::Recovered(count) => {
+                tracing::info!(port, id, "{source} recovered after {count} failures");
+            }
         }
     }
 }
@@ -157,6 +210,46 @@ mod tests {
         );
         health.record(Ok(()));
         assert_eq!(health.problem, None);
+    }
+
+    #[test]
+    fn layer_reports_count_failures_and_restart_on_problem_change() {
+        let mut health = LayerHealth::default();
+        let start = Instant::now();
+        let problem = &LayerProblem::Forbidden;
+        assert_eq!(
+            health.failure(problem, start),
+            Some(LayerReport::Problem(problem))
+        );
+        let due = start + SUMMARY_INTERVAL;
+        let before = due
+            .checked_sub(Duration::from_secs(1))
+            .expect("after start");
+        for _ in 0..1000 {
+            assert_eq!(health.failure(problem, before), None);
+        }
+        assert_eq!(
+            health.failure(problem, due),
+            Some(LayerReport::Summary(problem, 1002))
+        );
+        assert_eq!(health.failure(problem, due), None);
+        assert_eq!(
+            health.failure(problem, due + SUMMARY_INTERVAL),
+            Some(LayerReport::Summary(problem, 1004))
+        );
+        let changed = &LayerProblem::Network;
+        assert_eq!(
+            health.failure(changed, due + SUMMARY_INTERVAL),
+            Some(LayerReport::Problem(changed))
+        );
+        assert_eq!(health.problem.as_ref(), Some(changed));
+        assert_eq!(health.record(Ok(())), Some(LayerReport::Recovered(1)));
+        assert_eq!(health.record(Ok(())), None);
+        assert_eq!(health.record(Err(&LayerProblem::NoTilesHere)), None);
+        assert_eq!(
+            health.record(Err(changed)),
+            Some(LayerReport::Problem(changed))
+        );
     }
 
     #[test]
