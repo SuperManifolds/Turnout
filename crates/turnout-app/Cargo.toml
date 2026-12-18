@@ -74,6 +74,11 @@ required-features = ["test-support"]
 name = "help"
 required-features = ["test-support"]
 
+# Get started, its cards and the notices in the sidebar column, with fake data.
+[[example]]
+name = "get_started"
+required-features = ["test-support"]
+
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { version = "0.25", default-features = false }
 

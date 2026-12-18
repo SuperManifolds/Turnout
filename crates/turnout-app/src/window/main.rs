@@ -10,7 +10,7 @@ use gpui_kit::{
 
 use super::Kind;
 use crate::ui::settings::SettingsCategory;
-use crate::ui::{get_started, rail, sources};
+use crate::ui::{get_started, notices, rail, sources};
 use crate::{backend, theme, tray};
 
 const WIDTH: f32 = 1200.0;
@@ -165,6 +165,7 @@ fn sidebar(cx: &App) -> impl IntoElement {
         return sections.child(get_started::GetStarted);
     }
     sections
+        .child(notices::SidebarNotices)
         .child(rail::RailSection)
         .child(sources::SourcesSection)
 }

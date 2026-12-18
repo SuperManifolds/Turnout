@@ -72,6 +72,15 @@ impl RailState {
         self.error.as_deref()
     }
 
+    /// The name and URL a link copied now would get, or `None` while the
+    /// server isn't running.
+    #[must_use]
+    pub fn next_link(&self) -> Option<(String, String)> {
+        let query = self.backend.orm_query()?;
+        let name = model::link_name(&self.options, Some(&query), &self.links);
+        Some((name, model::link_url(&query)))
+    }
+
     /// The rows of "Links you've copied".
     #[must_use]
     pub fn rows(&self) -> Vec<LinkRow> {

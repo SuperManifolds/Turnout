@@ -5,12 +5,16 @@
 //! - [`settings`]: the settings pages (P5e).
 //! - [`help`]: help, About and Report a problem (P5e).
 //! - [`get_started`]: the first-run guide that replaces the sidebar (P5f).
+//! - [`notices`]: problems and cards above the sidebar's sections (P5f).
+//! - [`guides`]: Help's guides to NIMBY Rails (P5f).
 //!
 //! The map widget lives in `crate::map` (P5b) and fills the main window's map
 //! area.
 
 pub mod get_started;
+pub mod guides;
 pub mod help;
+pub mod notices;
 pub mod rail;
 pub mod settings;
 pub mod sources;
