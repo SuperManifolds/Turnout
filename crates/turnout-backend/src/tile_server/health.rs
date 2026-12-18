@@ -120,11 +120,20 @@ impl LayerHealth {
     }
 
     fn failure<'a>(&mut self, problem: &'a LayerProblem, now: Instant) -> Option<LayerReport<'a>> {
-        if self.problem.as_ref() != Some(problem) {
-            self.problem = Some(problem.clone());
-            self.failures = 1;
-            self.last_report = Some(now);
-            return Some(LayerReport::Problem(problem));
+        match (&mut self.problem, problem) {
+            (Some(LayerProblem::ServerMessage(previous)), LayerProblem::ServerMessage(current))
+                if previous.cause == current.cause =>
+            {
+                // Details can include tile coordinates. Keep the latest for the inspector.
+                previous.detail.clone_from(&current.detail);
+            }
+            (Some(previous), current) if previous == current => {}
+            _ => {
+                self.problem = Some(problem.clone());
+                self.failures = 1;
+                self.last_report = Some(now);
+                return Some(LayerReport::Problem(problem));
+            }
         }
         self.failures = self.failures.saturating_add(1);
         if self
@@ -195,6 +204,28 @@ mod tests {
         );
         health.record(Ok(()));
         assert_eq!(health.problem, None);
+    }
+
+    #[test]
+    fn changing_tile_details_only_report_once_per_cause() {
+        let mut health = LayerHealth::default();
+        let now = Instant::now();
+        for x in 0..24 {
+            let problem = LayerProblem::server(
+                "Tile outside the map's coverage",
+                format!("Tile column {x} exceeds limit"),
+            );
+            assert_eq!(
+                health.failure(&problem, now),
+                (x == 0).then_some(LayerReport::Problem(&problem))
+            );
+            assert_eq!(health.problem.as_ref(), Some(&problem));
+        }
+        let changed = LayerProblem::server("Unknown tile grid", "Expected EPSG:3857.");
+        assert_eq!(
+            health.failure(&changed, now),
+            Some(LayerReport::Problem(&changed))
+        );
     }
 
     #[test]
