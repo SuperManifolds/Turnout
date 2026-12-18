@@ -37,7 +37,14 @@ use crate::assets::Lucide;
 pub use backend::fake;
 pub use backend::{BoxFuture, SettingsBackend};
 pub use navigation::{CATEGORY_ID, NAVIGATION_WIDTH, SEARCH_ID, SEARCH_PLACEHOLDER, navigation};
-pub use view::{AppleRefresh, AppleRefreshResult, SaveState, SettingsPages, TYPING_PAUSE};
+pub use view::{
+    AppleRefresh, AppleRefreshResult, SaveState, SettingsPages, TYPING_PAUSE, flush_pending,
+};
+
+/// The user's most recent choice, shared by Settings and Get started while the disk catches up.
+#[derive(Clone, Copy)]
+pub(crate) struct CrashReporting(pub bool);
+impl gpui_kit::Global for CrashReporting {}
 
 gpui_kit::actions!(
     turnout_settings,

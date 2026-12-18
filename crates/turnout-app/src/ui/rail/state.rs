@@ -27,6 +27,7 @@ pub struct RailState {
     /// Each row's NIMBY Rails status as of the last refresh, whose "3 min ago"
     /// changes with time alone.
     statuses: Vec<LinkStatus>,
+    pub(super) summary: LinkStatus,
     _refresh: Task<()>,
 }
 
@@ -41,6 +42,7 @@ impl RailState {
             }
         });
         let mut state = Self {
+            summary: model::nimby_summary(&[], None, SystemTime::now()),
             options: backend.orm_options(),
             links: backend.orm_links(),
             activity: backend.orm_activity(),
@@ -52,7 +54,7 @@ impl RailState {
             statuses: Vec::new(),
             _refresh: refresh,
         };
-        state.statuses = state.statuses(SystemTime::now());
+        (state.statuses, state.summary) = state.statuses(SystemTime::now());
         state
     }
 
@@ -176,18 +178,26 @@ impl RailState {
         self.links = links;
         self.activity = activity;
         self.unavailable = unavailable;
-        let statuses = self.statuses(SystemTime::now());
-        if changed || statuses != self.statuses {
+        let (statuses, summary) = self.statuses(SystemTime::now());
+        if changed || statuses != self.statuses || summary != self.summary {
+            self.summary = summary;
             self.statuses = statuses;
             cx.notify();
         }
     }
 
     /// Each row's NIMBY Rails status as of `now`.
-    fn statuses(&self, now: SystemTime) -> Vec<LinkStatus> {
-        self.rows()
+    fn statuses(&self, now: SystemTime) -> (Vec<LinkStatus>, LinkStatus) {
+        let rows = self.rows();
+        let summary = model::nimby_summary(&rows, self.last_tile(), now);
+        let statuses = rows
             .iter()
             .map(|row| model::link_status(row.activity.as_ref(), now))
-            .collect()
+            .collect();
+        (statuses, summary)
+    }
+
+    pub(crate) fn last_tile(&self) -> Option<SystemTime> {
+        self.backend.last_tile()
     }
 }

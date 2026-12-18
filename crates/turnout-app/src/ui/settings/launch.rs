@@ -32,28 +32,37 @@ const OPTIONS_PADDING: f32 = 8.0;
 
 /// The launch options with a Copy button and the steps around them.
 pub struct LaunchOptionsCard {
-    setup: LaunchSetup,
+    setup: Option<LaunchSetup>,
     copied: bool,
 }
 
 impl LaunchOptionsCard {
     #[must_use]
-    pub fn new(setup: LaunchSetup) -> Self {
+    pub fn load(setup: super::BoxFuture<LaunchSetup>, cx: &mut Context<Self>) -> Self {
+        cx.spawn(async move |this, cx| {
+            let setup = setup.await;
+            let _ = this.update(cx, |card, cx| card.set_setup(setup, cx));
+        })
+        .detach();
         Self {
-            setup,
+            setup: None,
             copied: false,
         }
     }
 
     /// Replaces what the card shows, such as after Turnout re-reads its path.
     pub fn set_setup(&mut self, setup: LaunchSetup, cx: &mut Context<Self>) {
-        self.setup = setup;
+        self.setup = Some(setup);
         self.copied = false;
         cx.notify();
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
-        let Some(options) = self.setup.launch_options.clone() else {
+        let Some(options) = self
+            .setup
+            .as_ref()
+            .and_then(|setup| setup.launch_options.clone())
+        else {
             return;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(options));
@@ -117,13 +126,16 @@ impl Render for LaunchOptionsCard {
             .w_full()
             .max_w(px(CARD_MAX_WIDTH))
             .gap(px(CARD_GAP));
-        if self.setup.os == LaunchOs::MacOs {
+        let Some(setup) = &self.setup else {
+            return card.child(div().text_sm().child("Checking Steam…"));
+        };
+        if setup.os == LaunchOs::MacOs {
             return card.child(div().text_sm().child(MAC_NOTE));
         }
-        let Some(options) = self.setup.launch_options.clone() else {
+        let Some(options) = setup.launch_options.clone() else {
             return card.child(div().text_sm().child(UNKNOWN_PATH));
         };
-        let found = if self.setup.nimby_detected {
+        let found = if setup.nimby_detected {
             layout::status("nimby-detected", NIMBY_FOUND, cx).into_any_element()
         } else {
             layout::status("nimby-not-detected", NIMBY_NOT_FOUND, cx).into_any_element()

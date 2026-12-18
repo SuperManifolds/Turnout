@@ -115,19 +115,25 @@ impl SourcesPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.backend.transfer_layer(source, layer, dest) {
-            Ok(snapshot) => {
-                let moved = snapshot
-                    .source(dest)
-                    .and_then(|s| s.layers.last())
-                    .map(|l| l.id);
-                self.apply(snapshot, cx);
-                if let Some(id) = moved {
-                    self.select_layer(dest, id, window, cx);
+        let reply = self.backend.transfer_layer(source, layer, dest);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = reply.await;
+            let _ = this.update_in(cx, |panel, window, cx| {
+                let selected = panel.selected == Some((source, layer));
+                panel.refresh(cx);
+                match result {
+                    Ok(snapshot) => {
+                        if selected
+                            && let Some(moved) = snapshot.source(dest).and_then(|s| s.layers.last())
+                        {
+                            panel.select_layer(dest, moved.id, window, cx);
+                        }
+                    }
+                    Err(error) => panel.show_error(error, cx),
                 }
-            }
-            Err(error) => self.show_error(error, cx),
-        }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn locate(&self, source: u32, layer: u32, cx: &mut Context<Self>) {

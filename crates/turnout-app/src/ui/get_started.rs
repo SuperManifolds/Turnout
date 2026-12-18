@@ -87,6 +87,7 @@ fn open(
     };
     let (state, show) = (guide.state.clone(), guide.show_main_window);
     state.update(cx, change);
+    super::workspace::select(super::workspace::Page::GetStarted, cx);
     show(cx);
 }
 

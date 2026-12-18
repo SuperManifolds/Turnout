@@ -371,6 +371,12 @@ fn moving_a_map_keeps_the_inspector_on_the_destination(cx: &mut TestAppContext) 
     assert_eq!(snapshot.sources[1].layers[0].name, "Oslo 1938 survey");
     click(cx, window, "inspector-remove");
     assert_eq!(sources.calls().last(), Some(&Call::RemoveLayer(2, 0)));
+    let after = sources.snapshot();
+    let empty = after
+        .source(2)
+        .expect("only explicit deletion retires a source");
+    assert_eq!(empty.tilejson_url, snapshot.sources[1].tilejson_url);
+    assert_eq!(empty.layers.len(), 0);
 }
 
 #[gpui_kit::test]
@@ -384,4 +390,32 @@ fn the_panel_hides_and_comes_back_with_a_page(cx: &mut TestAppContext) {
         cx.update(|cx| panel_open(cx)),
         "picking a page shows the panel"
     );
+}
+
+#[gpui_kit::test]
+fn guide_actions_reveal_the_panel_and_poll_only_while_visible(cx: &mut TestAppContext) {
+    let window = open(
+        cx,
+        FakeGetStarted::first_run(),
+        no_sources(),
+        FakeRailBackend::new(),
+    );
+    dispatch(cx, window, ShowMapSources);
+    dispatch(cx, window, TogglePanel);
+    dispatch(cx, window, crate::ui::help::ShowAddInNimby);
+    assert_eq!(current(cx), Page::GetStarted);
+    assert!(has(cx, window, get_started::CHECK_ID));
+    dispatch(cx, window, ShowMapSources);
+    assert!(!has(cx, window, get_started::CHECK_ID));
+    cx.executor()
+        .advance_clock(get_started::model::CHECK_PATIENCE);
+    cx.run_until_parked();
+    assert!(!cx.update(|cx| {
+        get_started::state(cx)
+            .expect("guide state")
+            .read(cx)
+            .waited()
+    }));
+    dispatch(cx, window, get_started::ShowGetStarted);
+    assert!(has(cx, window, get_started::CHECK_ID));
 }

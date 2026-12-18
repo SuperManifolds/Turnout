@@ -52,6 +52,8 @@ pub const REPORT_LABEL: &str = "Report a problem";
 
 pub const KEEP_TITLE: &str = "Keep Turnout running";
 pub const KEEP_BODY: &str = "NIMBY Rails gets the overlay from Turnout while you play. If Turnout isn't running when the game loads the map, the source shows a TransportError.";
+pub const KEEP_QUIT: &str = "Closing this window quits Turnout and stops serving maps. Leave it open while you play or change the close setting in Settings > General.";
+pub const KEEP_DONE_QUIT: &str = "Leave Turnout open while playing. Closing it quits the app.";
 pub const KEEP_TRAY: &str = "Closing this window keeps Turnout running in the tray. To stop it, choose Quit Turnout from that icon.";
 pub const KEEP_MENU_BAR: &str = "Closing this window keeps Turnout running in the menu bar. To stop it, choose Quit Turnout from that icon.";
 pub const LAUNCH_TITLE: &str = "Start Turnout with NIMBY Rails";

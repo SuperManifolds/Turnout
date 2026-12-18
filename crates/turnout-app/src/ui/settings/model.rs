@@ -93,6 +93,42 @@ pub struct AppSettings {
     pub crash_reporting: bool,
 }
 
+impl AppSettings {
+    /// Merge only edits made since `before`. The guide can switch crash
+    /// reporting and the token refresher can replace a key while a page is open.
+    pub fn merge_edits(&mut self, before: &Self, after: &Self) {
+        if before.keep_running != after.keep_running {
+            self.keep_running = after.keep_running;
+        }
+        if before.map_theme != after.map_theme {
+            self.map_theme = after.map_theme;
+        }
+        if before.crash_reporting != after.crash_reporting {
+            self.crash_reporting = after.crash_reporting;
+        }
+        if before.orm_base_url != after.orm_base_url {
+            self.orm_base_url.clone_from(&after.orm_base_url);
+        }
+        if before.gpu_adapter != after.gpu_adapter {
+            self.gpu_adapter.clone_from(&after.gpu_adapter);
+        }
+        if before.apple.auto_refresh != after.apple.auto_refresh {
+            self.apple.auto_refresh = after.apple.auto_refresh;
+        }
+        if before.apple.access_key != after.apple.access_key {
+            self.apple.access_key.clone_from(&after.apple.access_key);
+        }
+        if before.apple.map_version != after.apple.map_version {
+            self.apple.map_version.clone_from(&after.apple.map_version);
+        }
+        if before.apple.satellite_version != after.apple.satellite_version {
+            self.apple
+                .satellite_version
+                .clone_from(&after.apple.satellite_version);
+        }
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {

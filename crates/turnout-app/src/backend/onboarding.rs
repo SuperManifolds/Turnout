@@ -2,8 +2,8 @@
 
 use turnout_app::ui::get_started::seam::{GetStartedBackend, Progress};
 use turnout_app::ui::notices::seam::{FixedServer, NoticesBackend, OrmWarnings, PortProblem};
-use turnout_app::ui::settings::SettingsBackend;
-use turnout_app::ui::settings::model::LaunchSetup;
+use turnout_app::ui::settings::model::{LaunchOs, LaunchSetup};
+use turnout_app::ui::settings::{BoxFuture, SettingsBackend};
 use turnout_backend::{Server, ServerProblem};
 use turnout_settings::Onboarding;
 
@@ -33,14 +33,17 @@ impl GetStartedBackend for GetStarted {
         }
     }
 
-    fn save_progress(&self, progress: Progress) -> Result<(), String> {
+    fn save_progress(&self, progress: Progress) -> BoxFuture<Result<(), String>> {
         let onboarding = Onboarding {
             done: progress.done,
             step: progress.step,
         };
-        self.facade
-            .set_onboarding(&onboarding)
-            .map_err(|e| e.to_string())
+        let backend = self.facade.backend.clone();
+        self.facade.writes.enqueue(move || {
+            backend
+                .set_onboarding(&onboarding)
+                .map_err(|e| e.to_string())
+        })
     }
 
     fn existing_user(&self) -> bool {
@@ -51,25 +54,33 @@ impl GetStartedBackend for GetStarted {
         self.settings().existing_user_banner_dismissed
     }
 
-    fn dismiss_banner(&self) -> Result<(), String> {
-        self.facade
-            .set_existing_user_banner_dismissed()
-            .map_err(|e| e.to_string())
+    fn dismiss_banner(&self) -> BoxFuture<Result<(), String>> {
+        let backend = self.facade.backend.clone();
+        self.facade.writes.enqueue(move || {
+            backend
+                .set_existing_user_banner_dismissed()
+                .map_err(|e| e.to_string())
+        })
     }
 
     fn crash_reporting(&self) -> bool {
         self.settings().network.crash_reporting
     }
 
-    fn set_crash_reporting(&self, on: bool) -> Result<(), String> {
-        let mut settings = self.settings();
-        settings.network.crash_reporting = on;
-        self.facade
-            .set_settings(&settings)
-            .map_err(|e| e.to_string())
+    fn set_crash_reporting(&self, on: bool) -> BoxFuture<Result<(), String>> {
+        let backend = self.facade.backend.clone();
+        self.facade.writes.enqueue(move || {
+            let mut settings = backend.settings();
+            settings.network.crash_reporting = on;
+            backend.set_settings(&settings).map_err(|e| e.to_string())
+        })
     }
 
-    fn launch_setup(&self) -> LaunchSetup {
+    fn os(&self) -> LaunchOs {
+        super::settings::platform(std::env::consts::OS)
+    }
+
+    fn launch_setup(&self) -> BoxFuture<LaunchSetup> {
         SettingsBackend::launch_setup(&self.facade)
     }
 
@@ -92,6 +103,10 @@ impl NoticesBackend for Facade {
             slow: health.slow,
             upstream_failing: health.upstream_failing,
         }
+    }
+
+    fn camera_error(&self) -> Option<String> {
+        self.writes.camera_error()
     }
 
     fn keep_running(&self) -> bool {

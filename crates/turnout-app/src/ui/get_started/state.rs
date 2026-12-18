@@ -5,6 +5,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::ui::settings::CrashReporting;
 use gpui_kit::{Context, Task};
 
 use super::copy;
@@ -34,14 +35,21 @@ pub struct GetStartedState {
     step: GetStartedStep,
     shown: Shown,
     acknowledged: bool,
-    crash_reporting: bool,
+    crash_reporting: CrashReporting,
     waited: bool,
     error: Option<String>,
+    visible: bool,
     check: Option<Task<()>>,
+    saving: Option<Task<()>>,
 }
 
 impl GetStartedState {
     pub fn new(backend: Rc<dyn GetStartedBackend>, cx: &mut Context<Self>) -> Self {
+        cx.observe_global::<CrashReporting>(|state, cx| {
+            state.crash_reporting = *cx.global::<CrashReporting>();
+            cx.notify();
+        })
+        .detach();
         let progress = backend.progress();
         let opening = model::opening(
             progress,
@@ -54,8 +62,11 @@ impl GetStartedState {
             Opening::Banner => (Shown::Banner, saved_step),
             Opening::Nothing => (Shown::Nothing, saved_step),
         };
-        let mut state = Self {
-            crash_reporting: backend.crash_reporting(),
+        Self {
+            crash_reporting: cx
+                .try_global::<CrashReporting>()
+                .copied()
+                .unwrap_or_else(|| CrashReporting(backend.crash_reporting())),
             backend,
             progress,
             step,
@@ -63,10 +74,10 @@ impl GetStartedState {
             acknowledged: false,
             waited: false,
             error: None,
+            visible: false,
             check: None,
-        };
-        state.follow_step(cx);
-        state
+            saving: None,
+        }
     }
 
     /// Whether the guide is open: on its page in the main window.
@@ -109,7 +120,7 @@ impl GetStartedState {
 
     #[must_use]
     pub fn crash_reporting(&self) -> bool {
-        self.crash_reporting
+        self.crash_reporting.0
     }
 
     /// Whether [`CHECK_PATIENCE`] passed on step 3 without NIMBY Rails.
@@ -178,12 +189,12 @@ impl GetStartedState {
 
     /// Dismisses the "Finish setting up" card, for good.
     pub fn dismiss_finish_card(&mut self, cx: &mut Context<Self>) {
-        self.shown = Shown::Nothing;
         self.save(
             Progress {
                 done: true,
                 step: self.step.index(),
             },
+            true,
             cx,
         );
     }
@@ -196,10 +207,9 @@ impl GetStartedState {
 
     /// Turns crash reports on or off.
     pub fn set_crash_reporting(&mut self, on: bool, cx: &mut Context<Self>) {
-        match self.backend.set_crash_reporting(on) {
-            Ok(()) => self.crash_reporting = on,
-            Err(error) => self.error = Some(failure(&error)),
-        }
+        self.crash_reporting = CrashReporting(on);
+        cx.set_global(self.crash_reporting);
+        Self::watch_save(self.backend.set_crash_reporting(on), cx);
         cx.notify();
     }
 
@@ -213,10 +223,9 @@ impl GetStartedState {
                 done: true,
                 step: GetStartedStep::Report.index(),
             },
+            true,
             cx,
         );
-        self.set_shown(Shown::Nothing, cx);
-        self.follow_step(cx);
     }
 
     /// The banner's "Take the tour": the banner goes for good and the guide
@@ -231,9 +240,7 @@ impl GetStartedState {
         if self.shown == Shown::Banner {
             self.shown = Shown::Nothing;
         }
-        if let Err(error) = self.backend.dismiss_banner() {
-            self.error = Some(failure(&error));
-        }
+        Self::watch_save(self.backend.dismiss_banner(), cx);
         cx.notify();
     }
 
@@ -244,18 +251,46 @@ impl GetStartedState {
                 done: self.progress.done,
                 step: step.index(),
             },
+            false,
             cx,
         );
         self.follow_step(cx);
     }
 
-    fn save(&mut self, progress: Progress, cx: &mut Context<Self>) {
-        self.progress = progress;
-        self.error = self
-            .backend
-            .save_progress(progress)
-            .err()
-            .map(|e| failure(&e));
+    fn watch_save(
+        reply: crate::ui::settings::BoxFuture<Result<(), String>>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = reply.await {
+                let _ = this.update(cx, |state, cx| {
+                    state.error = Some(failure(&error));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn save(&mut self, progress: Progress, finish: bool, cx: &mut Context<Self>) {
+        let reply = self.backend.save_progress(progress);
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            let result = reply.await;
+            let _ = this.update(cx, |state, cx| {
+                match result {
+                    Ok(()) => {
+                        state.progress = progress;
+                        state.error = None;
+                        if finish {
+                            state.set_shown(Shown::Nothing, cx);
+                            state.follow_step(cx);
+                        }
+                    }
+                    Err(error) => state.error = Some(failure(&error)),
+                }
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -271,9 +306,15 @@ impl GetStartedState {
         cx.notify();
     }
 
+    /// The keyed page view exists only while the workspace renders the guide.
+    pub(super) fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.visible = visible;
+        self.follow_step(cx);
+    }
+
     /// Runs the live check while step 3 shows, and only then.
     fn follow_step(&mut self, cx: &mut Context<Self>) {
-        if !(self.is_open() && self.step == GetStartedStep::AddInNimby) {
+        if !(self.visible && self.is_open() && self.step == GetStartedStep::AddInNimby) {
             self.check = None;
             return;
         }

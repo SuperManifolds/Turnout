@@ -82,7 +82,7 @@ fn register_actions(cx: &mut App) {
     // The General page's Updates group shows the check's progress and result.
     cx.on_action(|_: &CheckForUpdates, cx| {
         window::settings::show(SettingsCategory::General, cx);
-        cx.dispatch_action(&updater::CheckForUpdates);
+        cx.defer(|cx| cx.dispatch_action(&updater::CheckForUpdates));
     });
     cx.on_action(|_: &RestartTurnout, cx| restart(cx));
     cx.on_action(|_: &ChooseGraphicsCard, cx| {
@@ -110,7 +110,7 @@ fn register_actions(cx: &mut App) {
 /// servers aren't running (the form is registered with them).
 fn report_problem(cx: &mut App) {
     if backend::settings_backend(cx).is_some() {
-        cx.dispatch_action(&help::ReportProblem);
+        cx.defer(|cx| cx.dispatch_action(&help::ReportProblem));
     } else {
         cx.open_url(ISSUES_URL);
     }
@@ -123,13 +123,15 @@ fn restart(cx: &mut App) {
     cx.restart();
 }
 
-fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
+fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
     let Some(handle) = cx.active_window() else {
         return;
     };
-    if handle.update(cx, |_, window, cx| f(window, cx)).is_err() {
-        tracing::debug!("the active window closed before its menu action ran");
-    }
+    cx.defer(move |cx| {
+        if handle.update(cx, |_, window, cx| f(window, cx)).is_err() {
+            tracing::debug!("the active window closed before its menu action ran");
+        }
+    });
 }
 
 /// The menu tree. The macOS-only items (Services, Hide) are left out elsewhere.
@@ -212,5 +214,71 @@ mod tests {
             names.iter().any(|name| name == "Hide Turnout"),
             cfg!(target_os = "macos")
         );
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod shortcuts {
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AppContext, TestAppContext};
+    use turnout_app::ui::{notices, rail, workspace};
+
+    use super::*;
+
+    #[gpui_kit::test]
+    fn main_window_shortcuts_reuse_the_window_and_confirm_quit(cx: &mut TestAppContext) {
+        let backend = crate::testing::init_app(cx);
+        let rail = rail::seam::fake::FakeRailBackend::new();
+        rail.group_tile.set(Some(std::time::SystemTime::now()));
+        cx.update(|cx| {
+            rail::init(rail, cx);
+            let notices = notices::seam::fake::FakeNotices::new();
+            notices.quit_on_close.set(true);
+            notices::init(notices, cx);
+            window::main::show(cx);
+        });
+        cx.run_until_parked();
+        let main = cx.windows()[0];
+        let press = |cx: &mut TestAppContext, key| {
+            cx.update_window(main, |_, window, cx| {
+                window.activate_window();
+                window.render_frame(cx);
+                window.press(key, cx);
+            })
+            .expect("the window is open");
+            cx.run_until_parked();
+        };
+        press(cx, "secondary-2");
+        assert_eq!(
+            cx.update(|cx| workspace::page(cx)),
+            workspace::Page::MapSources
+        );
+        assert_eq!(cx.windows(), vec![main]);
+        press(cx, "secondary-q");
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(notices::QUIT_ANSWERS[1]);
+        cx.run_until_parked();
+        press(cx, "secondary-w");
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(notices::QUIT_ANSWERS[1]);
+        cx.run_until_parked();
+        assert_eq!(cx.windows(), vec![main]);
+        assert_eq!(backend.stops(), 0);
+    }
+
+    #[gpui_kit::test]
+    fn tray_quit_confirms_group_activity_after_the_window_closed(cx: &mut TestAppContext) {
+        let backend = crate::testing::init_app(cx);
+        let rail = rail::seam::fake::FakeRailBackend::new();
+        rail.group_tile.set(Some(std::time::SystemTime::now()));
+        cx.update(|cx| {
+            rail::init(rail, cx);
+            lifecycle::request_quit(cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(notices::QUIT_ANSWERS[1]);
+        cx.run_until_parked();
+        assert_eq!(backend.stops(), 0);
     }
 }

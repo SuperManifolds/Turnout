@@ -16,8 +16,7 @@ use std::time::Instant;
 /// hands back a channel), because the panel awaits it on GPUI's executor.
 pub type Reply<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
 
-/// What the panel needs from the backend. Synchronous methods return the
-/// state after the change, as the overlay operations do.
+/// What the panel needs from the backend. Edits return the state after saving.
 pub trait SourcesBackend {
     /// The current map sources, with layer health and NIMBY Rails activity.
     fn snapshot(&self) -> SourcesSnapshot;
@@ -26,42 +25,37 @@ pub trait SourcesBackend {
     fn create_source(&self, name: String) -> Reply<SourcesSnapshot>;
 
     /// Stops a source's server and removes it with its layers.
-    fn delete_source(&self, source: u32) -> SourcesSnapshot;
+    fn delete_source(&self, source: u32) -> Reply<SourcesSnapshot>;
 
-    fn rename_source(&self, source: u32, name: String) -> SourcesSnapshot;
-    fn rename_layer(&self, source: u32, layer: u32, name: String) -> SourcesSnapshot;
+    fn rename_source(&self, source: u32, name: String) -> Reply<SourcesSnapshot>;
+    fn rename_layer(&self, source: u32, layer: u32, name: String) -> Reply<SourcesSnapshot>;
 
     /// Appends the layer to another source, which assigns its own layer id.
-    fn transfer_layer(
-        &self,
-        source: u32,
-        layer: u32,
-        destination: u32,
-    ) -> Result<SourcesSnapshot, String>;
+    fn transfer_layer(&self, source: u32, layer: u32, destination: u32) -> Reply<SourcesSnapshot>;
 
     /// Reconnects a file while preserving the layer and its display settings.
     fn relink_file(&self, source: u32, layer: u32, path: PathBuf) -> Reply<SourcesSnapshot>;
 
     /// Moves a source one place up or down the list.
-    fn move_source(&self, source: u32, direction: Direction) -> SourcesSnapshot;
+    fn move_source(&self, source: u32, direction: Direction) -> Reply<SourcesSnapshot>;
 
     /// Shows or hides every layer of a source.
-    fn set_source_visible(&self, source: u32, visible: bool) -> SourcesSnapshot;
+    fn set_source_visible(&self, source: u32, visible: bool) -> Reply<SourcesSnapshot>;
 
     /// Adds a layer to `source`, and only to that source.
     fn add_layer(&self, source: u32, layer: NewLayer) -> Reply<SourcesSnapshot>;
 
     /// Removes one layer from a source.
-    fn remove_layer(&self, source: u32, layer: u32) -> SourcesSnapshot;
+    fn remove_layer(&self, source: u32, layer: u32) -> Reply<SourcesSnapshot>;
 
     /// Shows or hides one layer.
-    fn set_layer_visible(&self, source: u32, layer: u32, visible: bool) -> SourcesSnapshot;
+    fn set_layer_visible(&self, source: u32, layer: u32, visible: bool) -> Reply<SourcesSnapshot>;
 
     /// Sets one layer's opacity, from 0.0 to 1.0.
-    fn set_layer_opacity(&self, source: u32, layer: u32, opacity: f32) -> SourcesSnapshot;
+    fn set_layer_opacity(&self, source: u32, layer: u32, opacity: f32) -> Reply<SourcesSnapshot>;
 
     /// Moves a layer one place up or down its source's list.
-    fn move_layer(&self, source: u32, layer: u32, direction: Direction) -> SourcesSnapshot;
+    fn move_layer(&self, source: u32, layer: u32, direction: Direction) -> Reply<SourcesSnapshot>;
 
     /// The maps a WMS, WMTS or `ArcGIS` server at `url` offers.
     fn list_service_maps(&self, kind: ServiceKind, url: String) -> Reply<Vec<ServiceMap>>;
@@ -78,6 +72,8 @@ pub struct SourcesSnapshot {
     /// Stored sources this session can't serve (an unreadable entry, or a
     /// port held by another program). The backend keeps them in the store.
     pub held_sources: Vec<HeldEntry>,
+    /// Changes that are live but have not reached disk.
+    pub save_error: Option<String>,
     /// Which Apple layers can be added (they need an access key).
     pub apple: AppleAvailability,
 }
@@ -263,52 +259,52 @@ impl SourcesBackend for NoSources {
         not_serving()
     }
 
-    fn delete_source(&self, _: u32) -> SourcesSnapshot {
-        self.snapshot()
+    fn delete_source(&self, _: u32) -> Reply<SourcesSnapshot> {
+        not_serving()
     }
 
-    fn rename_source(&self, _: u32, _: String) -> SourcesSnapshot {
-        self.snapshot()
+    fn rename_source(&self, _: u32, _: String) -> Reply<SourcesSnapshot> {
+        not_serving()
     }
 
-    fn rename_layer(&self, _: u32, _: u32, _: String) -> SourcesSnapshot {
-        self.snapshot()
+    fn rename_layer(&self, _: u32, _: u32, _: String) -> Reply<SourcesSnapshot> {
+        not_serving()
     }
 
-    fn transfer_layer(&self, _: u32, _: u32, _: u32) -> Result<SourcesSnapshot, String> {
-        Err(NOT_SERVING.to_owned())
+    fn transfer_layer(&self, _: u32, _: u32, _: u32) -> Reply<SourcesSnapshot> {
+        not_serving()
     }
 
     fn relink_file(&self, _: u32, _: u32, _: PathBuf) -> Reply<SourcesSnapshot> {
         not_serving()
     }
 
-    fn move_source(&self, _: u32, _: Direction) -> SourcesSnapshot {
-        self.snapshot()
+    fn move_source(&self, _: u32, _: Direction) -> Reply<SourcesSnapshot> {
+        not_serving()
     }
 
-    fn set_source_visible(&self, _: u32, _: bool) -> SourcesSnapshot {
-        self.snapshot()
+    fn set_source_visible(&self, _: u32, _: bool) -> Reply<SourcesSnapshot> {
+        not_serving()
     }
 
     fn add_layer(&self, _: u32, _: NewLayer) -> Reply<SourcesSnapshot> {
         not_serving()
     }
 
-    fn remove_layer(&self, _: u32, _: u32) -> SourcesSnapshot {
-        self.snapshot()
+    fn remove_layer(&self, _: u32, _: u32) -> Reply<SourcesSnapshot> {
+        not_serving()
     }
 
-    fn set_layer_visible(&self, _: u32, _: u32, _: bool) -> SourcesSnapshot {
-        self.snapshot()
+    fn set_layer_visible(&self, _: u32, _: u32, _: bool) -> Reply<SourcesSnapshot> {
+        not_serving()
     }
 
-    fn set_layer_opacity(&self, _: u32, _: u32, _: f32) -> SourcesSnapshot {
-        self.snapshot()
+    fn set_layer_opacity(&self, _: u32, _: u32, _: f32) -> Reply<SourcesSnapshot> {
+        not_serving()
     }
 
-    fn move_layer(&self, _: u32, _: u32, _: Direction) -> SourcesSnapshot {
-        self.snapshot()
+    fn move_layer(&self, _: u32, _: u32, _: Direction) -> Reply<SourcesSnapshot> {
+        not_serving()
     }
 
     fn list_service_maps(&self, _: ServiceKind, _: String) -> Reply<Vec<ServiceMap>> {

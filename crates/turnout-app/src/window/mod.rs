@@ -100,12 +100,14 @@ fn show<V: 'static>(
     match slot(kind, cx) {
         Slot::Opening => return,
         Slot::Open(handle) => {
-            if handle
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
-            {
-                return;
-            }
+            // GPUI lends the active window to the action until dispatch ends.
+            // Only on_window_closed retires a tracked handle.
+            cx.defer(move |cx| {
+                if let Err(error) = handle.update(cx, |_, window, _| window.activate_window()) {
+                    tracing::debug!("couldn't activate {kind:?}: {error}");
+                }
+            });
+            return;
         }
         Slot::Closed => {}
     }

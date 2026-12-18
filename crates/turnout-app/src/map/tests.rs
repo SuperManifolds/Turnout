@@ -506,3 +506,48 @@ fn a_failed_search_says_so(cx: &mut TestAppContext) {
         Some("Couldn't reach the place search. Check your internet connection.")
     );
 }
+
+#[gpui::test]
+fn a_full_layer_waits_for_completion_instead_of_retrying(cx: &mut TestAppContext) {
+    use super::source::{Fetched, TileError, TileRequest, TileSource};
+    use futures::future::BoxFuture;
+    struct Pending;
+    impl TileSource for Pending {
+        fn fetch(&self, _: TileRequest) -> BoxFuture<'static, Result<Fetched, TileError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+    let h = open(cx, centre_view(5.0), BaseMap::None);
+    h.cx.simulate_resize(size(px(2.0 * SIDE), px(2.0 * SIDE)));
+    h.map.update(h.cx, |map, cx| {
+        map.services.tiles = Arc::new(Pending);
+        map.set_base(keyed_base(), cx);
+    });
+    h.cx.run_until_parked();
+    h.map.update(h.cx, |map, cx| {
+        let key = *map
+            .backlog
+            .iter()
+            .find(|key| map.requests.contains_key(*key))
+            .expect("a pending request");
+        let limit = map.requests.len();
+        map.tile_finished(
+            key,
+            super::store::Outcome::Failed(TileError::Status(503)),
+            cx,
+        );
+        assert_eq!(map.requests.len(), limit);
+        assert!(map.retry_wake.is_none());
+    });
+    h.cx.executor().advance_clock(Duration::from_secs(2));
+    h.cx.run_until_parked();
+    h.map.update(h.cx, |map, cx| {
+        let key = *map
+            .backlog
+            .iter()
+            .find(|key| map.requests.contains_key(*key))
+            .expect("a pending request");
+        map.tile_finished(key, super::store::Outcome::Empty, cx);
+        assert!(map.retry_wake.is_none());
+    });
+}

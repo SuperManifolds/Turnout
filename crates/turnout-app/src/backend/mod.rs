@@ -23,6 +23,7 @@ mod report;
 mod settings;
 mod sources;
 mod updates;
+mod writes;
 
 use std::ops::Deref;
 use std::rc::Rc;
@@ -87,13 +88,17 @@ impl Backend for ShellOnly {
 /// The running `turnout_backend::Backend`, shared by every view seam. The
 /// seams are implemented on it in this module's submodules.
 #[derive(Clone)]
-pub struct Facade(Arc<turnout_backend::Backend>);
+pub struct Facade {
+    backend: Arc<turnout_backend::Backend>,
+    writes: writes::Writes,
+    running_gpu: Option<String>,
+}
 
 impl Deref for Facade {
     type Target = turnout_backend::Backend;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.backend
     }
 }
 
@@ -159,9 +164,23 @@ pub fn start() -> Started {
         tracing::error!("no app data folder, so Turnout runs without its tile servers");
         return Started { facade: None };
     };
+    let writes = match writes::Writes::start() {
+        Ok(writes) => writes,
+        Err(error) => {
+            tracing::error!("couldn't start the settings worker: {error}");
+            return Started { facade: None };
+        }
+    };
     match turnout_backend::Backend::start(&config) {
         Ok((backend, events)) => Started {
-            facade: Some((Facade(Arc::new(backend)), events)),
+            facade: Some((
+                Facade {
+                    backend: Arc::new(backend),
+                    writes,
+                    running_gpu: std::env::var(MLN_VULKAN_DEVICE_NAME).ok(),
+                },
+                events,
+            )),
         },
         Err(error) => {
             tracing::error!("the tile servers couldn't start: {error}");
@@ -252,7 +271,8 @@ pub fn status_line(cx: &App) -> String {
 }
 
 /// Stops the installed backend's servers.
-pub fn stop(cx: &App) {
+pub fn stop(cx: &mut App) {
+    turnout_app::ui::settings::flush_pending(cx);
     if let Some(backend) = cx.try_global::<AppBackend>() {
         backend.0.stop();
     }
@@ -267,6 +287,7 @@ impl Backend for Facade {
     }
 
     fn stop(&self) {
+        self.writes.flush();
         turnout_backend::Backend::stop(self);
     }
 }

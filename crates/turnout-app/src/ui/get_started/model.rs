@@ -86,7 +86,7 @@ pub fn opening(progress: Progress, existing_user: bool, banner_dismissed: bool) 
     if progress.done {
         return Opening::Nothing;
     }
-    if !existing_user {
+    if progress.step > 0 || !existing_user {
         return Opening::Guide(GetStartedStep::from_index(progress.step));
     }
     if banner_dismissed {
@@ -162,13 +162,11 @@ pub fn activity_for<'a>(rows: &'a [LinkRow], url: Option<&str>) -> Option<&'a Or
     }
 }
 
-/// Whether NIMBY Rails loaded rail overlay tiles within [`RECENT`] of `now`,
+/// Whether NIMBY Rails loaded tiles within [`RECENT`] of `now`,
 /// so quitting Turnout would take its maps away mid-game.
 #[must_use]
-pub fn nimby_recently_active(rows: &[LinkRow], now: SystemTime) -> bool {
-    rows.iter()
-        .filter_map(|row| row.activity.as_ref()?.last_tile)
-        .any(|at| now.duration_since(at).unwrap_or_default() <= RECENT)
+pub fn nimby_recently_active(last_tile: Option<SystemTime>, now: SystemTime) -> bool {
+    last_tile.is_some_and(|at| now.duration_since(at).unwrap_or_default() <= RECENT)
 }
 
 #[cfg(test)]
@@ -264,12 +262,14 @@ mod tests {
     #[test]
     fn quitting_is_questioned_only_after_recent_tiles() {
         let now = SystemTime::now();
-        let mut recent = seen(true, true, false);
-        recent.last_tile = Some(now - Duration::from_mins(3));
-        let mut old = seen(true, true, false);
-        old.last_tile = Some(now - Duration::from_mins(30));
-        assert!(nimby_recently_active(&[row("http://a", Some(recent))], now));
-        assert!(!nimby_recently_active(&[row("http://a", Some(old))], now));
-        assert!(!nimby_recently_active(&[row("http://a", None)], now));
+        assert!(nimby_recently_active(
+            Some(now - Duration::from_mins(3)),
+            now
+        ));
+        assert!(!nimby_recently_active(
+            Some(now - Duration::from_mins(30)),
+            now
+        ));
+        assert!(!nimby_recently_active(None, now));
     }
 }

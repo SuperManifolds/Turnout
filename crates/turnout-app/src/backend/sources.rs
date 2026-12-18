@@ -35,30 +35,20 @@ impl SourcesBackend for Facade {
         self.changed(self.create_group(name))
     }
 
-    fn delete_source(&self, source: u32) -> SourcesSnapshot {
-        snapshot(self, &self.remove_group(source))
+    fn delete_source(&self, source: u32) -> Reply<SourcesSnapshot> {
+        self.write_overlay(move |backend| Ok(backend.remove_group(source)))
     }
 
-    fn rename_source(&self, source: u32, name: String) -> SourcesSnapshot {
-        snapshot(self, &self.rename_group(source, name))
+    fn rename_source(&self, source: u32, name: String) -> Reply<SourcesSnapshot> {
+        self.write_overlay(move |backend| Ok(backend.rename_group(source, name)))
     }
 
-    fn rename_layer(&self, source: u32, layer: u32, name: String) -> SourcesSnapshot {
-        snapshot(
-            self,
-            &turnout_backend::Backend::rename_layer(self, source, layer, name),
-        )
+    fn rename_layer(&self, source: u32, layer: u32, name: String) -> Reply<SourcesSnapshot> {
+        self.write_overlay(move |backend| Ok(backend.rename_layer(source, layer, name)))
     }
 
-    fn transfer_layer(
-        &self,
-        source: u32,
-        layer: u32,
-        destination: u32,
-    ) -> Result<SourcesSnapshot, String> {
-        turnout_backend::Backend::move_layer(self, layer, source, destination)
-            .map(|status| snapshot(self, &status))
-            .map_err(|error| error.to_string())
+    fn transfer_layer(&self, source: u32, layer: u32, destination: u32) -> Reply<SourcesSnapshot> {
+        self.write_overlay(move |backend| backend.move_layer(layer, source, destination))
     }
 
     fn relink_file(&self, source: u32, layer: u32, path: PathBuf) -> Reply<SourcesSnapshot> {
@@ -67,12 +57,14 @@ impl SourcesBackend for Facade {
         ))
     }
 
-    fn move_source(&self, source: u32, direction: Direction) -> SourcesSnapshot {
-        snapshot(self, &self.reorder_group(source, direction_of(direction)))
+    fn move_source(&self, source: u32, direction: Direction) -> Reply<SourcesSnapshot> {
+        self.write_overlay(
+            move |backend| Ok(backend.reorder_group(source, direction_of(direction))),
+        )
     }
 
-    fn set_source_visible(&self, source: u32, visible: bool) -> SourcesSnapshot {
-        snapshot(self, &self.set_group_visible(source, visible))
+    fn set_source_visible(&self, source: u32, visible: bool) -> Reply<SourcesSnapshot> {
+        self.write_overlay(move |backend| Ok(backend.set_group_visible(source, visible)))
     }
 
     fn add_layer(&self, source: u32, layer: NewLayer) -> Reply<SourcesSnapshot> {
@@ -102,32 +94,22 @@ impl SourcesBackend for Facade {
         }
     }
 
-    fn remove_layer(&self, source: u32, layer: u32) -> SourcesSnapshot {
-        snapshot(
-            self,
-            &turnout_backend::Backend::remove_layer(self, source, layer),
-        )
+    fn remove_layer(&self, source: u32, layer: u32) -> Reply<SourcesSnapshot> {
+        self.write_overlay(move |backend| Ok(backend.remove_layer(source, layer)))
     }
 
-    fn set_layer_visible(&self, source: u32, layer: u32, visible: bool) -> SourcesSnapshot {
-        snapshot(
-            self,
-            &turnout_backend::Backend::set_layer_visible(self, source, layer, visible),
-        )
+    fn set_layer_visible(&self, source: u32, layer: u32, visible: bool) -> Reply<SourcesSnapshot> {
+        self.write_overlay(move |backend| Ok(backend.set_layer_visible(source, layer, visible)))
     }
 
-    fn set_layer_opacity(&self, source: u32, layer: u32, opacity: f32) -> SourcesSnapshot {
-        snapshot(
-            self,
-            &turnout_backend::Backend::set_layer_opacity(self, source, layer, opacity),
-        )
+    fn set_layer_opacity(&self, source: u32, layer: u32, opacity: f32) -> Reply<SourcesSnapshot> {
+        self.write_overlay(move |backend| Ok(backend.set_layer_opacity(source, layer, opacity)))
     }
 
-    fn move_layer(&self, source: u32, layer: u32, direction: Direction) -> SourcesSnapshot {
-        snapshot(
-            self,
-            &self.reorder_layer(source, layer, direction_of(direction)),
-        )
+    fn move_layer(&self, source: u32, layer: u32, direction: Direction) -> Reply<SourcesSnapshot> {
+        self.write_overlay(move |backend| {
+            Ok(backend.reorder_layer(source, layer, direction_of(direction)))
+        })
     }
 
     fn list_service_maps(&self, kind: ServiceKind, url: String) -> Reply<Vec<ServiceMap>> {
@@ -176,6 +158,17 @@ impl SourcesBackend for Facade {
 }
 
 impl Facade {
+    fn write_overlay(
+        &self,
+        change: impl FnOnce(&turnout_backend::Backend) -> CommandResult<OverlayStatus> + Send + 'static,
+    ) -> Reply<SourcesSnapshot> {
+        let facade = self.clone();
+        self.writes.enqueue(move || {
+            let status = change(&facade).map_err(|error| error.to_string())?;
+            Ok(snapshot(&facade, &status))
+        })
+    }
+
     /// The snapshot after `change`, read once it is done.
     fn changed(
         &self,
@@ -243,12 +236,22 @@ fn snapshot(facade: &Facade, status: &OverlayStatus) -> SourcesSnapshot {
         .map(|problem| HeldEntry {
             summary: format!("Port {} isn't free: {}", problem.port, problem.reason),
         })
+        .chain(held_entries("Map source", status.held_group_count))
         .collect();
     SourcesSnapshot {
         sources,
         held_sources,
+        save_error: status.save_error.clone(),
         apple: apple(&facade.settings()),
     }
+}
+
+fn held_entries(kind: &'static str, count: usize) -> impl Iterator<Item = HeldEntry> {
+    (1..=count).map(move |index| HeldEntry {
+        summary: format!(
+            "{kind} {index} of {count}: this version of Turnout can't read the saved format."
+        ),
+    })
 }
 
 fn source(group: &GroupInfo, activity: &[SourceActivity]) -> SourceInfo {
@@ -261,7 +264,7 @@ fn source(group: &GroupInfo, activity: &[SourceActivity]) -> SourceInfo {
         tilejson_url: group.tilejson_url.clone(),
         nimby: seen.map_or(NimbyActivity::NotSeen, nimby),
         layers: group.layers.iter().map(layer).collect(),
-        held_layers: Vec::new(),
+        held_layers: held_entries("Map", group.held_layer_count).collect(),
     }
 }
 
@@ -353,6 +356,21 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn a_restored_source_with_only_held_layers_is_not_empty() {
+        let group = GroupInfo {
+            id: 3,
+            name: "County maps".into(),
+            tile_url: "http://127.0.0.1:17856/{z}/{x}/{y}".into(),
+            tilejson_url: "http://127.0.0.1:17856/tilejson.json".into(),
+            layers: Vec::new(),
+            generation: 0,
+            held_layer_count: 2,
+        };
+        let source = source(&group, &[]);
+        assert_eq!(source.held_layers.len(), 2);
+    }
 
     #[test]
     fn a_network_problem_names_the_host() {

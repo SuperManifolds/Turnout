@@ -490,6 +490,7 @@ impl TileMap {
     /// tile changes the picture.
     fn fetch_backlog(&mut self, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
+        let mut next = None;
         for layer in self.visible_layers() {
             let in_flight = self
                 .requests
@@ -505,6 +506,17 @@ impl TileMap {
                 .take(room)
                 .copied()
                 .collect();
+            // A saturated layer gets another pass when a request finishes.
+            if due.len() < room {
+                next = self
+                    .backlog
+                    .iter()
+                    .filter(|key| key.layer == layer.key && key.revision == layer.revision)
+                    .filter_map(|key| self.store.retry_at(key))
+                    .filter(|at| *at > now)
+                    .chain(next)
+                    .min();
+            }
             if layer.newest_first {
                 // Send the farthest first so the centre renders first.
                 due.reverse();
@@ -513,7 +525,7 @@ impl TileMap {
                 self.request_tile(key, &layer, cx);
             }
         }
-        self.wake_for_retry(now, cx);
+        self.wake_for_retry(next, now, cx);
     }
 
     fn request_tile(&mut self, key: TileKey, layer: &Layer, cx: &mut Context<Self>) {
@@ -581,8 +593,8 @@ impl TileMap {
         }
     }
 
-    fn wake_for_retry(&mut self, now: Instant, cx: &mut Context<Self>) {
-        let Some(at) = self.store.next_retry() else {
+    fn wake_for_retry(&mut self, next: Option<Instant>, now: Instant, cx: &mut Context<Self>) {
+        let Some(at) = next else {
             self.retry_wake = None;
             return;
         };

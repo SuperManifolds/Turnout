@@ -93,7 +93,7 @@ pub struct GetStartedView {
     rail: Option<Entity<RailState>>,
     link_field: Entity<InputState>,
     scale: Entity<SliderState>,
-    launch: Entity<LaunchOptionsCard>,
+    launch: Option<Entity<LaunchOptionsCard>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -104,7 +104,13 @@ impl GetStartedView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let link = rail.as_ref().and_then(|rail| shown_link(rail.read(cx)));
+        state.update(cx, |state, cx| state.set_visible(true, cx));
+        cx.on_release(|this, cx| {
+            this.state
+                .update(cx, |state, cx| state.set_visible(false, cx));
+        })
+        .detach();
+        let link = rail.as_ref().and_then(|rail| rail.read(cx).next_link());
         let link_field = cx.new(|cx| {
             InputState::new(window, cx).default_value(link.map_or_else(String::new, |(_, url)| url))
         });
@@ -118,8 +124,6 @@ impl GetStartedView {
                 .step(NIMBY_SCALE_STEP)
                 .default_value(scale_value)
         });
-        let setup = state.read(cx).backend().launch_setup();
-        let launch = cx.new(|_| LaunchOptionsCard::new(setup));
         let mut subscriptions = vec![
             cx.observe(&state, |_, _, cx| cx.notify()),
             cx.subscribe_in(&scale, window, Self::on_scale_changed),
@@ -134,21 +138,19 @@ impl GetStartedView {
             rail,
             link_field,
             scale,
-            launch,
+            launch: None,
             _subscriptions: subscriptions,
         }
     }
 
-    /// Keeps the link field on the link a copy gives now, or the one copied.
+    /// Keeps the link field on the link a copy gives now.
     fn follow_rail(
         &mut self,
         rail: &Entity<RailState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((_, url)) = shown_link(rail.read(cx)) else {
-            return;
-        };
+        let url = rail.read(cx).next_link().unwrap_or_default().1;
         if self.link_field.read(cx).value() != url.as_str() {
             self.link_field
                 .update(cx, |field, cx| field.set_value(url, window, cx));
@@ -219,7 +221,7 @@ impl GetStartedView {
             .test_support()
     }
 
-    fn steps(&self, current: GetStartedStep, cx: &mut Context<Self>) -> Div {
+    fn steps(&mut self, current: GetStartedStep, cx: &mut Context<Self>) -> Div {
         let rows: Vec<AnyElement> = GetStartedStep::numbered()
             .map(|step| self.step_row(step, current, cx))
             .collect();
@@ -227,7 +229,7 @@ impl GetStartedView {
     }
 
     fn step_row(
-        &self,
+        &mut self,
         step: GetStartedStep,
         current: GetStartedStep,
         cx: &mut Context<Self>,
@@ -323,7 +325,9 @@ impl GetStartedView {
                 .to_owned(),
             ),
             GetStartedStep::KeepRunning => Some(
-                if self.os(cx) == LaunchOs::MacOs {
+                if !crate::ui::notices::keep_running(cx) {
+                    copy::KEEP_DONE_QUIT
+                } else if self.os(cx) == LaunchOs::MacOs {
                     copy::KEEP_DONE_MAC
                 } else {
                     copy::KEEP_DONE
@@ -335,10 +339,10 @@ impl GetStartedView {
     }
 
     fn os(&self, cx: &App) -> LaunchOs {
-        self.state.read(cx).backend().launch_setup().os
+        self.state.read(cx).backend().os()
     }
 
-    fn body(&self, step: GetStartedStep, cx: &mut Context<Self>) -> AnyElement {
+    fn body(&mut self, step: GetStartedStep, cx: &mut Context<Self>) -> AnyElement {
         match step {
             GetStartedStep::Welcome => self.welcome().into_any_element(),
             GetStartedStep::PickView => self.pick_view(cx).into_any_element(),
@@ -401,9 +405,11 @@ impl GetStartedView {
             return body.child(self.next_button(copy::NEXT_LABEL));
         };
         let state = rail.read(cx);
-        let name = shown_link(state).map_or_else(String::new, |(name, _)| name);
+        let (name, url) = state.next_link().unwrap_or_default();
         let unavailable = state.unavailable().map(str::to_owned);
-        let copied = state.copied().is_some();
+        let copied = state
+            .copied()
+            .is_some_and(|link| rail_model::link_url(&link.query) == url);
         let error = state.error().map(str::to_owned);
         let copy_button = Button::new(COPY_ID)
             .primary()
@@ -488,23 +494,33 @@ impl GetStartedView {
             .child(self.next_button(next_label))
     }
 
-    fn keep_running(&self, cx: &mut Context<Self>) -> Div {
+    fn keep_running(&mut self, cx: &mut Context<Self>) -> Div {
         let os = self.os(cx);
         let tray_shown = self.state.read(cx).backend().tray_shown();
-        let tray = if os == LaunchOs::MacOs {
+        let keeps_running = crate::ui::notices::keep_running(cx);
+        let tray = if !keeps_running {
+            copy::KEEP_QUIT
+        } else if os == LaunchOs::MacOs {
             copy::KEEP_MENU_BAR
         } else {
             copy::KEEP_TRAY
         };
-        let no_tray =
-            (os == LaunchOs::Linux && !tray_shown).then(|| paragraph(NO_TRAY_ID, copy::NO_TRAY));
+        let no_tray = (keeps_running && os == LaunchOs::Linux && !tray_shown)
+            .then(|| paragraph(NO_TRAY_ID, copy::NO_TRAY));
         let launch = if os == LaunchOs::MacOs {
             paragraph(format!("{LAUNCH_ID}-mac"), copy::LAUNCH_MAC).into_any_element()
         } else {
             v_flex()
                 .gap(px(ROW_GAP))
                 .child(paragraph(format!("{LAUNCH_ID}-intro"), copy::LAUNCH_INTRO))
-                .child(self.launch.clone())
+                .child(
+                    self.launch
+                        .get_or_insert_with(|| {
+                            let setup = self.state.read(cx).backend().launch_setup();
+                            cx.new(|cx| LaunchOptionsCard::load(setup, cx))
+                        })
+                        .clone(),
+                )
                 .into_any_element()
         };
         let theme = cx.theme();
@@ -667,6 +683,10 @@ pub fn finish_card(state: &Entity<GetStartedState>, cx: &App) -> Option<AnyEleme
         card(FINISH_CARD_ID, cx)
             .child(label(copy::FINISH_CARD_TITLE))
             .child(muted(line, cx))
+            .children(
+                read.error()
+                    .map(|error| problem(ERROR_ID, copy::SAVE_FAILED, error)),
+            )
             .child(
                 h_flex()
                     .gap(px(ROW_GAP))
@@ -713,8 +733,7 @@ fn link_check(rail: &RailState, waited: bool) -> LinkCheck {
     model::link_check(model::activity_for(&rows, url.as_deref()), waited)
 }
 
-/// The name and URL step 2 shows: the link copied in this run, or the one a
-/// copy would give now.
+/// Step 3 follows the actual copy, even when the options have changed.
 fn shown_link(rail: &RailState) -> Option<(String, String)> {
     match rail.copied() {
         Some(link) => Some((link.name.clone(), rail_model::link_url(&link.query))),

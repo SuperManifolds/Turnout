@@ -57,6 +57,7 @@ fn two_sources() -> SourcesSnapshot {
             source(2, "Aerial photos", Vec::new()),
         ],
         held_sources: Vec::new(),
+        save_error: None,
         apple: AppleAvailability::default(),
     }
 }
@@ -391,4 +392,54 @@ fn without_servers_changes_fail_with_a_reason(cx: &mut TestAppContext) {
         assert!(window.find("sources-error").visible());
     })
     .expect("the window is open");
+}
+
+#[gpui_kit::test]
+async fn a_pending_add_blocks_resubmission_and_back(cx: &mut TestAppContext) {
+    let mut fake = FakeSources::new(two_sources()).with_cities(vec![CartoMetroCity {
+        name: "Paris".into(),
+        tile_url: CARTOMETRO_PARIS.into(),
+    }]);
+    fake.delay_add = true;
+    let (window, _, fake) = open(cx, fake);
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
+    };
+    click(cx, "add-map-2");
+    wait_for_dialog(cx, window).await;
+    click(cx, "choice-cartometro");
+    click(cx, "city-0");
+    click(cx, "city-0");
+    assert_eq!(adds(&fake).len(), 1);
+    click(cx, "add-back");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("city-0").is_some());
+    })
+    .expect("the window is open");
+}
+
+#[gpui_kit::test]
+async fn delete_warns_about_unreadable_maps(cx: &mut TestAppContext) {
+    let mut snapshot = two_sources();
+    snapshot.sources[1].held_layers.push(HeldEntry {
+        summary: "Unrecognized saved map".into(),
+    });
+    let (window, _, _) = open(cx, FakeSources::new(snapshot));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("delete-source-2", cx);
+    })
+    .expect("open");
+    wait_for_dialog(cx, window).await;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("delete-held-warning").is_some());
+    })
+    .expect("open");
 }

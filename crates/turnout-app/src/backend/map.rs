@@ -61,9 +61,9 @@ impl ViewStore for Facade {
             lat: view.lat,
             zoom: view.zoom,
         };
-        if let Err(error) = self.set_map_view(view) {
-            tracing::warn!("couldn't save the map view: {error}");
-        }
+        let backend = self.backend.clone();
+        self.writes
+            .camera(move || backend.set_map_view(view).map_err(|e| e.to_string()));
     }
 }
 

@@ -44,6 +44,10 @@ pub trait NoticesBackend {
 
     fn keep_running(&self) -> bool;
 
+    fn camera_error(&self) -> Option<String> {
+        None
+    }
+
     /// Whether the "still running in the tray" notice was shown.
     fn tray_notice_shown(&self) -> bool;
 

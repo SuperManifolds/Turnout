@@ -36,6 +36,13 @@ impl RailBackend for Facade {
             .collect()
     }
 
+    fn last_tile(&self) -> Option<std::time::SystemTime> {
+        self.nimby_activity()
+            .iter()
+            .filter_map(|seen| seen.last_tile)
+            .max()
+    }
+
     fn orm_activity(&self) -> Vec<OrmActivity> {
         self.nimby_activity()
             .into_iter()

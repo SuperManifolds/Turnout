@@ -28,9 +28,15 @@ pub trait SettingsBackend {
     /// The saved settings.
     fn settings(&self) -> AppSettings;
 
-    /// Saves `settings` and applies them to the running servers. The error says
-    /// why the store couldn't be written.
-    fn save_settings(&self, settings: &AppSettings) -> Result<(), String>;
+    /// Queue the edits immediately. Dropping the reply does not cancel a save.
+    fn save_settings(
+        &self,
+        before: &AppSettings,
+        settings: &AppSettings,
+    ) -> BoxFuture<Result<(), String>>;
+
+    /// Renderer selection at startup, independent of later preferences.
+    fn running_gpu(&self) -> Option<String>;
 
     /// Checks that `url` serves `OpenRailwayMap` tiles. The error says, in a
     /// sentence for the page, why it doesn't.
@@ -43,7 +49,7 @@ pub trait SettingsBackend {
     fn refresh_apple_key(&self) -> BoxFuture<Result<(), String>>;
 
     /// The Steam launch options for this install.
-    fn launch_setup(&self) -> LaunchSetup;
+    fn launch_setup(&self) -> BoxFuture<LaunchSetup>;
 }
 
 /// A backend with fixed answers, for tests and the example window.
@@ -64,6 +70,7 @@ pub mod fake {
     pub struct FakeSettings {
         saved: RefCell<Vec<AppSettings>>,
         current: RefCell<AppSettings>,
+        running_gpu: Option<String>,
         adapters: Vec<GpuAdapter>,
         launch: LaunchSetup,
     }
@@ -76,6 +83,7 @@ pub mod fake {
         pub fn new(settings: AppSettings) -> Self {
             Self {
                 saved: RefCell::default(),
+                running_gpu: settings.gpu_adapter.clone(),
                 current: RefCell::new(settings),
                 adapters: sample_adapters(),
                 launch: LaunchSetup {
@@ -113,10 +121,18 @@ pub mod fake {
             self.current.borrow().clone()
         }
 
-        fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
-            self.saved.borrow_mut().push(settings.clone());
-            *self.current.borrow_mut() = settings.clone();
-            Ok(())
+        fn save_settings(
+            &self,
+            before: &AppSettings,
+            settings: &AppSettings,
+        ) -> BoxFuture<Result<(), String>> {
+            self.current.borrow_mut().merge_edits(before, settings);
+            self.saved.borrow_mut().push(self.settings_for_reopen());
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn running_gpu(&self) -> Option<String> {
+            self.running_gpu.clone()
         }
 
         fn check_orm_base(&self, url: &str) -> BoxFuture<Result<(), String>> {
@@ -141,8 +157,8 @@ pub mod fake {
             Box::pin(async { Ok(()) })
         }
 
-        fn launch_setup(&self) -> LaunchSetup {
-            self.launch.clone()
+        fn launch_setup(&self) -> BoxFuture<LaunchSetup> {
+            Box::pin(std::future::ready(self.launch.clone()))
         }
     }
 

@@ -12,6 +12,7 @@ pub const QUIT_MODE: QuitMode = QuitMode::Explicit;
 #[derive(Default)]
 struct Lifecycle {
     quitting: bool,
+    confirm_on_open: bool,
     crash_reporting: Option<CrashReporting>,
 }
 
@@ -20,11 +21,12 @@ impl Global for Lifecycle {}
 /// Sets the quit mode and the quit handler. The handler stops the servers and
 /// flushes crash reports, because on macOS `cx.quit()` ends the process from
 /// inside `Application::run` and nothing after `run` executes. GPUI gives quit
-/// handlers 200 ms, so settings are saved when they change, never here.
+/// handlers 200 ms. Only pending edits need flushing here.
 pub fn init(crash_reporting: Option<CrashReporting>, cx: &mut App) {
     cx.set_quit_mode(QUIT_MODE);
     cx.set_global(Lifecycle {
         quitting: false,
+        confirm_on_open: false,
         crash_reporting,
     });
     cx.on_app_quit(|cx| {
@@ -46,15 +48,31 @@ pub fn is_quitting(cx: &App) -> bool {
 /// in the main window, it first asks whether to quit while NIMBY Rails is
 /// using Turnout's tiles.
 pub fn request_quit(cx: &mut App) {
+    cx.defer(confirm_quit);
+}
+
+/// A tray quit may need a window to present the confirmation.
+pub fn main_opened(success: bool, cx: &mut App) {
+    if std::mem::take(&mut cx.global_mut::<Lifecycle>().confirm_on_open) && success {
+        request_quit(cx);
+    }
+}
+
+fn confirm_quit(cx: &mut App) {
     let Some(main) = crate::window::main::open_handle(cx) else {
-        quit(cx);
+        if crate::ui::notices::active_game(cx) {
+            cx.global_mut::<Lifecycle>().confirm_on_open = true;
+            crate::window::main::show(cx);
+        } else {
+            quit(cx);
+        }
         return;
     };
     let answer = main.update(cx, |_, window, cx| {
         crate::ui::notices::confirm_quit(window, cx)
     });
     let Ok(answer) = answer else {
-        quit(cx);
+        tracing::warn!("could not ask the main window to confirm quit");
         return;
     };
     cx.spawn(async move |cx: &mut gpui_kit::AsyncApp| {

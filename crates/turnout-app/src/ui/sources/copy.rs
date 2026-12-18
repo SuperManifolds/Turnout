@@ -36,6 +36,8 @@ pub const REPORT_PROBLEM: &str = "Report a problem";
 pub const DETAILS: &str = "Details";
 pub const HIDE_DETAILS: &str = "Hide details";
 
+pub const DELETE_HELD: &str =
+    "Deleting this source also permanently deletes the saved maps Turnout couldn't load.";
 pub const DELETE_CONFIRM: &str = "Delete source";
 pub const DELETE_BODY: &str = "Its maps are removed and its link stops working. Remove the source in NIMBY Rails too (Map options > Sources, select it, Delete). Otherwise a map source you make later may show up there instead.";
 

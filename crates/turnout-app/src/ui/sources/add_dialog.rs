@@ -6,7 +6,9 @@ use std::rc::Rc;
 use gpui_kit::base::ObservedElement;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, ClickEvent, Context, Div, Entity, PathPromptOptions, Role, SharedString, Stateful,
@@ -111,13 +113,16 @@ impl AddMapDialog {
     }
 
     fn choose(&mut self, choice: AddChoice, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.error = None;
         if let Some(layer) = choice.ready_layer() {
             self.add(layer, window, cx);
             return;
         }
         match choice {
-            AddChoice::File => Self::pick_file(window, cx),
+            AddChoice::File => self.pick_file(window, cx),
             AddChoice::CartoMetro => self.load_cities(window, cx),
             _ => self.ask_for_link(choice, window, cx),
         }
@@ -139,6 +144,9 @@ impl AddMapDialog {
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         self.step = Step::Choose;
         self.error = None;
         cx.notify();
@@ -146,6 +154,9 @@ impl AddMapDialog {
 
     /// Adds a tile link, or asks a map server what maps it has.
     fn submit_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Step::Link(choice) = self.step else {
             return;
         };
@@ -196,13 +207,17 @@ impl AddMapDialog {
     }
 
     /// Opens the system file picker, then checks what was picked before adding it.
-    fn pick_file(window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_busy(cx);
         let picked = pick_map_file(copy::PICK_FILE_PROMPT, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = picked.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(Some(layer)) => this.add(layer, window, cx),
-                Ok(None) => {}
+                Ok(Some(layer)) => {
+                    this.busy = false;
+                    this.add(layer, window, cx);
+                }
+                Ok(None) => this.show_step(Step::Choose, cx),
                 Err(message) => this.show_error(message, cx),
             });
         })
@@ -211,6 +226,9 @@ impl AddMapDialog {
 
     /// Adds `layer` to the target source and closes the dialog when it's in.
     fn add(&mut self, layer: NewLayer, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let reply = self.backend.add_layer(self.target, layer);
         let panel = self.panel.clone();
         self.set_busy(cx);
@@ -265,6 +283,7 @@ impl Render for AddMapDialog {
                 el.child(
                     div().flex().child(
                         Button::new("add-back")
+                            .disabled(self.busy)
                             .ghost()
                             .xsmall()
                             .icon(IconName::ChevronLeft)
@@ -363,6 +382,7 @@ impl AddMapDialog {
                     )
                     .child(
                         Button::new("link-submit")
+                            .disabled(self.busy)
                             .primary()
                             .small()
                             .label(submit)

@@ -502,3 +502,79 @@ fn a_copy_is_refused_while_the_overlay_cannot_draw(cx: &mut TestAppContext) {
     assert_eq!(rail.orm_links(), Vec::new());
     assert!(!present(cx, window, COPIED_ID));
 }
+
+#[gpui_kit::test]
+fn unfinished_progress_wins_over_saved_orm_options(cx: &mut TestAppContext) {
+    let guide = FakeGetStarted::existing_user();
+    guide.set_progress(Progress {
+        done: false,
+        step: 2,
+    });
+    let window = open(cx, guide, FakeRailBackend::new());
+    assert!(present(cx, window, COPY_ID));
+}
+
+#[gpui_kit::test]
+fn changing_presets_updates_the_link_before_copying(cx: &mut TestAppContext) {
+    let rail = FakeRailBackend::new();
+    let window = open(cx, FakeGetStarted::first_run(), Rc::clone(&rail));
+    at_step_three(cx, window, &rail);
+    click(cx, window, indexed_id(STEP_ID, 1));
+    click(cx, window, indexed_id(PRESET_ID, 2));
+    click(cx, window, NEXT_ID);
+    assert_eq!(label(cx, window, NAME_ID).as_deref(), Some("ORM Signals"));
+    assert!(!present(cx, window, COPIED_ID));
+    let displayed = read(cx, window, |w| w.find(LINK_ID).value().map(str::to_owned));
+    click(cx, window, COPY_ID);
+    assert_eq!(displayed, cx.read_from_clipboard().and_then(|i| i.text()));
+}
+
+#[gpui_kit::test]
+fn failed_completion_leaves_both_finish_controls_retryable(cx: &mut TestAppContext) {
+    let guide = FakeGetStarted::first_run();
+    guide.set_progress(Progress {
+        done: false,
+        step: 5,
+    });
+    let window = open(cx, guide.clone(), FakeRailBackend::new());
+    guide.fail_save.set(true);
+    click(cx, window, ACKNOWLEDGE_ID);
+    click(cx, window, FINISH_ID);
+    assert!(present(cx, window, FINISH_ID));
+    assert!(cx.update(|cx| has_tab(cx)));
+    click(cx, window, SKIP_ID);
+    click(cx, window, CARD_DISMISS_ID);
+    assert!(present(cx, window, CARD_DISMISS_ID));
+    assert!(cx.update(|cx| has_tab(cx)));
+    guide.fail_save.set(false);
+    click(cx, window, CARD_DISMISS_ID);
+    assert!(!cx.update(|cx| has_tab(cx)));
+}
+
+#[gpui_kit::test]
+fn guide_redraws_do_not_probe_steam(cx: &mut TestAppContext) {
+    let guide = FakeGetStarted::first_run();
+    guide.set_progress(Progress {
+        done: false,
+        step: 4,
+    });
+    let window = open(cx, guide.clone(), FakeRailBackend::new());
+    assert!(present(cx, window, TRAY_ID));
+    click(cx, window, NEXT_ID);
+    assert_eq!(guide.probes.get(), 1);
+}
+
+#[gpui_kit::test]
+fn guide_describes_quit_on_close(cx: &mut TestAppContext) {
+    let guide = FakeGetStarted::first_run();
+    guide.set_progress(Progress {
+        done: false,
+        step: 3,
+    });
+    let window = open(cx, guide, FakeRailBackend::new());
+    let notices = FakeNotices::new();
+    notices.quit_on_close.set(true);
+    cx.update(|cx| notices::init(notices, cx));
+    click(cx, window, NEXT_ID);
+    assert!(label(cx, window, TRAY_ID).is_some_and(|text| text.contains("quit")));
+}

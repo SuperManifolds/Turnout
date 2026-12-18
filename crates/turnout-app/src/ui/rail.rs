@@ -26,7 +26,6 @@ mod state;
 mod tests;
 
 use std::rc::Rc;
-use std::time::SystemTime;
 
 use gpui_kit::component::h_flex;
 use gpui_kit::{
@@ -77,7 +76,7 @@ pub fn refresh(cx: &mut App) {
 }
 
 /// The title bar's word on NIMBY Rails: a status dot and what the game did
-/// lately with the rail overlay's links. Empty before [`init`].
+/// lately with any source. Empty before [`init`].
 #[derive(IntoElement)]
 pub struct NimbyChip;
 
@@ -86,7 +85,7 @@ impl RenderOnce for NimbyChip {
         let Some(state) = state(cx) else {
             return gpui_kit::Empty.into_any_element();
         };
-        let summary = model::nimby_summary(&state.read(cx).rows(), SystemTime::now());
+        let summary = state.read(cx).summary.clone();
         h_flex()
             .id(NIMBY_CHIP_ID)
             .role(Role::Status)

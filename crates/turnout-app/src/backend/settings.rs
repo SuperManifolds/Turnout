@@ -21,20 +21,33 @@ impl SettingsBackend for Facade {
         app_settings(&turnout_backend::Backend::settings(self))
     }
 
-    fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
-        let mut stored = turnout_backend::Backend::settings(self);
-        apply(settings, &mut stored);
-        self.set_settings(&stored).map_err(|e| e.to_string())?;
-        if !settings.apple.auto_refresh
-            && let Some(key) = settings.apple.access_key.as_deref()
-        {
-            self.update_apple_urls(
-                key,
-                settings.apple.map_version.as_deref(),
-                settings.apple.satellite_version.as_deref(),
-            );
-        }
-        Ok(())
+    fn running_gpu(&self) -> Option<String> {
+        self.running_gpu.clone()
+    }
+
+    fn save_settings(
+        &self,
+        before: &AppSettings,
+        settings: &AppSettings,
+    ) -> BoxFuture<Result<(), String>> {
+        let backend = self.backend.clone();
+        let (before, after) = (before.clone(), settings.clone());
+        self.writes.enqueue(move || {
+            let mut stored = backend.settings();
+            apply(&before, &after, &mut stored);
+            backend.set_settings(&stored).map_err(|e| e.to_string())?;
+            if before.apple != after.apple
+                && !after.apple.auto_refresh
+                && let Some(key) = stored.apple_access_key.as_deref()
+            {
+                backend.update_apple_urls(
+                    key,
+                    stored.apple_map_version.as_deref(),
+                    stored.apple_sat_version.as_deref(),
+                );
+            }
+            Ok(())
+        })
     }
 
     fn check_orm_base(&self, url: &str) -> BoxFuture<Result<(), String>> {
@@ -59,8 +72,24 @@ impl SettingsBackend for Facade {
         Box::pin(async move { refresh.await.map_err(|e| e.to_string()) })
     }
 
-    fn launch_setup(&self) -> LaunchSetup {
-        launch(turnout_backend::Backend::launch_setup(self))
+    fn launch_setup(&self) -> BoxFuture<LaunchSetup> {
+        static SETUP: std::sync::OnceLock<LaunchSetup> = std::sync::OnceLock::new();
+        let facade = self.clone();
+        let probe = self.handle().spawn_blocking(move || {
+            SETUP
+                .get_or_init(|| launch(turnout_backend::Backend::launch_setup(&facade)))
+                .clone()
+        });
+        Box::pin(async move {
+            probe.await.unwrap_or_else(|error| {
+                tracing::warn!("couldn't load Steam launch options: {error}");
+                LaunchSetup {
+                    os: platform(std::env::consts::OS),
+                    launch_options: None,
+                    nimby_detected: false,
+                }
+            })
+        })
     }
 }
 
@@ -82,7 +111,9 @@ fn app_settings(settings: &Settings) -> AppSettings {
 }
 
 /// Writes the pages' fields into `stored`, leaving every other field alone.
-fn apply(settings: &AppSettings, stored: &mut Settings) {
+fn apply(before: &AppSettings, after: &AppSettings, stored: &mut Settings) {
+    let mut settings = app_settings(stored);
+    settings.merge_edits(before, after);
     stored.on_close = if settings.keep_running {
         CloseAction::KeepRunning
     } else {
@@ -113,14 +144,17 @@ fn adapter(gpu: GpuInfo) -> GpuAdapter {
     }
 }
 
-fn launch(setup: NimbyLaunchSetup) -> LaunchSetup {
-    let os = match setup.os {
+pub(super) fn platform(os: &str) -> LaunchOs {
+    match os {
         OS_WINDOWS => LaunchOs::Windows,
         OS_LINUX => LaunchOs::Linux,
         _ => LaunchOs::MacOs,
-    };
+    }
+}
+
+fn launch(setup: NimbyLaunchSetup) -> LaunchSetup {
     LaunchSetup {
-        os,
+        os: platform(setup.os),
         launch_options: setup.launch_options,
         nimby_detected: setup.nimby_detected,
     }
@@ -142,7 +176,7 @@ mod tests {
         page.map_theme = MapTheme::Dark;
         page.orm_base_url = Some("https://orm.example.net".to_owned());
         page.crash_reporting = false;
-        apply(&page, &mut stored);
+        apply(&app_settings(&stored), &page, &mut stored);
         assert_eq!(stored.on_close, CloseAction::Quit);
         assert!(stored.network.apple_auto_refresh);
         assert_eq!(stored.apple_map_version.as_deref(), Some("10518"));
@@ -159,4 +193,23 @@ mod tests {
         assert_eq!(stored.orm_controls, "toolbar");
         assert_eq!(app_settings(&stored), page);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_later_theme_edit_preserves_the_guides_opt_out_on_disk() {
+    let dir = tempfile::tempdir().expect("settings directory");
+    let path = dir.path().join("settings.json");
+    let store = turnout_settings::Store::open(&path);
+    let mut stored = turnout_settings::load(&store);
+    let mut page = app_settings(&stored);
+    stored.network.crash_reporting = false;
+    turnout_settings::apply_preferences(&store, &stored).expect("guide saves");
+    let before = page.clone();
+    page.map_theme = MapTheme::Dark;
+    apply(&before, &page, &mut stored);
+    turnout_settings::apply_preferences(&store, &stored).expect("settings saves");
+    let reopened = turnout_settings::load(&turnout_settings::Store::open(path));
+    assert_eq!(reopened.map_theme, "dark");
+    assert!(!reopened.network.crash_reporting);
 }

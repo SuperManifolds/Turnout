@@ -44,6 +44,7 @@ pub struct FakeSources {
     calls: RefCell<Vec<Call>>,
     service_maps: Vec<ServiceMap>,
     cities: Vec<CartoMetroCity>,
+    pub delay_add: bool,
 }
 
 impl FakeSources {
@@ -160,45 +161,43 @@ impl SourcesBackend for FakeSources {
         }))
     }
 
-    fn delete_source(&self, source: u32) -> SourcesSnapshot {
+    fn delete_source(&self, source: u32) -> Reply<SourcesSnapshot> {
         self.record(Call::DeleteSource(source));
-        self.change(|snapshot| snapshot.sources.retain(|s| s.id != source))
+        reply(self.change(|snapshot| snapshot.sources.retain(|s| s.id != source)))
     }
 
-    fn rename_source(&self, source: u32, name: String) -> SourcesSnapshot {
+    fn rename_source(&self, source: u32, name: String) -> Reply<SourcesSnapshot> {
         self.record(Call::RenameSource(source, name.clone()));
-        self.change_source(source, |s| s.name = name)
+        reply(self.change_source(source, |s| s.name = name))
     }
 
-    fn rename_layer(&self, source: u32, layer: u32, name: String) -> SourcesSnapshot {
+    fn rename_layer(&self, source: u32, layer: u32, name: String) -> Reply<SourcesSnapshot> {
         self.record(Call::RenameLayer(source, layer, name.clone()));
-        self.change_layer(source, layer, |l| l.name = name)
+        reply(self.change_layer(source, layer, |l| l.name = name))
     }
 
-    fn transfer_layer(
-        &self,
-        source: u32,
-        layer: u32,
-        destination: u32,
-    ) -> Result<SourcesSnapshot, String> {
+    fn transfer_layer(&self, source: u32, layer: u32, destination: u32) -> Reply<SourcesSnapshot> {
         self.record(Call::TransferLayer(source, layer, destination));
         let mut snapshot = self.snapshot.borrow_mut();
-        let mut moved = snapshot
-            .source(source)
-            .and_then(|s| s.layers.iter().find(|l| l.id == layer))
-            .cloned()
-            .ok_or("Map not found")?;
-        let dest = snapshot
-            .sources
-            .iter_mut()
-            .find(|s| s.id == destination)
-            .ok_or("Destination not found")?;
-        moved.id = dest.layers.iter().map(|l| l.id + 1).max().unwrap_or(0);
-        dest.layers.push(moved);
-        if let Some(from) = snapshot.sources.iter_mut().find(|s| s.id == source) {
-            from.layers.retain(|l| l.id != layer);
-        }
-        Ok(snapshot.clone())
+        let result = (|| {
+            let mut moved = snapshot
+                .source(source)
+                .and_then(|s| s.layers.iter().find(|l| l.id == layer))
+                .cloned()
+                .ok_or("Map not found")?;
+            let dest = snapshot
+                .sources
+                .iter_mut()
+                .find(|s| s.id == destination)
+                .ok_or("Destination not found")?;
+            moved.id = dest.layers.iter().map(|l| l.id + 1).max().unwrap_or(0);
+            dest.layers.push(moved);
+            if let Some(from) = snapshot.sources.iter_mut().find(|s| s.id == source) {
+                from.layers.retain(|l| l.id != layer);
+            }
+            Ok(snapshot.clone())
+        })();
+        Box::pin(ready(result))
     }
 
     fn relink_file(&self, source: u32, layer: u32, path: PathBuf) -> Reply<SourcesSnapshot> {
@@ -206,24 +205,27 @@ impl SourcesBackend for FakeSources {
         reply(self.change_layer(source, layer, |l| l.problem = None))
     }
 
-    fn move_source(&self, source: u32, direction: Direction) -> SourcesSnapshot {
+    fn move_source(&self, source: u32, direction: Direction) -> Reply<SourcesSnapshot> {
         self.record(Call::MoveSource(source, direction));
-        self.change(|snapshot| {
+        reply(self.change(|snapshot| {
             if let Some(index) = snapshot.sources.iter().position(|s| s.id == source) {
                 step(&mut snapshot.sources, index, direction);
             }
-        })
+        }))
     }
 
-    fn set_source_visible(&self, source: u32, visible: bool) -> SourcesSnapshot {
+    fn set_source_visible(&self, source: u32, visible: bool) -> Reply<SourcesSnapshot> {
         self.record(Call::SetSourceVisible(source, visible));
-        self.change_source(source, |s| {
+        reply(self.change_source(source, |s| {
             s.layers.iter_mut().for_each(|l| l.visible = visible);
-        })
+        }))
     }
 
     fn add_layer(&self, source: u32, layer: NewLayer) -> Reply<SourcesSnapshot> {
         self.record(Call::AddLayer(source, layer.clone()));
+        if self.delay_add {
+            return Box::pin(std::future::pending());
+        }
         let (name, kind) = describe(&layer);
         reply(self.change_source(source, |s| {
             let id = s.layers.iter().map(|l| l.id + 1).max().unwrap_or(0);
@@ -239,28 +241,28 @@ impl SourcesBackend for FakeSources {
         }))
     }
 
-    fn remove_layer(&self, source: u32, layer: u32) -> SourcesSnapshot {
+    fn remove_layer(&self, source: u32, layer: u32) -> Reply<SourcesSnapshot> {
         self.record(Call::RemoveLayer(source, layer));
-        self.change_source(source, |s| s.layers.retain(|l| l.id != layer))
+        reply(self.change_source(source, |s| s.layers.retain(|l| l.id != layer)))
     }
 
-    fn set_layer_visible(&self, source: u32, layer: u32, visible: bool) -> SourcesSnapshot {
+    fn set_layer_visible(&self, source: u32, layer: u32, visible: bool) -> Reply<SourcesSnapshot> {
         self.record(Call::SetLayerVisible(source, layer, visible));
-        self.change_layer(source, layer, |l| l.visible = visible)
+        reply(self.change_layer(source, layer, |l| l.visible = visible))
     }
 
-    fn set_layer_opacity(&self, source: u32, layer: u32, opacity: f32) -> SourcesSnapshot {
+    fn set_layer_opacity(&self, source: u32, layer: u32, opacity: f32) -> Reply<SourcesSnapshot> {
         self.record(Call::SetLayerOpacity(source, layer, opacity));
-        self.change_layer(source, layer, |l| l.opacity = opacity)
+        reply(self.change_layer(source, layer, |l| l.opacity = opacity))
     }
 
-    fn move_layer(&self, source: u32, layer: u32, direction: Direction) -> SourcesSnapshot {
+    fn move_layer(&self, source: u32, layer: u32, direction: Direction) -> Reply<SourcesSnapshot> {
         self.record(Call::MoveLayer(source, layer, direction));
-        self.change_source(source, |s| {
+        reply(self.change_source(source, |s| {
             if let Some(index) = s.layers.iter().position(|l| l.id == layer) {
                 step(&mut s.layers, index, direction);
             }
-        })
+        }))
     }
 
     fn list_service_maps(&self, kind: ServiceKind, url: String) -> Reply<Vec<ServiceMap>> {
@@ -401,6 +403,7 @@ pub fn demo() -> FakeSources {
     FakeSources::new(SourcesSnapshot {
         sources: vec![tracing, county, aerial, empty],
         held_sources: Vec::new(),
+        save_error: None,
         apple: AppleAvailability {
             map: true,
             satellite: false,

@@ -98,6 +98,7 @@ pub struct NoticesState {
     backend: Rc<dyn NoticesBackend>,
     ports: Vec<PortProblem>,
     warnings: OrmWarnings,
+    camera_error: Option<String>,
     _refresh: Task<()>,
 }
 
@@ -114,6 +115,7 @@ impl NoticesState {
         Self {
             ports: backend.port_problems(),
             warnings: backend.orm_warnings(),
+            camera_error: backend.camera_error(),
             backend,
             _refresh: refresh,
         }
@@ -124,11 +126,13 @@ impl NoticesState {
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let ports = self.backend.port_problems();
         let warnings = self.backend.orm_warnings();
-        if ports == self.ports && warnings == self.warnings {
+        let camera_error = self.backend.camera_error();
+        if ports == self.ports && warnings == self.warnings && camera_error == self.camera_error {
             return;
         }
         self.ports = ports;
         self.warnings = warnings;
+        self.camera_error = camera_error;
         cx.notify();
     }
 }
@@ -145,6 +149,11 @@ pub fn init(backend: Rc<dyn NoticesBackend>, cx: &mut App) {
 
 fn state(cx: &App) -> Option<Entity<NoticesState>> {
     cx.try_global::<Notices>().map(|notices| notices.0.clone())
+}
+
+/// Whether closing the main window leaves the tile servers running.
+pub(super) fn keep_running(cx: &App) -> bool {
+    state(cx).is_none_or(|state| state.read(cx).backend.keep_running())
 }
 
 /// Re-reads the servers' state, for a backend event about a port or the rail
@@ -169,6 +178,11 @@ impl RenderOnce for AppBanner {
                 .iter()
                 .enumerate()
                 .map(|(index, problem)| port_notice(index, problem, cx))
+                .chain(state.read(cx).camera_error.as_ref().map(|error| {
+                    Alert::error("camera-save-error", "Couldn't save the map position")
+                        .body(error.clone())
+                        .into_any_element()
+                }))
                 .collect()
         });
         column(BANNER_ID, notices).p(px(style::SPACE_LG))
@@ -345,13 +359,18 @@ pub fn first_close(window: &mut Window, cx: &mut App) -> bool {
     false
 }
 
+/// Includes map-source requests even when the rail panel is closed.
+pub fn active_game(cx: &App) -> bool {
+    let last_tile = rail::state(cx).and_then(|rail| rail.read(cx).last_tile());
+    guide_model::nimby_recently_active(last_tile, SystemTime::now())
+}
+
 /// Asks before quitting when NIMBY Rails loaded Turnout's tiles recently,
 /// and resolves to whether to quit. Without recent tiles it quits at once.
 /// The shell calls this from Quit in the tray and the app menu, in the main
 /// window when one is open.
 pub fn confirm_quit(window: &mut Window, cx: &mut App) -> Task<bool> {
-    let rows = rail::state(cx).map_or_else(Vec::new, |rail| rail.read(cx).rows());
-    if !guide_model::nimby_recently_active(&rows, SystemTime::now()) {
+    if !active_game(cx) {
         return Task::ready(true);
     }
     let answer = window.prompt(

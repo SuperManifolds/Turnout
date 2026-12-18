@@ -101,16 +101,13 @@ impl TileStore {
         matches!(self.slots.get(key), Some(Slot::Pending { .. }))
     }
 
-    /// The earliest retry still waiting, to wake the map for it.
+    /// When a retry for this tile becomes due.
     #[must_use]
-    pub fn next_retry(&self) -> Option<Instant> {
-        self.slots
-            .values()
-            .filter_map(|slot| match slot {
-                Slot::Retry { at, .. } => Some(*at),
-                _ => None,
-            })
-            .min()
+    pub fn retry_at(&self, key: &TileKey) -> Option<Instant> {
+        match self.slots.get(key) {
+            Some(Slot::Retry { at, .. }) => Some(*at),
+            _ => None,
+        }
     }
 
     /// Records that a request for `key` was sent.
@@ -334,7 +331,7 @@ mod tests {
         store.finish(key(0), Outcome::Evicted, now);
         assert!(!store.needs_fetch(&key(0), now));
         assert!(store.needs_fetch(&key(0), now + EVICTED_RETRY));
-        assert_eq!(store.next_retry(), Some(now + EVICTED_RETRY));
+        assert_eq!(store.retry_at(&key(0)), Some(now + EVICTED_RETRY));
     }
 
     #[test]
@@ -345,7 +342,7 @@ mod tests {
         for _ in 0..7 {
             store.mark_pending(key(0));
             store.finish(key(0), Outcome::Evicted, now);
-            let at = store.next_retry().expect("retry scheduled");
+            let at = store.retry_at(&key(0)).expect("retry scheduled");
             waits.push(at - now);
             now = at;
         }
@@ -357,7 +354,7 @@ mod tests {
         store.mark_pending(key(0));
         store.finish(key(0), Outcome::Evicted, now);
         assert_eq!(
-            store.next_retry(),
+            store.retry_at(&key(0)),
             Some(now + EVICTED_RETRY),
             "a fresh request starts over"
         );

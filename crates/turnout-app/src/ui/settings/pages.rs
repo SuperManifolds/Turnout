@@ -98,7 +98,11 @@ impl Render for SettingsPages {
             SettingsCategory::StartWithNimby => vec![layout::group(
                 LAUNCH_ID,
                 LAUNCH_GROUP,
-                vec![self.launch.clone().into_any_element()],
+                self.launch
+                    .iter()
+                    .cloned()
+                    .map(IntoElement::into_any_element)
+                    .collect(),
                 cx,
             )],
             SettingsCategory::MapData => vec![

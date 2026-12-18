@@ -23,6 +23,10 @@ struct Fixture {
 fn open(cx: &mut TestAppContext, settings: AppSettings) -> Fixture {
     cx.update(gpui_kit::init);
     let backend = Rc::new(FakeSettings::new(settings));
+    open_backend(cx, backend)
+}
+
+fn open_backend(cx: &mut TestAppContext, backend: Rc<FakeSettings>) -> Fixture {
     let seam = Rc::clone(&backend);
     let mut pages = None;
     let window = cx.open_window(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), |window, cx| {
@@ -256,6 +260,7 @@ fn fetching_an_apple_key_shows_the_new_values(cx: &mut TestAppContext) {
 fn the_launch_options_copy_exactly(cx: &mut TestAppContext) {
     let fixture = open(cx, sample_settings());
     fixture.show(SettingsCategory::StartWithNimby, cx);
+    cx.run_until_parked();
     assert!(fixture.has("nimby-detected", cx));
     fixture.click("copy-launch-options", cx);
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
@@ -315,4 +320,106 @@ fn automatic_refresh_shows_errors_and_reloads_the_saved_apple_key(cx: &mut TestA
         fixture.last_save().apple.map_version.as_deref(),
         Some("10518")
     );
+}
+
+#[gpui_kit::test]
+fn closing_settings_flushes_an_edit_without_the_typing_pause(cx: &mut TestAppContext) {
+    let fixture = open(cx, sample_settings());
+    fixture.show(SettingsCategory::MapData, cx);
+    fixture.retype("orm-base-url", OVERPASS, cx);
+    cx.run_until_parked();
+    let backend = fixture.backend.clone();
+    cx.update_window(fixture.window.into(), |_, w, _| w.remove_window())
+        .expect("the window is open");
+    drop(fixture);
+    cx.run_until_parked();
+    let reopened = open_backend(cx, backend);
+    assert_eq!(
+        reopened
+            .pages
+            .read_with(cx, |p, _| p.settings().orm_base_url.clone())
+            .as_deref(),
+        Some(OVERPASS)
+    );
+}
+
+#[gpui_kit::test]
+fn reopening_settings_still_requires_a_gpu_restart(cx: &mut TestAppContext) {
+    let fixture = open(cx, sample_settings());
+    fixture.show(SettingsCategory::GraphicsCard, cx);
+    fixture.click("gpu-automatic", cx);
+    cx.update_window(fixture.window.into(), |_, w, _| w.remove_window())
+        .expect("the window is open");
+    let reopened = open_backend(cx, fixture.backend);
+    reopened.show(SettingsCategory::GraphicsCard, cx);
+    assert!(reopened.has("gpu-restart-now", cx));
+}
+
+#[gpui_kit::test]
+fn a_theme_change_keeps_an_external_privacy_opt_out(cx: &mut TestAppContext) {
+    use crate::ui::get_started::{self, GetStarted, Progress, seam::fake::FakeGetStarted};
+
+    struct Tour;
+    impl gpui_kit::Render for Tour {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            GetStarted
+        }
+    }
+
+    let fixture = open(cx, AppSettings::default());
+    let guide = FakeGetStarted::first_run();
+    guide.set_progress(Progress {
+        done: false,
+        step: 5,
+    });
+    cx.update(|cx| get_started::init(guide, |_| {}, cx));
+    let tour = cx.open_window(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), |window, cx| {
+        Root::new(cx.new(|_| Tour), window, cx)
+    });
+    cx.update_window(tour.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(get_started::CRASH_REPORTS_ID, cx);
+    })
+    .expect("guide is open");
+    cx.run_until_parked();
+    // Both fakes model separate seams on the same store.
+    let mut external = fixture.backend.settings_for_reopen();
+    external.crash_reporting = false;
+    drop(super::SettingsBackend::save_settings(
+        &*fixture.backend,
+        &AppSettings::default(),
+        &external,
+    ));
+    fixture.show(SettingsCategory::General, cx);
+    fixture.click(("map-theme", 1_usize), cx);
+    assert!(!fixture.backend.settings_for_reopen().crash_reporting);
+    assert!(
+        !fixture
+            .pages
+            .read_with(cx, |p, _| p.settings().crash_reporting)
+    );
+    fixture.show(SettingsCategory::Privacy, cx);
+    fixture.click("crash-reporting", cx);
+    assert!(cx.update(|cx| {
+        get_started::state(cx)
+            .expect("guide")
+            .read(cx)
+            .crash_reporting()
+    }));
+}
+
+#[gpui_kit::test]
+fn editing_clears_the_previous_save_indicator(cx: &mut TestAppContext) {
+    let fixture = open(cx, sample_settings());
+    fixture.show(SettingsCategory::MapData, cx);
+    fixture.retype("apple-map-version", "10600", cx);
+    Fixture::pause_typing(cx);
+    assert!(fixture.has("settings-saved", cx));
+    fixture.retype("apple-map-version", "10601", cx);
+    cx.run_until_parked();
+    assert!(!fixture.has("settings-saved", cx));
 }

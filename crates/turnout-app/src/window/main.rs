@@ -78,6 +78,7 @@ pub fn opened(result: gpui_kit::Result<()>, cx: &mut App) {
         }
     };
     tray::set_window_failed(failed, cx);
+    crate::lifecycle::main_opened(!failed, cx);
 }
 
 /// The open main window, if any.

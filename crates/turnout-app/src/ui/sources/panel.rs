@@ -17,10 +17,10 @@ use gpui_kit::{
 };
 
 use super::add_dialog::AddMapDialog;
-use super::backend::LayerProblem;
 use super::backend::{
     Direction, HeldEntry, LayerInfo, SourceInfo, SourcesBackend, SourcesSnapshot,
 };
+use super::backend::{LayerProblem, Reply};
 use super::copy;
 use super::model::{self, HeldKind, StatusDot};
 use crate::ui::alert::{self, Alert};
@@ -172,16 +172,23 @@ impl SourcesPanel {
 
     /// Asks before deleting: the NIMBY Rails source using it stops working.
     fn confirm_delete(&mut self, source: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.snapshot.source(source).map(|s| s.name.clone()) else {
+        let Some(info) = self.snapshot.source(source) else {
             return;
         };
         let panel = cx.entity().downgrade();
-        let title = SharedString::from(format!("Delete “{name}”?"));
+        let held = info.held_layers.len();
+        let title = SharedString::from(format!("Delete “{}”?", info.name));
         window.open_alert_dialog(cx, move |alert, _, _| {
             let panel = panel.clone();
             alert
                 .title(title.clone())
                 .description(copy::DELETE_BODY)
+                .when(held != 0, |alert| {
+                    alert.child(
+                        Alert::warning("delete-held-warning", copy::DELETE_HELD)
+                            .body(model::held_message(HeldKind::Layer, held)),
+                    )
+                })
                 .show_cancel(true)
                 .ok_text(copy::DELETE_CONFIRM)
                 .ok_variant(ButtonVariant::Danger)
@@ -193,8 +200,7 @@ impl SourcesPanel {
     }
 
     fn delete_source(&mut self, source: u32, cx: &mut Context<Self>) {
-        let snapshot = self.backend.delete_source(source);
-        self.apply(snapshot, cx);
+        self.change(cx, |backend| backend.delete_source(source));
     }
 
     fn copy_link(&mut self, source: u32, cx: &mut Context<Self>) {
@@ -247,8 +253,9 @@ impl SourcesPanel {
             }
             SliderEvent::Release(value) => {
                 self.dragged_opacity = None;
-                let snapshot = self.backend.set_layer_opacity(source, layer, value.end());
-                self.apply(snapshot, cx);
+                self.change(cx, |backend| {
+                    backend.set_layer_opacity(source, layer, value.end())
+                });
             }
         }
     }
@@ -260,14 +267,23 @@ impl SourcesPanel {
         cx.notify();
     }
 
-    /// Runs a synchronous backend change and shows its result.
+    /// Re-read on completion: the worker may already have applied another edit.
     fn change(
         &mut self,
         cx: &mut Context<Self>,
-        change: impl FnOnce(&dyn SourcesBackend) -> SourcesSnapshot,
+        change: impl FnOnce(&dyn SourcesBackend) -> Reply<SourcesSnapshot>,
     ) {
-        let snapshot = change(self.backend.as_ref());
-        self.apply(snapshot, cx);
+        let reply = change(self.backend.as_ref());
+        cx.spawn(async move |this, cx| {
+            let result = reply.await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.refresh(cx);
+                if let Err(error) = result {
+                    panel.show_error(error, cx);
+                }
+            });
+        })
+        .detach();
     }
 }
 
@@ -302,6 +318,9 @@ impl Render for SourcesPanel {
                 copy::SECTION_SUBTITLE,
                 cx,
             ))
+            .when_some(self.snapshot.save_error.clone(), |el, error| {
+                el.child(Alert::error("sources-not-saved", error))
+            })
             .when_some(self.error.clone(), |el, error| {
                 el.child(Alert::error("sources-error", error))
             })
@@ -404,9 +423,10 @@ impl SourcesPanel {
             .when(!source.held_layers.is_empty(), |el| {
                 el.child(self.render_held(Some(sid), HeldKind::Layer, &source.held_layers, cx))
             })
-            .when(source.layers.is_empty(), |el| {
-                el.child(render_empty_source(cx))
-            })
+            .when(
+                source.layers.is_empty() && source.held_layers.is_empty(),
+                |el| el.child(render_empty_source(cx)),
+            )
             .children(source.layers.iter().map(|l| self.render_layer(sid, l, cx)))
             .child(
                 h_flex()
@@ -438,7 +458,7 @@ impl SourcesPanel {
         element_id: SharedString,
         direction: Direction,
         cx: &Context<Self>,
-        change: impl Fn(&dyn SourcesBackend) -> SourcesSnapshot + 'static,
+        change: impl Fn(&dyn SourcesBackend) -> Reply<SourcesSnapshot> + 'static,
     ) -> Button {
         let (icon, tooltip) = match direction {
             Direction::Up => (IconName::ArrowUp, copy::MOVE_UP),

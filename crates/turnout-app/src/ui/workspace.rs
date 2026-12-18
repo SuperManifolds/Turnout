@@ -183,7 +183,7 @@ impl Workspace {
         self.page = page;
         self.panel_open = true;
         cx.notify();
-        if page == Page::GetStarted && !self.guide_open {
+        if page == Page::GetStarted && !get_started::is_active(cx) {
             resume_guide(cx);
         }
     }

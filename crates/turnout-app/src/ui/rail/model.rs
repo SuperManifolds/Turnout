@@ -567,15 +567,14 @@ pub fn link_status(activity: Option<&OrmActivity>, now: SystemTime) -> LinkStatu
     }
 }
 
-/// What NIMBY Rails did lately with any rail overlay link, for the title
+/// What NIMBY Rails did lately with any source, for the title
 /// bar: the most recent tiles, a failure, or an opened link.
 #[must_use]
-pub fn nimby_summary(rows: &[LinkRow], now: SystemTime) -> LinkStatus {
+pub fn nimby_summary(rows: &[LinkRow], latest: Option<SystemTime>, now: SystemTime) -> LinkStatus {
     let seen = rows.iter().filter_map(|row| row.activity.as_ref());
     if seen.clone().any(|activity| activity.last_failed) {
         return status(StatusKind::Failing, NIMBY_FAILING.to_owned());
     }
-    let latest = seen.clone().filter_map(|activity| activity.last_tile).max();
     if let Some(at) = latest {
         let age = now.duration_since(at).unwrap_or_default();
         let kind = if age <= RECENT {
@@ -833,19 +832,19 @@ mod tests {
             kind: LinkKind::Copied,
             activity,
         };
-        assert_eq!(nimby_summary(&[], now).kind, StatusKind::NotSeen);
+        assert_eq!(nimby_summary(&[], None, now).kind, StatusKind::NotSeen);
         let mut old = seen(Some("tracks=speed"), ORM_VIEW);
         old.last_tile = Some(now - Duration::from_mins(90));
         let mut fresh = seen(Some("tracks=usage"), ORM_VIEW);
         fresh.last_tile = Some(now - Duration::from_mins(2));
         let rows = [row(Some(old)), row(Some(fresh.clone())), row(None)];
         assert_eq!(
-            nimby_summary(&rows, now).text,
+            nimby_summary(&rows, fresh.last_tile, now).text,
             "NIMBY Rails loaded tiles 2 min ago"
         );
         fresh.last_failed = true;
         assert_eq!(
-            nimby_summary(&[row(Some(fresh))], now).kind,
+            nimby_summary(&[row(Some(fresh))], None, now).kind,
             StatusKind::Failing
         );
     }

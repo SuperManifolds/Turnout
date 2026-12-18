@@ -68,6 +68,9 @@ pub trait RailBackend {
 
     /// What NIMBY Rails fetched through each ORM URL.
     fn orm_activity(&self) -> Vec<OrmActivity>;
+
+    /// The latest game tile request across ORM and all map sources.
+    fn last_tile(&self) -> Option<SystemTime>;
 }
 
 /// An in-memory backend for tests and the example.
@@ -93,6 +96,7 @@ pub mod fake {
         options: RefCell<Map<String, Value>>,
         links: RefCell<Vec<OrmLink>>,
         activity: RefCell<Vec<OrmActivity>>,
+        pub group_tile: std::cell::Cell<Option<std::time::SystemTime>>,
         unavailable: RefCell<Option<String>>,
     }
 
@@ -106,6 +110,7 @@ pub mod fake {
                 defaults,
                 links: RefCell::default(),
                 activity: RefCell::default(),
+                group_tile: std::cell::Cell::default(),
                 unavailable: RefCell::default(),
             })
         }
@@ -162,6 +167,14 @@ pub mod fake {
 
         fn orm_links(&self) -> Vec<OrmLink> {
             self.links.borrow().clone()
+        }
+
+        fn last_tile(&self) -> Option<std::time::SystemTime> {
+            self.orm_activity()
+                .iter()
+                .filter_map(|seen| seen.last_tile)
+                .chain(self.group_tile.get())
+                .max()
         }
 
         fn orm_activity(&self) -> Vec<OrmActivity> {

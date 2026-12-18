@@ -20,7 +20,10 @@
 //!
 //! [`fake::FakeGetStarted`] stands in for it in tests and the example.
 
-use crate::ui::settings::model::LaunchSetup;
+use crate::ui::settings::{
+    BoxFuture,
+    model::{LaunchOs, LaunchSetup},
+};
 
 /// The guide's saved progress (`onboarding_v3`): finished, and the step it
 /// was on, counted from 0 (the welcome).
@@ -36,7 +39,7 @@ pub trait GetStartedBackend {
     fn progress(&self) -> Progress;
 
     /// Saves the progress. The error says why the store couldn't be written.
-    fn save_progress(&self, progress: Progress) -> Result<(), String>;
+    fn save_progress(&self, progress: Progress) -> BoxFuture<Result<(), String>>;
 
     /// Whether this install was used before Turnout's new look, so the guide
     /// isn't forced on it.
@@ -46,16 +49,18 @@ pub trait GetStartedBackend {
     fn banner_dismissed(&self) -> bool;
 
     /// Records that the existing-user banner was dismissed, for good.
-    fn dismiss_banner(&self) -> Result<(), String>;
+    fn dismiss_banner(&self) -> BoxFuture<Result<(), String>>;
 
     /// Whether crash reports are sent.
     fn crash_reporting(&self) -> bool;
 
     /// Turns crash reports on or off.
-    fn set_crash_reporting(&self, on: bool) -> Result<(), String>;
+    fn set_crash_reporting(&self, on: bool) -> BoxFuture<Result<(), String>>;
 
     /// The Steam launch options for this install.
-    fn launch_setup(&self) -> LaunchSetup;
+    fn launch_setup(&self) -> BoxFuture<LaunchSetup>;
+
+    fn os(&self) -> LaunchOs;
 
     /// Whether Turnout's tray icon is showing.
     fn tray_shown(&self) -> bool;
@@ -67,7 +72,7 @@ pub mod fake {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    use super::{GetStartedBackend, Progress};
+    use super::{BoxFuture, GetStartedBackend, Progress};
     use crate::ui::settings::model::{LaunchOs, LaunchSetup};
 
     /// Windows launch options as `nimby_launch` makes them for a default install.
@@ -78,6 +83,8 @@ pub mod fake {
     pub struct FakeGetStarted {
         progress: Cell<Progress>,
         saves: RefCell<Vec<Progress>>,
+        pub fail_save: Cell<bool>,
+        pub probes: Cell<usize>,
         existing_user: bool,
         banner_dismissed: Cell<bool>,
         crash_reporting: Cell<bool>,
@@ -102,6 +109,8 @@ pub mod fake {
             Self {
                 progress: Cell::default(),
                 saves: RefCell::default(),
+                fail_save: Cell::default(),
+                probes: Cell::default(),
                 existing_user,
                 banner_dismissed: Cell::new(false),
                 crash_reporting: Cell::new(true),
@@ -138,10 +147,13 @@ pub mod fake {
             self.progress.get()
         }
 
-        fn save_progress(&self, progress: Progress) -> Result<(), String> {
+        fn save_progress(&self, progress: Progress) -> BoxFuture<Result<(), String>> {
+            if self.fail_save.get() {
+                return Box::pin(std::future::ready(Err("disk full".to_owned())));
+            }
             self.progress.set(progress);
             self.saves.borrow_mut().push(progress);
-            Ok(())
+            Box::pin(std::future::ready(Ok(())))
         }
 
         fn existing_user(&self) -> bool {
@@ -152,22 +164,27 @@ pub mod fake {
             self.banner_dismissed.get()
         }
 
-        fn dismiss_banner(&self) -> Result<(), String> {
+        fn dismiss_banner(&self) -> BoxFuture<Result<(), String>> {
             self.banner_dismissed.set(true);
-            Ok(())
+            Box::pin(std::future::ready(Ok(())))
         }
 
         fn crash_reporting(&self) -> bool {
             self.crash_reporting.get()
         }
 
-        fn set_crash_reporting(&self, on: bool) -> Result<(), String> {
+        fn set_crash_reporting(&self, on: bool) -> BoxFuture<Result<(), String>> {
             self.crash_reporting.set(on);
-            Ok(())
+            Box::pin(std::future::ready(Ok(())))
         }
 
-        fn launch_setup(&self) -> LaunchSetup {
-            self.launch.borrow().clone()
+        fn os(&self) -> LaunchOs {
+            self.launch.borrow().os
+        }
+
+        fn launch_setup(&self) -> super::BoxFuture<LaunchSetup> {
+            self.probes.set(self.probes.get() + 1);
+            Box::pin(std::future::ready(self.launch.borrow().clone()))
         }
 
         fn tray_shown(&self) -> bool {

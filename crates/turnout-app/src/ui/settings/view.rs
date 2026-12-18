@@ -5,12 +5,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::{AnyView, AppContext, Context, Entity, Subscription, Task, Window};
+use gpui_kit::{
+    AnyView, App, AppContext, Context, Entity, Global, Subscription, Task, WeakEntity, Window,
+};
 
-use super::SettingsCategory;
 use super::backend::SettingsBackend;
 use super::launch::LaunchOptionsCard;
 use super::model::{AppSettings, GpuAdapter, MapTheme, ServerCheck, optional_text};
+use super::{CrashReporting, SettingsCategory};
 
 /// The pause after the last keystroke before a typed setting is saved and, for
 /// the server address, checked.
@@ -49,6 +51,21 @@ enum TextField {
     AppleSatelliteVersion,
 }
 
+/// A window can close and reopen before a queued write reaches the server.
+#[derive(Default)]
+struct Edits {
+    pages: Option<WeakEntity<SettingsPages>>,
+    saving: Option<Rc<AppSettings>>,
+}
+impl Global for Edits {}
+
+/// Queue the last text edit before shutdown drains the writer.
+pub fn flush_pending(cx: &mut App) {
+    if let Some(pages) = cx.try_global::<Edits>().and_then(|e| e.pages.clone()) {
+        let _ = pages.update(cx, |pages, cx| pages.flush(cx));
+    }
+}
+
 /// Every settings page. The settings window shows the page for
 /// [`SettingsPages::category`] next to its navigation.
 pub struct SettingsPages {
@@ -66,9 +83,10 @@ pub struct SettingsPages {
     pub(super) gpus: Option<Vec<GpuAdapter>>,
     /// The graphics card the rail overlay is drawing with in this run.
     pub(super) running_gpu: Option<String>,
-    pub(super) launch: Entity<LaunchOptionsCard>,
+    pub(super) launch: Option<Entity<LaunchOptionsCard>>,
     /// The updater's own section of the General page (`updater::settings_section`).
     pub(super) updates: Option<AnyView>,
+    baseline: AppSettings,
     pending_save: Option<Task<()>>,
     server_check_task: Option<Task<()>>,
     background: Vec<Task<()>>,
@@ -81,7 +99,16 @@ impl SettingsPages {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let settings = backend.settings();
+        let mut settings = cx
+            .try_global::<Edits>()
+            .and_then(|edits| edits.saving.as_deref())
+            .cloned()
+            .unwrap_or_else(|| backend.settings());
+        if let Some(choice) = cx.try_global::<CrashReporting>() {
+            settings.crash_reporting = choice.0;
+        }
+        cx.default_global::<Edits>().pages = Some(cx.weak_entity());
+        cx.on_release(Self::flush).detach();
         let orm_base = text_input(
             settings.orm_base_url.as_deref(),
             Some(super::model::DEFAULT_ORM_BASE),
@@ -111,6 +138,19 @@ impl SettingsPages {
             })
         })
         .collect();
+        let owner = window.window_handle().window_id();
+        let pages = cx.weak_entity();
+        subscriptions.push(cx.on_window_closed(move |cx, closed| {
+            if closed == owner {
+                let _ = pages.update(cx, |pages, cx| pages.flush(cx));
+            }
+        }));
+        subscriptions.push(cx.observe_global::<CrashReporting>(|this, cx| {
+            let on = cx.global::<CrashReporting>().0;
+            this.settings.crash_reporting = on;
+            this.baseline.crash_reporting = on;
+            cx.notify();
+        }));
         subscriptions.push(cx.observe_global_in::<AppleRefreshResult>(
             window,
             |this, window, cx| {
@@ -120,9 +160,9 @@ impl SettingsPages {
                 }
             },
         ));
-        let launch = cx.new(|_| LaunchOptionsCard::new(backend.launch_setup()));
         let mut pages = Self {
-            running_gpu: settings.gpu_adapter.clone(),
+            running_gpu: backend.running_gpu(),
+            baseline: settings.clone(),
             backend,
             category: SettingsCategory::default(),
             settings,
@@ -134,7 +174,7 @@ impl SettingsPages {
             apple_satellite_version,
             apple_refresh: AppleRefresh::Idle,
             gpus: None,
-            launch,
+            launch: None,
             updates: None,
             pending_save: None,
             server_check_task: None,
@@ -154,6 +194,10 @@ impl SettingsPages {
 
     /// Shows `category`.
     pub fn set_category(&mut self, category: SettingsCategory, cx: &mut Context<Self>) {
+        if category == SettingsCategory::StartWithNimby && self.launch.is_none() {
+            self.launch =
+                Some(cx.new(|cx| LaunchOptionsCard::load(self.backend.launch_setup(), cx)));
+        }
         self.category = category;
         cx.notify();
     }
@@ -176,11 +220,48 @@ impl SettingsPages {
     /// everything else on change.
     fn save(&mut self, cx: &mut Context<Self>) {
         self.pending_save = None;
-        self.save_state = match self.backend.save_settings(&self.settings) {
-            Ok(()) => SaveState::Saved,
-            Err(error) => SaveState::Failed(error),
-        };
+        self.save_state = SaveState::Untouched;
+        self.commit(cx);
         cx.notify();
+    }
+
+    fn flush(&mut self, cx: &mut App) {
+        if self.pending_save.take().is_some() {
+            self.commit(cx);
+        }
+    }
+
+    fn commit(&mut self, cx: &mut App) {
+        let reply = self.backend.save_settings(&self.baseline, &self.settings);
+        self.baseline.clone_from(&self.settings);
+        let submitted = Rc::new(self.settings.clone());
+        cx.global_mut::<Edits>().saving = Some(submitted.clone());
+        cx.spawn(async move |cx| {
+            let result = reply.await;
+            cx.update(|cx| {
+                let edits = cx.global_mut::<Edits>();
+                if !edits
+                    .saving
+                    .as_ref()
+                    .is_some_and(|latest| Rc::ptr_eq(latest, &submitted))
+                {
+                    return;
+                }
+                edits.saving = None;
+                if let Some(pages) = edits.pages.clone() {
+                    let _ = pages.update(cx, |pages, cx| {
+                        if pages.pending_save.is_none() {
+                            pages.save_state = match result {
+                                Ok(()) => SaveState::Saved,
+                                Err(error) => SaveState::Failed(error),
+                            };
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn set_keep_running(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -205,6 +286,7 @@ impl SettingsPages {
 
     pub(super) fn set_crash_reporting(&mut self, on: bool, cx: &mut Context<Self>) {
         self.settings.crash_reporting = on;
+        cx.set_global(CrashReporting(on));
         self.save(cx);
     }
 
@@ -232,6 +314,7 @@ impl SettingsPages {
             return;
         }
         *slot = value;
+        self.save_state = SaveState::Untouched;
         if field == TextField::OrmBase {
             self.server_check = ServerCheck::Idle;
             self.server_check_task = None;
@@ -324,6 +407,7 @@ impl SettingsPages {
         self.settings.apple.access_key = apple.access_key;
         self.settings.apple.map_version = apple.map_version;
         self.settings.apple.satellite_version = apple.satellite_version;
+        self.baseline.apple.clone_from(&self.settings.apple);
         self.apple_refresh = AppleRefresh::Refreshed;
         cx.notify();
     }

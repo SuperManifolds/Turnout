@@ -11,9 +11,9 @@
 //! the ORM port. When that port answers and the handshake doesn't, the old app
 //! is still running and this one stops with [`LEGACY_MESSAGE`].
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{App, AsyncApp};
 
@@ -29,6 +29,7 @@ const OK: &str = "ok";
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 /// Long enough for a first instance that is busy starting up.
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_LINE_BYTES: u64 = 64;
 const LISTENER_THREAD: &str = "turnout-instance";
 
 /// Shown when a Tauri build of Turnout still holds the ORM port.
@@ -107,12 +108,15 @@ fn accepts_connections(addr: SocketAddr) -> bool {
 /// Asks the instance at `addr` to show its window. Fails when nothing listens
 /// there or the listener isn't Turnout.
 fn forward_show(addr: SocketAddr) -> io::Result<()> {
+    let deadline = Instant::now() + READ_TIMEOUT;
     let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
-    stream.set_write_timeout(Some(READ_TIMEOUT))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut reader = BufReader::new(Handshake {
+        stream: &stream,
+        deadline,
+    });
     let pid = parse_greeting(&read_line(&mut reader)?)?;
     allow_foreground(pid);
+    stream.set_write_timeout(Some(remaining(deadline)?))?;
     writeln!(&stream, "{SHOW}")?;
     match read_line(&mut reader)?.as_str() {
         OK => Ok(()),
@@ -126,10 +130,33 @@ fn parse_greeting(line: &str) -> io::Result<u32> {
         .ok_or_else(|| protocol_error(format!("not a Turnout greeting: {line:?}")))
 }
 
+struct Handshake<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|left| !left.is_zero())
+        .ok_or_else(|| io::ErrorKind::TimedOut.into())
+}
+
+impl Read for Handshake<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream
+            .set_read_timeout(Some(remaining(self.deadline)?))?;
+        self.stream.read(buf)
+    }
+}
+
 fn read_line(reader: &mut impl BufRead) -> io::Result<String> {
     let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
-        return Err(io::ErrorKind::UnexpectedEof.into());
+    reader.take(MAX_LINE_BYTES).read_line(&mut line)?;
+    if !line.ends_with('\n') || !line.is_ascii() {
+        return Err(protocol_error(
+            "invalid or unterminated handshake line".to_owned(),
+        ));
     }
     Ok(line.trim_end().to_owned())
 }
@@ -175,14 +202,15 @@ fn accept_loop(listener: &TcpListener, requests: &Sender<Request>) {
 
 /// Greets one connection and queues the request it sends.
 fn answer(stream: &TcpStream, requests: &Sender<Request>) -> io::Result<()> {
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
-    stream.set_write_timeout(Some(READ_TIMEOUT))?;
+    let deadline = Instant::now() + READ_TIMEOUT;
+    stream.set_write_timeout(Some(remaining(deadline)?))?;
     writeln!(&*stream, "{GREETING}{}", std::process::id())?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(Handshake { stream, deadline });
     match read_line(&mut reader)?.as_str() {
         SHOW => requests.send(Request::Show),
         other => return Err(protocol_error(format!("unknown request {other:?}"))),
     }
+    stream.set_write_timeout(Some(remaining(deadline)?))?;
     writeln!(&*stream, "{OK}")
 }
 
@@ -241,6 +269,24 @@ mod tests {
             Claim::Unavailable(_)
         ));
         drop(foreign);
+    }
+
+    #[test]
+    fn handshake_lines_are_bounded_and_terminated() {
+        assert_eq!(
+            remaining(Instant::now())
+                .expect_err("expired deadline")
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        for bytes in [b"show".as_slice(), &[b'a'; 128], b"ok\n"] {
+            let mut line = bytes.to_vec();
+            if line.len() == 128 {
+                line.push(b'\n');
+            }
+            let read = read_line(&mut line.as_slice());
+            assert_eq!(read.is_ok(), bytes == b"ok\n");
+        }
     }
 
     #[test]
