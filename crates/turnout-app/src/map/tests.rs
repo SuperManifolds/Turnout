@@ -192,6 +192,46 @@ fn a_map_source_is_drawn_inside_its_bounds_only(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_resize_is_drawn_at_the_new_size_in_the_same_render(cx: &mut TestAppContext) {
+    let mut h = open(cx, centre_view(2.0), keyed_base()).with_orm();
+    let renders = |h: &mut Harness| h.map.read_with(h.cx, |map, _| map.renders());
+    let before = renders(&mut h);
+    // Smaller than the view at open, so every tile it needs is loaded already
+    // and only the resize itself renders.
+    h.cx.simulate_resize(size(px(384.0), px(256.0)));
+    h.cx.run_until_parked();
+    assert_eq!(renders(&mut h) - before, 1, "one render per resize");
+    assert_eq!(
+        h.viewport(),
+        Viewport {
+            width: 384.0,
+            height: 256.0
+        }
+    );
+    // The view spans 832..1216 x 896..1152 px of the 2048 px world: ORM
+    // tiles 1..=2 across and only row 1 and 2's edge down.
+    let orm: BTreeSet<_> = [(2, 1, 1), (2, 2, 1), (2, 1, 2), (2, 2, 2)].into();
+    assert_eq!(h.painted(LayerKey::Orm), orm);
+}
+
+#[gpui::test]
+fn the_rendered_base_map_is_fetched_from_the_orm_server(cx: &mut TestAppContext) {
+    let base = BaseMap::Rendered {
+        dark: false,
+        port: ORM_PORT,
+    };
+    let mut h = open(cx, centre_view(2.0), base);
+    // The rail overlay's 512 px grid: tiles 1..=2 at level 2.
+    let tiles: BTreeSet<_> = [(2, 1, 1), (2, 2, 1), (2, 1, 2), (2, 2, 2)].into();
+    assert_eq!(h.painted(LayerKey::Base), tiles);
+    let urls: BTreeSet<String> = h.tiles.requests().into_iter().map(|r| r.url).collect();
+    assert!(
+        urls.contains("http://127.0.0.1:17854/basemap/light/2/1/2.png"),
+        "{urls:?}"
+    );
+}
+
+#[gpui::test]
 fn without_a_key_nothing_is_fetched_for_the_base_map(cx: &mut TestAppContext) {
     let base = BaseMap::Carto {
         dark: false,

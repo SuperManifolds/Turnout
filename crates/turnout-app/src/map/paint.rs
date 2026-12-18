@@ -1,6 +1,8 @@
 //! Drawing the map: one canvas per layer inside a div that carries the layer's
 //! opacity (a canvas ignores `opacity`), then the controls on top.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
@@ -10,7 +12,6 @@ use gpui::{
 };
 use gpui_kit::component::IconName;
 use gpui_kit::component::button::Button;
-use turnout_core::map_camera::Viewport;
 use turnout_core::tile_budget::Rung;
 use turnout_core::tile_cover::{LevelPolicy, cover};
 use turnout_core::web_mercator::Rect;
@@ -18,7 +19,7 @@ use turnout_core::web_mercator::Rect;
 use super::basemap::UNAVAILABLE_TEXT;
 use super::input::BUTTON_ZOOM;
 use super::layer::{RASTER_TILE_SIZE, attribution_line, grid};
-use super::{LayerPaint, TileMap, to_bounds};
+use super::{LayerPaint, TileMap, to_bounds, viewport_of};
 
 const LIGHT_BACKGROUND: u32 = 0xf2ef_e9ff;
 const DARK_BACKGROUND: u32 = 0x1e1f_22ff;
@@ -57,10 +58,11 @@ impl Render for TileMap {
         self.renders += 1;
         self.scale = window.scale_factor();
         self.step_animation(window);
-        let paints = self.plan_frame(cx);
-        let dark = matches!(self.base, super::basemap::BaseMap::Carto { dark: true, .. });
+        let layers = self.visible_layers();
+        let frame = Frame::default();
+        let dark = self.base.is_dark();
         let placeholder = self.base.unavailable() || self.base_failed;
-        let attribution = attribution_line(&self.visible_layers());
+        let attribution = attribution_line(&layers);
 
         let mut root = div()
             .id("tile-map")
@@ -82,11 +84,16 @@ impl Render for TileMap {
             )
             .on_scroll(cx.listener(|map, event, _, cx| map.scroll(event, cx)))
             .on_pinch(cx.listener(|map, event, _, cx| map.pinch(event, cx)))
-            .child(self.frame_canvas(cx));
+            .child(Self::frame_canvas(frame.clone(), cx));
         if placeholder {
             root = root.child(placeholder_grid(self, dark));
         }
-        root = root.children(paints.into_iter().map(layer_canvas));
+        root = root.children(
+            layers
+                .iter()
+                .enumerate()
+                .map(|(index, layer)| layer_canvas(frame.clone(), index, layer.opacity)),
+        );
         if placeholder {
             root = root.child(centered_text(UNAVAILABLE_TEXT, dark));
         }
@@ -103,6 +110,10 @@ impl Render for TileMap {
     }
 }
 
+/// This frame's draw lists, planned in the frame canvas's prepaint, once the
+/// map's bounds for this frame are known, and drawn by the layer canvases.
+type Frame = Rc<RefCell<Vec<LayerPaint>>>;
+
 impl TileMap {
     fn notice(&self) -> Option<&'static str> {
         if self.base_failed {
@@ -114,17 +125,15 @@ impl TileMap {
         }
     }
 
-    /// An invisible canvas that tracks the map's bounds and, while a drag is
-    /// on, follows the pointer anywhere in the window.
-    fn frame_canvas(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// An invisible canvas that plans the frame at the map's bounds and,
+    /// while a drag is on, follows the pointer anywhere in the window.
+    fn frame_canvas(frame: Frame, cx: &mut Context<Self>) -> impl IntoElement {
         let map = cx.entity();
-        let known = self.bounds;
         let map_for_paint = map.clone();
         canvas(
             move |bounds, _, cx: &mut App| {
-                if bounds != known {
-                    cx.defer(move |cx| map.update(cx, |map, cx| map.set_bounds(bounds, cx)));
-                }
+                let paints = map.update(cx, |map, cx| map.plan_at(bounds, cx));
+                *frame.borrow_mut() = paints;
             },
             move |_, (), window, _| {
                 let moving = map_for_paint.clone();
@@ -146,12 +155,17 @@ impl TileMap {
     }
 }
 
-fn layer_canvas(paint: LayerPaint) -> impl IntoElement {
-    let LayerPaint { opacity, ops } = paint;
+/// Draws layer `index` of the frame's plan, inside a div that carries the
+/// layer's opacity.
+fn layer_canvas(frame: Frame, index: usize, opacity: f32) -> impl IntoElement {
     div().absolute().size_full().opacity(opacity).child(
         canvas(
             |_, _, _| (),
             move |bounds: Bounds<Pixels>, (), window, _| {
+                let ops = frame
+                    .borrow_mut()
+                    .get_mut(index)
+                    .map_or_default(std::mem::take);
                 for sprite in ops {
                     // A failed paint leaves the cell empty for this frame only.
                     let _ = window.paint_image(
@@ -171,20 +185,18 @@ fn layer_canvas(paint: LayerPaint) -> impl IntoElement {
 
 /// Faint tile outlines standing in for the base map.
 fn placeholder_grid(map: &TileMap, dark: bool) -> impl IntoElement {
-    let cells: Vec<Rect> = map.viewport().map_or_else(Vec::new, |vp: Viewport| {
-        let grid = grid(RASTER_TILE_SIZE, u8::MAX, None);
-        cover(&map.camera, vp, &grid, LevelPolicy::Floor)
-            .into_iter()
-            .map(|placed| placed.rect)
-            .collect()
-    });
+    let camera = map.camera;
     let color: Hsla = rgba(if dark { DARK_GRID } else { LIGHT_GRID }).into();
     canvas(
         |_, _, _| (),
-        move |bounds, (), window, _| {
-            for cell in cells {
+        move |bounds: Bounds<Pixels>, (), window, _| {
+            let Some(vp) = viewport_of(bounds) else {
+                return;
+            };
+            let grid = grid(RASTER_TILE_SIZE, u8::MAX, None);
+            for placed in cover(&camera, vp, &grid, LevelPolicy::Floor) {
                 window.paint_quad(outline(
-                    to_bounds(cell, bounds.origin),
+                    to_bounds(placed.rect, bounds.origin),
                     color,
                     BorderStyle::Solid,
                 ));
