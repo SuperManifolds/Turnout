@@ -25,11 +25,11 @@ pub enum CommandError {
     Io(String),
     /// An outbound network / HTTP request failed.
     Network(String),
-    /// Input data (blueprint, overlay, upstream response) could not be parsed.
+    /// Input data (overlay, upstream response) could not be parsed.
     Parse(String),
     /// A local tile/render server could not be started.
     Server(String),
-    /// A required resource (mods folder, clip, layer) was not found.
+    /// A required resource (file, group, layer) was not found.
     NotFound(String),
     /// The request was rejected as invalid.
     Invalid(String),
@@ -73,15 +73,7 @@ impl From<CoreError> for CommandError {
         let message = e.to_string();
         match e {
             CoreError::Io(_) => Self::Io(message),
-            CoreError::Import(_) => Self::Invalid(message),
-            CoreError::UnexpectedEof { .. }
-            | CoreError::VarintOverflow { .. }
-            | CoreError::InvalidUtf8 { .. }
-            | CoreError::BadContainer(_)
-            | CoreError::Compression(_)
-            | CoreError::TrailingBytes { .. }
-            | CoreError::Parse { .. } => Self::Parse(message),
-            CoreError::Context { .. } => Self::Other(message),
+            CoreError::Parse { .. } => Self::Parse(message),
         }
     }
 }

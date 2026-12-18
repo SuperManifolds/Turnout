@@ -26,8 +26,6 @@ use fetch::{
 };
 use render::render_tile;
 
-pub(crate) use fetch::xyz_to_quadkey;
-
 const TILE_SIZE: u32 = 256;
 const RENDER_CACHE_CAPACITY: usize = 512;
 const REMOTE_CACHE_CAPACITY: usize = 2048;
