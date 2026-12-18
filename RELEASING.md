@@ -1,0 +1,65 @@
+# Releasing Turnout
+
+Every Turnout install asks `releases/latest/download/latest.json` whether a newer
+version exists. That file decides who updates, so a release reaches users in
+stages by publishing it with a subset of its platform keys first, then the full
+set.
+
+## Build a release candidate
+
+1. Set the version in `crates/turnout-app/Cargo.toml` (and its `Cargo.lock`
+   entry, `python3 .github/scripts/set_app_version.py 1.0.0-rc.3`), commit, and
+   push a tag that names it: `git tag v1.0.0-rc.3 && git push origin v1.0.0-rc.3`.
+2. The tag runs `.github/workflows/release-gpui.yml`: it builds and signs every
+   bundle, runs the backward bridge (v0.8.0 to the candidate) and the forward
+   bridge (the candidate to the next version) on every bundle type and arch, and
+   uploads every asset with a 15-key `latest.json` to a draft release. Drafts are
+   invisible to `releases/latest`, so nobody updates yet.
+3. Watch it: `gh run watch -R SuperManifolds/Turnout <run id>`. Publish nothing
+   unless every bridge lane is green.
+
+A throwaway rehearsal is cleaned up with
+`gh release delete <tag> -R SuperManifolds/Turnout --yes --cleanup-tag`.
+
+## Publish in stages
+
+The keys, the asset each names, and the bundle types that read them are in
+`.github/scripts/release_manifest.py`. An install looks for
+`{os}-{arch}-{bundle}` first and then the bare `{os}-{arch}`. An install whose
+keys are both missing finds no update and keeps its version (v0.8.x stays
+silent about it). The bare key names one bundle's asset (the MSI on Windows,
+the AppImage on Linux), so `--only` refuses a bare key without every bundle key
+of its os and arch: otherwise a deb install would download the AppImage.
+
+Needs `gh`, Python 3 and minisign. From the repo root, with `TAG=v1.0.0`:
+
+1. Download the draft:
+   ```sh
+   gh release download "$TAG" -R SuperManifolds/Turnout -D release
+   ```
+2. Write the first stage's manifest, for example Apple Silicon only, and check it:
+   ```sh
+   keys=darwin-aarch64,darwin-aarch64-app
+   python3 .github/scripts/make_latest_json.py --version "${TAG#v}" --tag "$TAG" \
+     --dist release --only "$keys" -o release/latest.json
+   python3 .github/scripts/verify_release.py release/latest.json --dist release \
+     --config crates/turnout-app/tauri.conf.json --version "${TAG#v}" --tag "$TAG" --only "$keys"
+   ```
+3. Replace the draft's manifest and publish the release:
+   ```sh
+   gh release upload "$TAG" -R SuperManifolds/Turnout --clobber release/latest.json
+   gh release edit "$TAG" -R SuperManifolds/Turnout --draft=false --latest
+   ```
+   From now on the stage's installs are offered the update. Everyone else keeps
+   their version, though the download links in the README serve the new assets.
+4. Watch crash reports and issues. Each later stage adds keys to `keys` and
+   repeats steps 2 and 3 (without `--draft=false`, the release is already out).
+5. The last stage drops `--only`, so `latest.json` has all 15 keys, and
+   `verify_release.py` without `--only` must pass on it.
+
+A suggested order: `darwin-aarch64,darwin-aarch64-app`, then add
+`darwin-x86_64,darwin-x86_64-app`, then `windows-x86_64-nsis`, then
+`windows-x86_64,windows-x86_64-msi`, then the Linux keys per arch, then all.
+
+To stop a stage, upload the previous stage's `latest.json` again. Installs that
+already updated stay updated: an update never goes backwards.
