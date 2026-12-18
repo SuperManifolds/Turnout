@@ -5,7 +5,7 @@ use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Task, Window,
     WindowAppearance, div, px, size,
 };
 
@@ -86,19 +86,32 @@ pub struct MainWindow {
     map: Option<Entity<TileMap>>,
     update_chip: Option<Entity<UpdateChip>>,
     update_prompt: Option<Entity<UpdatePrompt>>,
+    /// Holds the extra drawable of a resize until it settles.
+    resize_settle: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl MainWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut subscriptions = vec![cx.observe_window_appearance(window, |this, window, cx| {
-            theme::follow_appearance(window, cx);
-            this.sync_map(window, cx);
-        })];
+        let mut subscriptions = vec![
+            cx.observe_window_appearance(window, |this, window, cx| {
+                theme::follow_appearance(window, cx);
+                this.sync_map(window, cx);
+            }),
+            // The ORM server keeps a renderer ready while the map can be used.
+            cx.observe_window_activation(window, |_, window, cx| {
+                backend::set_map_focused(window.is_window_active(), cx);
+            }),
+            cx.on_release(|_, cx| backend::set_map_focused(false, cx)),
+            cx.observe_window_bounds(window, |this, _, cx| {
+                this.resize_settle = Some(super::resizing(cx));
+            }),
+        ];
         // macOS shows the menus in the system menu bar.
         let menu_bar = (!cfg!(target_os = "macos")).then(|| AppMenuBar::new(cx));
         notices::install_close_notice(window, cx);
         let map = open_map(window, cx);
+        backend::set_map_focused(window.is_window_active(), cx);
         if map.is_some() {
             subscriptions.extend(follow_preview(window, cx));
         }
@@ -109,6 +122,7 @@ impl MainWindow {
             map,
             update_chip: updater.as_ref().map(|u| updater::chip(u, cx)),
             update_prompt: updater.as_ref().map(|u| updater::prompt(u, cx)),
+            resize_settle: None,
             _subscriptions: subscriptions,
         };
         this.sync_map(window, cx);
@@ -122,7 +136,10 @@ impl MainWindow {
             return;
         };
         let preview = preview.read(cx).clone();
-        let base = BaseMap::carto(preview.dark(system_dark(window)));
+        let base = BaseMap::for_theme(
+            preview.dark(system_dark(window)),
+            preview.orm().map(|orm| orm.port),
+        );
         map.update(cx, |map, cx| {
             map.set_base(base, cx);
             map.set_orm(preview.orm(), cx);

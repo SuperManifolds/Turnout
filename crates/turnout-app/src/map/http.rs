@@ -49,6 +49,7 @@ impl HttpTileSource {
         // A system proxy must never see loopback traffic.
         let local = Client::builder()
             .no_proxy()
+            .user_agent(USER_AGENT)
             .default_headers(preview)
             .pool_max_idle_per_host(LOCAL_IDLE_PER_HOST)
             .connect_timeout(CONNECT_TIMEOUT)
@@ -74,11 +75,16 @@ impl TileSource for HttpTileSource {
             Origin::Loopback => self
                 .runtime
                 .spawn(fetch_local(self.local.clone(), request.url)),
-            Origin::BaseMap => self.runtime.spawn(fetch_base(
-                self.remote.clone(),
-                self.cache.clone(),
-                request.url,
-            )),
+            Origin::BaseMap => {
+                // The rendered base map comes from Turnout's own server.
+                let client = if is_loopback(&request.url) {
+                    &self.local
+                } else {
+                    &self.remote
+                };
+                self.runtime
+                    .spawn(fetch_base(client.clone(), self.cache.clone(), request.url))
+            }
         };
         Box::pin(AbortOnDrop(handle))
     }
@@ -146,6 +152,7 @@ async fn fetch_base(
     }
     match status {
         StatusCode::OK => {}
+        StatusCode::NO_CONTENT => return Ok(Fetched::Evicted),
         StatusCode::NOT_FOUND => return Ok(Fetched::Empty),
         other => return Err(TileError::Status(other.as_u16())),
     }
@@ -168,6 +175,11 @@ async fn fetch_base(
         .await;
     }
     Ok(Fetched::Bytes(bytes))
+}
+
+/// Whether `url` is on one of Turnout's own servers.
+fn is_loopback(url: &str) -> bool {
+    url.starts_with("http://127.0.0.1:")
 }
 
 /// Runs a cache call on tokio's blocking pool. A panicked call counts as a miss.
@@ -408,6 +420,26 @@ mod tests {
         assert!(
             seen.iter()
                 .all(|s| s.header("User-Agent") == Some(USER_AGENT))
+        );
+    }
+
+    #[test]
+    fn the_rendered_base_map_is_fetched_from_the_local_server_and_a_204_asks_again() {
+        let rt = runtime();
+        let (port, seen) = serve(Box::new(status_route));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = Arc::new(
+            DiskTileCache::open(&dir.path().join("basemap.db"), BASEMAP_CACHE_BYTES)
+                .expect("cache"),
+        );
+        let source = HttpTileSource::new(rt.handle().clone(), Some(cache)).expect("client");
+        let fetch = |path: &str| rt.block_on(source.fetch(request(port, path, Origin::BaseMap)));
+        assert_eq!(fetch("/204"), Ok(Fetched::Evicted));
+        assert_eq!(fetch("/503"), Err(TileError::Status(503)));
+        let seen = seen.lock().expect("log").clone();
+        assert!(
+            seen.iter().all(|s| s.header(PREVIEW_HEADER) == Some("1")),
+            "loopback requests go through the local client: {seen:?}"
         );
     }
 }

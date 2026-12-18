@@ -236,6 +236,13 @@ pub fn refresh_preview(cx: &mut App) {
     preview.update(cx, |preview, cx| preview.refresh(&facade, cx));
 }
 
+/// Tells the servers whether the main window, and so the map, has focus.
+pub fn set_map_focused(focused: bool, cx: &App) {
+    if let Some(services) = cx.try_global::<Services>() {
+        services.facade.set_preview_focused(focused);
+    }
+}
+
 /// The installed backend's status line.
 pub fn status_line(cx: &App) -> String {
     cx.try_global::<AppBackend>().map_or_else(

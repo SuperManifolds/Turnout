@@ -11,6 +11,7 @@ pub mod activity;
 pub mod apple_token;
 pub mod arcgis;
 pub mod backend;
+mod basemap_tiles;
 pub mod cartometro;
 pub mod crash_reporting;
 pub mod error;

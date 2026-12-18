@@ -29,6 +29,14 @@ impl Backend {
         self.inner.orm.as_ref().map(OrmHandle::port)
     }
 
+    /// Tells the ORM server whether the preview's window has focus, so it
+    /// keeps a renderer ready for the preview's tiles while it has.
+    pub fn set_preview_focused(&self, focused: bool) {
+        if let Some(orm) = &self.inner.orm {
+            orm.set_preview_focused(focused);
+        }
+    }
+
     /// The current ORM option values. The stored ones while the server isn't
     /// running.
     #[must_use]

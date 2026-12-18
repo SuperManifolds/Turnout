@@ -11,6 +11,8 @@ pub mod main;
 mod metal;
 pub mod settings;
 
+use std::time::Duration;
+
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AsyncApp, Bounds, Entity, Global, IntoElement, Pixels, Size,
@@ -19,6 +21,8 @@ use gpui_kit::{
 
 /// The Wayland app id: the basename of the installed `Turnout.desktop`.
 const LINUX_APP_ID: &str = "Turnout";
+/// How long after a window's last resize step it keeps its extra drawable.
+const RESIZE_SETTLE: Duration = Duration::from_millis(500);
 
 /// The windows [`show`] keeps one of each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,12 +131,25 @@ fn show<V: 'static>(
 /// drawables per window).
 #[cfg(all(target_os = "macos", not(test)))]
 fn limit_drawables() {
-    let capped = metal::limit_drawables();
+    let capped = metal::set_drawables(metal::MAX_DRAWABLES);
     tracing::debug!("{capped} window layers hold at most two drawables");
 }
 
 #[cfg(not(all(target_os = "macos", not(test))))]
 fn limit_drawables() {}
+
+/// Gives the windows a drawable more while one is being resized, and takes it
+/// back once `settled` resolves (macOS). Returns the task to keep alive until
+/// then; a new resize replaces it, so the count drops once resizing stops.
+pub fn resizing(cx: &mut App) -> Task<()> {
+    #[cfg(all(target_os = "macos", not(test)))]
+    metal::set_drawables(metal::RESIZE_DRAWABLES);
+    let settled = cx.background_executor().timer(RESIZE_SETTLE);
+    cx.spawn(async move |_| {
+        settled.await;
+        limit_drawables();
+    })
+}
 
 /// Window options shared by Turnout's windows: gpui-kit's `TitleBar` draws
 /// the title bar everywhere, and Linux gets client-side decorations.
