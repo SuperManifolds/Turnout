@@ -13,11 +13,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use futures::future::{FutureExt, RemoteHandle};
 use maplibre_native::file_source::{
     ErrorReason, FileSourceType, ResourceKind, ResourceRequest, Response as MlnResponse,
     TokioFileSource, register_tokio_file_source_with_handle,
 };
 use tokio::sync::{OnceCell, Semaphore};
+use turnout_core::tile_cover::TileId;
 
 use crate::server_core::{UnpoisonExt, CONNECT_TIMEOUT, USER_AGENT};
 
@@ -28,6 +30,11 @@ use crate::server_core::{UnpoisonExt, CONNECT_TIMEOUT, USER_AGENT};
 /// viewport takes. Matches the offline vector download, which streams 64
 /// concurrent HTTP/1.1 fetches to the same host without trouble.
 const MAX_CONCURRENT_FETCHES: usize = 64;
+/// Bound speculative vector bodies to 4 MiB in total. Larger tiles go
+/// through the ordinary on-demand path.
+const LOOKAHEAD_TILES: usize = 6;
+const LOOKAHEAD_REQUESTS: usize = 32;
+const LOOKAHEAD_BYTES: usize = 128 * 1024;
 const REQUEST_TIMEOUT_SECS: u64 = 30;
 /// Fallback freshness when the upstream response carries no cache metadata, so
 /// mbgl does not re-fetch unconditionally on every ambient-cache revalidation.
@@ -73,7 +80,73 @@ struct OrmNetworkSource {
     inflight: Mutex<HashMap<String, Arc<OnceCell<MlnResponse>>>>,
 }
 
-impl TokioFileSource for OrmNetworkSource {
+/// A cache miss for a vector source tells us which URL pattern the style
+/// needs at this zoom. Fetch that source for the next few visible tiles
+/// while mbgl is rendering. The next render still checks its disk cache
+/// first. Dropping a remote handle cancels a download the view left behind.
+#[derive(Default)]
+pub(crate) struct Lookahead {
+    current: Option<TileId>,
+    next: Vec<TileId>,
+    pending: HashMap<String, (TileId, RemoteHandle<MlnResponse>)>,
+}
+
+impl Lookahead {
+    pub(crate) fn prepare(&mut self, current: TileId, next: impl Iterator<Item = TileId>) {
+        self.current = Some(current);
+        self.next.clear();
+        self.next.extend(next.take(LOOKAHEAD_TILES));
+        self.pending
+            .retain(|_, (id, _)| *id == current || self.next.contains(id));
+    }
+
+    fn source_prefix<'a>(&self, request: &'a ResourceRequest) -> Option<&'a str> {
+        let current = self.current?;
+        let tile = request.tile.as_ref()?;
+        // Only exact XYZ requests can predict the next URL. Leave overzoom,
+        // revalidations and the other renderer's sources to the normal path.
+        if request.prior_etag.is_some()
+            || request.prior_modified.is_some()
+            || request.prior_expires.is_some()
+            || request.prior_data.is_some()
+            || request.data_range.is_some()
+            || tile.z != current.z as i8
+            || tile.x != current.x as i32
+            || tile.y != current.y as i32
+        {
+            return None;
+        }
+        let prefix = tile.url_template.strip_suffix("/{z}/{x}/{y}")?;
+        if request.url != format!("{prefix}/{}/{}/{}", current.z, current.x, current.y) {
+            return None;
+        }
+        Some(prefix)
+    }
+
+    fn enqueue(&mut self, source: &Arc<OrmNetworkSource>, request: &ResourceRequest, prefix: &str) {
+        for &id in &self.next {
+            if self.pending.len() >= LOOKAHEAD_REQUESTS {
+                break;
+            }
+            let url = format!("{prefix}/{}/{}/{}", id.z, id.x, id.y);
+            self.pending.entry(url).or_insert_with_key(|url| {
+                let source = Arc::clone(source);
+                let mut next = request.clone();
+                next.url.clone_from(url);
+                let (task, handle) = async move { source.fetch(&next, true).await }.remote_handle();
+                tokio::spawn(task);
+                (id, handle)
+            });
+        }
+    }
+}
+
+struct Network {
+    source: Arc<OrmNetworkSource>,
+    downloads: Arc<Mutex<Lookahead>>,
+}
+
+impl TokioFileSource for Network {
     fn can_request(&self, request: &ResourceRequest) -> bool {
         claims(&request.url)
     }
@@ -93,9 +166,40 @@ impl TokioFileSource for OrmNetworkSource {
             tokio::time::sleep(delay).await;
         }
         if request.kind == ResourceKind::Glyphs {
-            return self.glyphs(request).await;
+            return self.source.glyphs(request).await;
         }
-        self.coalesced(request).await
+        let pending = {
+            let mut downloads = self.downloads.lock().unpoison();
+            downloads.source_prefix(&request).map(|prefix| {
+                let handle = downloads.pending.remove(&request.url);
+                (prefix, handle)
+            })
+        };
+        let Some((prefix, handle)) = pending else {
+            return self.source.coalesced(&request).await;
+        };
+        let response = match handle {
+            Some((_, handle)) => {
+                let response = handle.await;
+                if response.error.is_some()
+                    || response.not_modified
+                    || response.expires.is_some_and(|at| at <= SystemTime::now())
+                {
+                    return self.source.coalesced(&request).await;
+                }
+                response
+            }
+            None => self.source.coalesced(&request).await,
+        };
+        // mbgl can start a request for a cached empty tile and cancel it
+        // straight away. Wait for a real response before looking ahead.
+        if response.error.is_none() {
+            self.downloads
+                .lock()
+                .unpoison()
+                .enqueue(&self.source, &request, prefix);
+        }
+        response
     }
 }
 
@@ -133,12 +237,12 @@ impl OrmNetworkSource {
     /// it can't load, so this never returns an error.
     async fn glyphs(&self, request: ResourceRequest) -> MlnResponse {
         let Some((stack, range)) = crate::orm_glyphs::parse_glyph_url(&request.url) else {
-            return self.coalesced(request).await;
+            return self.coalesced(&request).await;
         };
         if let Some(bytes) = crate::orm_glyphs::bundled(&stack, &range) {
             return bundled_glyphs(bytes, request.prior_expires);
         }
-        let response = self.coalesced(request).await;
+        let response = self.coalesced(&request).await;
         if response.error.is_none() && (response.data.is_some() || response.not_modified) {
             return response;
         }
@@ -148,15 +252,18 @@ impl OrmNetworkSource {
 
     /// Fetches `request`, sharing one upstream fetch among identical in-flight
     /// requests; conditional re-validations are fetched on their own.
-    async fn coalesced(&self, request: ResourceRequest) -> MlnResponse {
+    async fn coalesced(&self, request: &ResourceRequest) -> MlnResponse {
         if request.prior_etag.is_some() || request.prior_modified.is_some() {
-            return self.fetch(&request).await;
+            return self.fetch(request, false).await;
         }
         let cell = {
             let mut inflight = self.inflight.lock().unpoison();
             Arc::clone(inflight.entry(request.url.clone()).or_default())
         };
-        let response = cell.get_or_init(|| self.fetch(&request)).await.clone();
+        let response = cell
+            .get_or_init(|| self.fetch(request, false))
+            .await
+            .clone();
         let mut inflight = self.inflight.lock().unpoison();
         if inflight.get(&request.url).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
             inflight.remove(&request.url);
@@ -208,27 +315,31 @@ impl OrmNetworkSource {
     /// with backoff; without that, a single connection blip or 429 on any of a
     /// tile's composite sources fails the whole tile render — in Tile mode
     /// mbgl aborts the render, and the client shows a blank tile.
-    async fn fetch(&self, request: &ResourceRequest) -> MlnResponse {
+    async fn fetch(&self, request: &ResourceRequest, ahead: bool) -> MlnResponse {
         let start = Instant::now();
-        let response = self.fetch_with_retries(request).await;
+        let response = if ahead {
+            self.fetch_once(request, true).await
+        } else {
+            self.fetch_with_retries(request).await
+        };
         crate::telemetry::count_fetch(start.elapsed(), is_failure(&response));
         crate::telemetry::record_fetch(resource_kind(request.kind), start.elapsed(), is_failure(&response));
         response
     }
 
     async fn fetch_with_retries(&self, request: &ResourceRequest) -> MlnResponse {
-        let mut response = self.fetch_once(request).await;
+        let mut response = self.fetch_once(request, false).await;
         for delay_ms in RETRY_BACKOFF_MS {
             if !is_transient(&response) {
                 return response;
             }
             tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
-            response = self.fetch_once(request).await;
+            response = self.fetch_once(request, false).await;
         }
         response
     }
 
-    async fn fetch_once(&self, request: &ResourceRequest) -> MlnResponse {
+    async fn fetch_once(&self, request: &ResourceRequest, ahead: bool) -> MlnResponse {
         let Ok(permit) = Arc::clone(&self.limiter).acquire_owned().await else {
             return MlnResponse::error(ErrorReason::Other, "fetch limiter closed");
         };
@@ -256,7 +367,7 @@ impl OrmNetworkSource {
             Ok(response) => response,
             Err(e) => return MlnResponse::error(send_error_reason(&e), error_chain(&e)),
         };
-        into_mln_response(request, response).await
+        into_mln_response(request, response, ahead).await
     }
 }
 
@@ -475,9 +586,28 @@ fn endpoint_key_of(url: &str, is_tile: bool) -> String {
     url.to_owned()
 }
 
+async fn tile_body(mut response: reqwest::Response, ahead: bool) -> Result<Vec<u8>, String> {
+    if !ahead {
+        return response
+            .bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| e.to_string());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if chunk.len() > LOOKAHEAD_BYTES - bytes.len() {
+            return Err("tile too large for preview lookahead".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 async fn into_mln_response(
     request: &ResourceRequest,
     response: reqwest::Response,
+    ahead: bool,
 ) -> MlnResponse {
     let status = response.status();
     // A 429 is rate limiting, not an endpoint failure, so leave it out of the signal.
@@ -488,9 +618,9 @@ async fn into_mln_response(
     match status.as_u16() {
         200..=203 | 205..=299 => {
             let (etag, expires, must_revalidate) = cache_metadata(response.headers());
-            match response.bytes().await {
+            match tile_body(response, ahead).await {
                 Ok(body) => {
-                    let mut mln = MlnResponse::data(body.to_vec())
+                    let mut mln = MlnResponse::data(body)
                         .with_expires(expires)
                         .with_must_revalidate(must_revalidate);
                     if let Some(etag) = etag {
@@ -498,7 +628,7 @@ async fn into_mln_response(
                     }
                     mln
                 }
-                Err(e) => MlnResponse::error(ErrorReason::Connection, e.to_string()),
+                Err(e) => MlnResponse::error(ErrorReason::Connection, e),
             }
         }
         204 => MlnResponse::no_content(),
@@ -569,11 +699,17 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 /// Registers the shared source as the process-global mbgl `Network` file source.
 /// Must run before any renderer is constructed; `handle`'s runtime must outlive
 /// every renderer.
-pub(crate) fn register(handle: tokio::runtime::Handle) -> Result<(), reqwest::Error> {
+pub(crate) fn register(
+    handle: tokio::runtime::Handle,
+    downloads: Arc<Mutex<Lookahead>>,
+) -> Result<(), reqwest::Error> {
     register_tokio_file_source_with_handle(
         FileSourceType::Network,
         handle,
-        OrmNetworkSource::new()?,
+        Network {
+            source: Arc::new(OrmNetworkSource::new()?),
+            downloads,
+        },
     );
     Ok(())
 }
@@ -581,6 +717,30 @@ pub(crate) fn register(handle: tokio::runtime::Handle) -> Result<(), reqwest::Er
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_lookahead_keeps_only_the_current_and_next_visible_tiles() {
+        let mut downloads = Lookahead::default();
+        let tile = |x| TileId { z: 14, x, y: 5409 };
+        let view = (8580..8600).map(tile);
+        downloads.prepare(tile(8579), view);
+        assert_eq!(downloads.next.len(), LOOKAHEAD_TILES);
+        let mut tasks = Vec::new();
+        for &id in &downloads.next {
+            let (task, handle) = std::future::pending().remote_handle();
+            tasks.push(task);
+            downloads.pending.insert(id.x.to_string(), (id, handle));
+        }
+        downloads.prepare(tile(8582), [tile(8583)].into_iter());
+        assert_eq!(downloads.pending.len(), 2);
+        assert!(downloads.pending.contains_key("8582"));
+        assert!(downloads.pending.contains_key("8583"));
+        // Remote handles for the tiles outside the view were dropped. Only
+        // those tasks can complete without their network future resolving.
+        for (index, task) in tasks.into_iter().enumerate() {
+            assert_eq!(task.now_or_never().is_none(), matches!(index, 2 | 3));
+        }
+    }
 
     #[test]
     fn revalidation_waits_only_for_a_fresh_cached_copy() {

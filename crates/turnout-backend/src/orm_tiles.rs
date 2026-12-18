@@ -15,6 +15,7 @@ use image::{ImageBuffer, Rgba};
 use lru::LruCache;
 use tokio::sync::{oneshot, watch};
 use tower_http::cors::CorsLayer;
+use turnout_core::tile_cover::TileId;
 
 use crate::basemap_tiles::BaseMapTiles;
 use crate::error::{CommandError, CommandResult};
@@ -46,9 +47,8 @@ const ENCODER_COUNT_MAX: usize = 4;
 /// HTTP request-handling threads. Kept modest — handlers are lightweight (lock,
 /// enqueue, await); rendering happens on the dedicated worker threads.
 const HTTP_WORKER_THREADS: usize = 4;
-/// Max pending real (client-driven) render requests. On overflow the oldest is
-/// dropped: with LIFO dispatch the front is the stalest, i.e. tiles panned away
-/// from, so this keeps the queue focused on the current viewport.
+/// Max pending client-driven renders. Protect the centre of the preview and
+/// the most recent NIMBY requests when the queue fills.
 const MAIN_QUEUE_CAP: usize = 64;
 /// Rendered tiles waiting for a PNG encoder. Each holds its raw pixels (1 MiB at
 /// 512 px); a full queue makes the render worker wait for an encoder instead of
@@ -364,7 +364,8 @@ pub(crate) fn extract_panic_message(e: &Box<dyn std::any::Any + Send>) -> String
     "unknown panic".to_string()
 }
 
-/// Two LIFO queues drained newest-first. `main` holds client-driven requests;
+/// `main` serves the preview centre-out (FIFO) and NIMBY newest-first.
+/// The preview drops requests outside the view, NIMBY keeps them open.
 /// `prefetch` holds speculative neighbour tiles and is only drained when `main` is
 /// empty. Both are bounded (see the `*_QUEUE_CAP` constants).
 struct Queues {
@@ -373,10 +374,12 @@ struct Queues {
 }
 
 /// Coalesces in-flight render requests. Workers block on `cv`/`queues`; the HTTP
-/// handler pushes keys to the back and workers pop from the back (LIFO).
+/// handler queues screen tiles at the front and NIMBY tiles at the back.
+/// Workers take the back first.
 struct Dispatch {
     queues: Mutex<Queues>,
     waiters: Mutex<Waiters>,
+    downloads: Arc<Mutex<crate::orm_net::Lookahead>>,
     cv: Condvar,
     /// Set once, under the `queues` lock, when the server stops: workers return
     /// and drop their renderers.
@@ -394,11 +397,44 @@ impl Dispatch {
                 prefetch: VecDeque::new(),
             }),
             waiters: Mutex::new(HashMap::new()),
+            downloads: Arc::default(),
             cv: Condvar::new(),
             stopping: AtomicBool::new(false),
             running: Mutex::new(0),
             stopped: Condvar::new(),
         }
+    }
+
+    /// Only look ahead for the active screen style and level. Queue order
+    /// is render order, and a cancelled request has no open sender.
+    fn prepare_downloads(&self, key: &Key) {
+        let mut downloads = self.downloads.lock().unpoison();
+        let (style, z, x, y) = key;
+        if !split_screen(style).0 {
+            *downloads = crate::orm_net::Lookahead::default();
+            return;
+        }
+        let waiters = self.waiters.lock().unpoison();
+        let queues = self.queues.lock().unpoison();
+        let next = queues.main.iter().rev().filter_map(|k| {
+            if k.1 != *z || k.0 != *style || waiters.get(k)?.iter().all(oneshot::Sender::is_closed)
+            {
+                return None;
+            }
+            Some(TileId {
+                z: k.1,
+                x: k.2,
+                y: k.3,
+            })
+        });
+        downloads.prepare(
+            TileId {
+                z: *z,
+                x: *x,
+                y: *y,
+            },
+            next,
+        );
     }
 
     fn is_stopping(&self) -> bool {
@@ -823,7 +859,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
     tracing::info!(
         "tile renderer at http://127.0.0.1:{PREFERRED_PORT}/{{style}}/{{z}}/{{y}}/{{x}}.png"
     );
-    if let Err(e) = crate::orm_net::register(rt.handle().clone()) {
+    if let Err(e) = crate::orm_net::register(rt.handle().clone(), Arc::clone(&dispatch.downloads)) {
         tracing::warn!("shared network source unavailable ({e}); using mbgl default");
     }
 
@@ -1229,7 +1265,7 @@ fn rebase_style(json: &str, base: &str) -> String {
 }
 
 /// Blocks until a key is available, returning `(key, is_prefetch)`. Real requests
-/// (`main`, newest-first) take priority over speculative prefetches. Returns
+/// (`main`) take priority over speculative prefetches. Returns
 /// [`Popped::Warm`] when `warm` holds with no key queued, and
 /// [`Popped::Stopping`] once the server is stopping.
 fn pop_key_blocking(dispatch: &Dispatch, warm: impl Fn() -> bool) -> Popped {
@@ -1486,6 +1522,8 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
         let next = if let Some((k, is_prefetch)) = try_pop_key(dispatch) {
             Popped::Key(k, is_prefetch)
         } else {
+            // A pan can leave only disconnected requests in the queue.
+            *dispatch.downloads.lock().unpoison() = crate::orm_net::Lookahead::default();
             refresh_generation(&mut renderer, shared, &mut current_gen);
             let warmed = if keep_warm {
                 warm_renderer(&mut renderer, cache_path, shared)
@@ -1610,6 +1648,7 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
             Ok(crop_and_upscale(&parent, z, x, y))
         } else {
             let renderer = renderer.as_mut().expect("just built");
+            dispatch.prepare_downloads(&key);
             renderer.switch_to(&style, shared);
             renderer
                 .renderer
@@ -1785,8 +1824,12 @@ async fn serve_tile(
             // A real request for (style, z) makes any queued prefetch for a different
             // style or zoom dead weight — drop it before enqueuing this request.
             drop_stale_prefetch(&mut q, &style, z);
-            q.main.push_back(key.clone());
-            // Bound the main queue: drop the stalest (front) request and resolve its
+            if screen {
+                q.main.push_front(key.clone());
+            } else {
+                q.main.push_back(key.clone());
+            }
+            // Drop the lowest priority request at the front and resolve its
             // waiters as `Evicted` so the client retries rather than waiting out the timeout.
             if q.main.len() > MAIN_QUEUE_CAP
                 && let Some(stale) = q.main.pop_front()
@@ -1796,9 +1839,9 @@ async fn serve_tile(
                     let _ = s.send(TileResult::Evicted);
                 }
             }
-            // Only prefetch once the workers have caught up, so it never competes
-            // with real requests during an active pan.
-            let prefetched = if q.main.len() <= state.worker_count {
+            // The preview knows the exact cover and cancels requests as it
+            // moves. A speculative ring would render cancelled tiles anyway.
+            let prefetched = if !screen && q.main.len() <= state.worker_count {
                 enqueue_prefetch_ring(&mut q, &waiters, &state.cache, &key)
             } else {
                 0
@@ -2173,6 +2216,35 @@ mod tests {
             State(Arc::clone(state)),
         ))
         .status()
+    }
+
+    #[test]
+    fn preview_queue_preserves_arrival_order_without_a_prefetch_ring() {
+        let state = test_state();
+        block_on(async {
+            let request = |x: &str| {
+                serve_tile(
+                    Path(("orm".into(), 14, 5409, x.into())),
+                    RawQuery(None),
+                    State(Arc::clone(&state)),
+                )
+            };
+            let mut centre = std::pin::pin!(request("8580@1x.png"));
+            let mut edge = std::pin::pin!(request("8581@1x.png"));
+            assert!(futures::poll!(&mut centre).is_pending());
+            assert!(futures::poll!(&mut edge).is_pending());
+            let pop = || try_pop_key(&state.dispatch).map(|(key, _)| key.2);
+            assert_eq!(pop(), Some(8580));
+            assert_eq!(pop(), Some(8581));
+            assert_eq!(pop(), None);
+
+            let mut earlier = std::pin::pin!(request("8582.png"));
+            let mut latest = std::pin::pin!(request("8583.png"));
+            assert!(futures::poll!(&mut earlier).is_pending());
+            assert!(futures::poll!(&mut latest).is_pending());
+            assert_eq!(pop(), Some(8583));
+            assert_eq!(pop(), Some(8582));
+        });
     }
 
     #[test]

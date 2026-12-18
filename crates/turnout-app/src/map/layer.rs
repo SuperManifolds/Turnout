@@ -16,8 +16,9 @@ pub const ORM_MAX_ZOOM: u8 = 19;
 pub const GROUP_MAX_ZOOM: u8 = 22;
 /// Opacity of the rail overlay over the base map.
 pub const ORM_OPACITY: f32 = 0.85;
-/// Concurrent requests per layer. ORM gets a quarter of its 64-entry queue.
-const ORM_IN_FLIGHT: usize = 16;
+/// Keep the single ORM renderer and its vector downloads fed without
+/// letting a burst of unordered HTTP arrivals spread across the view.
+const ORM_IN_FLIGHT: usize = 8;
 const GROUP_IN_FLIGHT: usize = 6;
 pub(crate) const BASE_IN_FLIGHT: usize = 6;
 /// Shown under the map for the rail overlay.
@@ -141,7 +142,7 @@ impl Layer {
             revision: 0,
             previous_revision: None,
             max_in_flight: ORM_IN_FLIGHT,
-            newest_first: true,
+            newest_first: false,
             attribution: ORM_ATTRIBUTION,
         }
     }
