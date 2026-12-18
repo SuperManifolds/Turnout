@@ -141,7 +141,35 @@ pub fn lru_cache<K: Hash + Eq, V>(capacity: usize) -> Mutex<LruCache<K, V>> {
 /// stripe, so no op ever holds two stripe locks). Values are [`Bytes`] so a get or
 /// put shares the buffer by refcount instead of copying the tile.
 pub struct TileCache<K> {
-    stripes: Vec<Mutex<LruCache<K, Bytes>>>,
+    stripes: Vec<Mutex<Stripe<K>>>,
+}
+
+/// One shard of a [`TileCache`]: its tiles, their summed length, and the most
+/// bytes it keeps before evicting the least recently used.
+struct Stripe<K> {
+    tiles: LruCache<K, Bytes>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl<K: Hash + Eq> Stripe<K> {
+    fn put(&mut self, key: K, value: Bytes) {
+        self.bytes += value.len();
+        if let Some((_, old)) = self.tiles.push(key, value) {
+            self.bytes -= old.len();
+        }
+        while self.bytes > self.max_bytes {
+            let Some((_, old)) = self.tiles.pop_lru() else {
+                break;
+            };
+            self.bytes -= old.len();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.tiles.clear();
+        self.bytes = 0;
+    }
 }
 
 impl<K: Hash + Eq> TileCache<K> {
@@ -152,10 +180,42 @@ impl<K: Hash + Eq> TileCache<K> {
         let stripes = stripes.max(1);
         let per_stripe = (total_capacity / stripes).max(1);
         let cap = NonZeroUsize::new(per_stripe).expect("nonzero cache capacity");
-        Self { stripes: (0..stripes).map(|_| Mutex::new(LruCache::new(cap))).collect() }
+        Self::from_stripes(stripes, || Stripe {
+            tiles: LruCache::new(cap),
+            bytes: 0,
+            max_bytes: usize::MAX,
+        })
     }
 
-    fn stripe(&self, key: &K) -> &Mutex<LruCache<K, Bytes>> {
+    /// A cache holding up to `max_bytes` of tile bytes, whatever their count, split
+    /// evenly across `stripes` independently-locked shards (at least one).
+    #[must_use]
+    pub fn with_max_bytes(max_bytes: usize, stripes: usize) -> Self {
+        let stripes = stripes.max(1);
+        let per_stripe = max_bytes / stripes;
+        Self::from_stripes(stripes, || Stripe {
+            tiles: LruCache::unbounded(),
+            bytes: 0,
+            max_bytes: per_stripe,
+        })
+    }
+
+    fn from_stripes(stripes: usize, stripe: impl Fn() -> Stripe<K>) -> Self {
+        Self {
+            stripes: (0..stripes).map(|_| Mutex::new(stripe())).collect(),
+        }
+    }
+
+    /// The summed length of every cached tile.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.stripes
+            .iter()
+            .map(|stripe| stripe.lock().unpoison().bytes)
+            .sum()
+    }
+
+    fn stripe(&self, key: &K) -> &Mutex<Stripe<K>> {
         if self.stripes.len() == 1 {
             return &self.stripes[0];
         }
@@ -165,11 +225,11 @@ impl<K: Hash + Eq> TileCache<K> {
     }
 
     pub fn get(&self, key: &K) -> Option<Bytes> {
-        self.stripe(key).lock().unpoison().get(key).cloned()
+        self.stripe(key).lock().unpoison().tiles.get(key).cloned()
     }
 
     pub fn contains(&self, key: &K) -> bool {
-        self.stripe(key).lock().unpoison().contains(key)
+        self.stripe(key).lock().unpoison().tiles.contains(key)
     }
 
     pub fn put(&self, key: K, value: Bytes) {
@@ -328,6 +388,64 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(RETRY_AFTER, HeaderValue::from_static("Wed, 21 Oct 2025 07:28:00 GMT"));
         assert_eq!(parse_retry_after(&headers), None);
+    }
+
+    fn tile(len: usize) -> Bytes {
+        Bytes::from(vec![0u8; len])
+    }
+
+    #[test]
+    fn a_byte_bounded_cache_evicts_the_least_recently_used_past_its_budget() {
+        let cache = TileCache::with_max_bytes(300, 1);
+        cache.put(1, tile(100));
+        cache.put(2, tile(100));
+        cache.put(3, tile(100));
+        assert!(cache.get(&1).is_some(), "touch 1 so 2 is the oldest");
+        cache.put(4, tile(100));
+        assert_eq!(cache.bytes(), 300);
+        assert!(!cache.contains(&2));
+        assert!([1, 3, 4].iter().all(|key| cache.contains(key)));
+        cache.put(5, tile(250));
+        assert_eq!(
+            cache.bytes(),
+            250,
+            "a big tile pushes out as many as it needs"
+        );
+        assert!(cache.contains(&5));
+    }
+
+    #[test]
+    fn replacing_a_tile_counts_only_the_new_bytes() {
+        let cache = TileCache::with_max_bytes(1000, 1);
+        cache.put(1, tile(100));
+        cache.put(1, tile(40));
+        assert_eq!(cache.bytes(), 40);
+        cache.put_if(1, tile(70), || true);
+        assert_eq!(cache.bytes(), 70);
+        cache.put_if(2, tile(70), || false);
+        assert_eq!(cache.bytes(), 70, "a skipped insert adds nothing");
+        cache.clear();
+        assert_eq!(cache.bytes(), 0);
+        assert!(!cache.contains(&1));
+    }
+
+    #[test]
+    fn a_byte_budget_is_split_across_stripes() {
+        let cache = TileCache::with_max_bytes(800, 8);
+        for key in 0..64 {
+            cache.put(key, tile(50));
+        }
+        assert!(cache.bytes() <= 800, "{} bytes", cache.bytes());
+    }
+
+    #[test]
+    fn a_count_bounded_cache_keeps_its_entry_count() {
+        let cache = TileCache::new(2, 1);
+        cache.put(1, tile(10));
+        cache.put(2, tile(20));
+        cache.put(3, tile(30));
+        assert!(!cache.contains(&1));
+        assert_eq!(cache.bytes(), 50, "the evicted tile's bytes leave with it");
     }
 
     /// Records each event's level and message.
