@@ -55,6 +55,8 @@ pub enum UrlTemplate {
     },
     /// A CARTO raster style, with `@2x` tiles for ratio 2.
     Carto { style: &'static str, key: String },
+    /// The base map the local ORM server renders: `/basemap/{theme}/{z}/{y}/{x}.png`.
+    BaseMap { port: u16, theme: &'static str },
 }
 
 /// CARTO's tile hosts, spread over by tile position.
@@ -80,6 +82,10 @@ impl UrlTemplate {
                     format!("{path}?{query}")
                 }
             }
+            UrlTemplate::BaseMap { port, theme } => format!(
+                "http://127.0.0.1:{port}/basemap/{theme}/{}/{}/{}.png",
+                id.z, id.y, id.x
+            ),
             UrlTemplate::Carto { style, key } => {
                 let host = CARTO_HOSTS[((id.x + id.y) % 4) as usize];
                 let scale = if ratio >= 2 { "@2x" } else { "" };
@@ -111,6 +117,9 @@ pub struct Layer {
     /// The revision before the last bump, whose tiles are still drawn as fallback.
     pub previous_revision: Option<u64>,
     pub max_in_flight: usize,
+    /// The server renders the newest request first, so the map sends the
+    /// centre's tiles last.
+    pub newest_first: bool,
     pub attribution: &'static [&'static str],
 }
 
@@ -134,6 +143,7 @@ impl Layer {
             revision: 0,
             previous_revision: None,
             max_in_flight: ORM_IN_FLIGHT,
+            newest_first: true,
             attribution: ORM_ATTRIBUTION,
         }
     }
@@ -153,6 +163,7 @@ impl Layer {
             revision: group.revision,
             previous_revision: None,
             max_in_flight: GROUP_IN_FLIGHT,
+            newest_first: false,
             attribution: &[],
         }
     }

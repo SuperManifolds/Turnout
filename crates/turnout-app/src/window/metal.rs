@@ -1,6 +1,9 @@
 //! Caps each window's `CAMetalLayer` at two drawables. GPUI creates the layer
 //! with three, and each drawable of a 1512x982 @2x window holds 23.8 MB for
 //! the window's whole life. Two were measured to draw as fast while panning.
+//! A live resize presents each frame with the window's transaction, and with
+//! two drawables most of each frame waited in `nextDrawable`, so the layers get
+//! three while a window is being resized and two again once it settles.
 //!
 //! GPUI doesn't expose the layer, so this walks the app's `NSWindow`s through
 //! the Objective-C runtime: GPUI's view is a subview of each window's content
@@ -11,7 +14,9 @@
 use std::ffi::{CStr, c_char, c_void};
 
 /// Drawables each window's layer may hold.
-const MAX_DRAWABLES: usize = 2;
+pub const MAX_DRAWABLES: usize = 2;
+/// Drawables while a window is being resized.
+pub const RESIZE_DRAWABLES: usize = 3;
 /// How deep below a content view GPUI's view is looked for.
 const MAX_VIEW_DEPTH: usize = 2;
 
@@ -25,9 +30,10 @@ unsafe extern "C" {
     fn objc_msgSend();
 }
 
-/// Caps the drawables of every open window's Metal layer and returns how many
-/// layers it found. Call on the main thread, as GPUI's callbacks run.
-pub fn limit_drawables() -> usize {
+/// Sets every open window's Metal layer to hold at most `count` drawables and
+/// returns how many layers it set. Call on the main thread, as GPUI's
+/// callbacks run.
+pub fn set_drawables(count: usize) -> usize {
     // SAFETY: every message goes to an object of the class that defines it
     // (`NSApplication`, `NSArray`, `NSWindow`, `NSView`, `CAMetalLayer`, the
     // last checked with `isKindOfClass:`), with the argument and return types
@@ -40,14 +46,15 @@ pub fn limit_drawables() -> usize {
         let app = send(class(c"NSApplication"), c"sharedApplication");
         array(send(app, c"windows"))
             .into_iter()
-            .map(|window| limit_view(send(window, c"contentView"), metal, MAX_VIEW_DEPTH))
+            .map(|window| limit_view(send(window, c"contentView"), metal, count, MAX_VIEW_DEPTH))
             .sum()
     }
 }
 
-/// Caps `view`'s layer when it is a `CAMetalLayer`, and those of its subviews
-/// down to `depth` levels. Returns how many layers it capped.
-unsafe fn limit_view(view: Id, metal: Id, depth: usize) -> usize {
+/// Caps `view`'s layer at `count` drawables when it is a `CAMetalLayer`, and
+/// those of its subviews down to `depth` levels. Returns how many layers it
+/// capped.
+unsafe fn limit_view(view: Id, metal: Id, count: usize, depth: usize) -> usize {
     if view.is_null() {
         return 0;
     }
@@ -56,8 +63,8 @@ unsafe fn limit_view(view: Id, metal: Id, depth: usize) -> usize {
         let layer = send(view, c"layer");
         let mut capped = 0;
         if !layer.is_null() && is_kind_of(layer, metal) {
-            set_count(layer, MAX_DRAWABLES);
-            capped += usize::from(drawable_count(layer) == MAX_DRAWABLES);
+            set_count(layer, count);
+            capped += usize::from(drawable_count(layer) == count);
         }
         if depth == 0 {
             return capped;
@@ -65,7 +72,7 @@ unsafe fn limit_view(view: Id, metal: Id, depth: usize) -> usize {
         capped
             + array(send(view, c"subviews"))
                 .into_iter()
-                .map(|subview| limit_view(subview, metal, depth - 1))
+                .map(|subview| limit_view(subview, metal, count, depth - 1))
                 .sum::<usize>()
     }
 }

@@ -79,11 +79,7 @@ pub enum TileMapEvent {
 }
 
 /// One layer's draw list for a frame.
-#[derive(Clone)]
-pub(crate) struct LayerPaint {
-    pub opacity: f32,
-    pub ops: Vec<paint::Sprite>,
-}
+pub(crate) type LayerPaint = Vec<paint::Sprite>;
 
 pub struct TileMap {
     services: MapServices,
@@ -322,14 +318,7 @@ impl TileMap {
     }
 
     fn viewport(&self) -> Option<Viewport> {
-        let (w, h) = (
-            f64::from(f32::from(self.bounds.size.width)),
-            f64::from(f32::from(self.bounds.size.height)),
-        );
-        (w > 0.0 && h > 0.0).then_some(Viewport {
-            width: w,
-            height: h,
-        })
+        viewport_of(self.bounds)
     }
 
     /// The layers drawn this frame, bottom first.
@@ -368,6 +357,13 @@ impl TileMap {
         for dropped in self.store.drop_revisions(layer.key, &keep) {
             self.requests.remove(&dropped);
         }
+    }
+
+    /// Plans this frame's draw lists at `bounds`, the map's bounds in this
+    /// frame's layout, so a resize draws at the new size in the same frame.
+    fn plan_at(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) -> Vec<LayerPaint> {
+        self.bounds = bounds;
+        self.plan_frame(cx)
     }
 
     /// Plans this frame's draw lists and starts the fetches it needs.
@@ -423,10 +419,7 @@ impl TileMap {
                     })
                 })
                 .collect();
-            paints.push(LayerPaint {
-                opacity: layer.opacity,
-                ops: sprites,
-            });
+            paints.push(sprites);
 
             for cell in &cells {
                 let key = TileKey {
@@ -470,9 +463,8 @@ impl TileMap {
                 .take(room)
                 .copied()
                 .collect();
-            if layer.key == LayerKey::Orm {
-                // The ORM server takes the newest request first: send the
-                // farthest first so the centre renders first.
+            if layer.newest_first {
+                // Send the farthest first so the centre renders first.
                 due.reverse();
             }
             for key in due {
@@ -706,13 +698,18 @@ impl TileMap {
         }
         cx.stop_propagation();
     }
+}
 
-    fn set_bounds(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
-        if bounds != self.bounds {
-            self.bounds = bounds;
-            cx.notify();
-        }
-    }
+/// The viewport of map bounds, `None` before the first layout.
+fn viewport_of(bounds: Bounds<Pixels>) -> Option<Viewport> {
+    let (w, h) = (
+        f64::from(f32::from(bounds.size.width)),
+        f64::from(f32::from(bounds.size.height)),
+    );
+    (w > 0.0 && h > 0.0).then_some(Viewport {
+        width: w,
+        height: h,
+    })
 }
 
 /// A `Rect` in map-local logical pixels as window bounds.

@@ -16,6 +16,7 @@ use lru::LruCache;
 use tokio::sync::{oneshot, watch};
 use tower_http::cors::CorsLayer;
 
+use crate::basemap_tiles::BaseMapTiles;
 use crate::error::{CommandError, CommandResult};
 use crate::orm_watchdog::{RenderWatch, WATCHDOG_INTERVAL, WorkerSlot};
 use crate::server_core::{self, UnpoisonExt};
@@ -202,7 +203,7 @@ fn png_cache() -> TileCache {
 /// tile cache counts a tile's length, while a [`Bytes`] made from a `Vec` keeps
 /// the whole allocation: untrimmed, an empty 1 KB tile would hold
 /// [`PNG_BUFFER_START`] and a large one up to twice its length.
-fn encode_png(raw: &RawImage) -> Option<Vec<u8>> {
+pub(crate) fn encode_png(raw: &RawImage) -> Option<Vec<u8>> {
     let mut png = Vec::with_capacity(PNG_BUFFER_START);
     let encoder =
         image::codecs::png::PngEncoder::new_with_quality(&mut png, PNG_COMPRESSION, PNG_FILTER);
@@ -467,6 +468,9 @@ struct OrmShared {
     renderer_built: AtomicBool,
     /// When NIMBY Rails last used each link.
     nimby: NimbyActivity,
+    /// Whether the preview's window has focus. While it has, workers keep
+    /// their renderers when idle and build one ahead of the first tile.
+    preview_focused: AtomicBool,
 }
 
 impl OrmShared {
@@ -598,6 +602,7 @@ struct OrmTileState {
     dispatch: Arc<Dispatch>,
     shared: Arc<OrmShared>,
     watch: Arc<RenderWatch<Key>>,
+    basemap: Arc<BaseMapTiles>,
     /// Number of render workers; the prefetch/wake heuristics in `serve_tile`
     /// scale their thresholds off it.
     worker_count: usize,
@@ -608,6 +613,7 @@ pub struct OrmHandle {
     shared: Arc<OrmShared>,
     cache: Arc<TileCache>,
     dispatch: Arc<Dispatch>,
+    basemap: Arc<BaseMapTiles>,
 }
 
 /// Stops the render workers along with the HTTP server.
@@ -623,6 +629,7 @@ impl OrmHandle {
     /// call returns at once.
     pub fn stop(&self) {
         self.dispatch.stop_workers(WORKER_STOP_TIMEOUT);
+        self.basemap.stop();
     }
 
     /// Why the render backend disabled itself after a runtime warm-up failure, or
@@ -684,6 +691,19 @@ impl OrmHandle {
     #[must_use]
     pub fn orm_options(&self) -> serde_json::Map<String, serde_json::Value> {
         self.shared.orm_state.read().unpoison().clone()
+    }
+
+    /// Tells the render workers whether the preview's window has focus. With
+    /// focus they keep their renderers through idle spells and an idle worker
+    /// builds one at once, so the preview's next tiles skip the style load.
+    pub fn set_preview_focused(&self, focused: bool) {
+        let was = self.shared.preview_focused.swap(focused, Ordering::SeqCst);
+        if focused && !was {
+            // Under the queue lock, so a worker between its check and its wait
+            // can't miss the wake-up.
+            let _queues = self.dispatch.queues.lock().unpoison();
+            self.dispatch.cv.notify_all();
+        }
     }
 
     /// When NIMBY Rails last used each ORM link this run, one entry per link.
@@ -772,10 +792,14 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
         renderer_built: AtomicBool::new(false),
         trim_requested_at: Mutex::new(None),
         nimby: NimbyActivity::new(),
+        preview_focused: AtomicBool::new(false),
     });
 
     let shared_cache_path = cache_dir.join("shared.db");
     enable_wal(&shared_cache_path);
+    let basemap_cache_path = cache_dir.join("basemap.db");
+    enable_wal(&basemap_cache_path);
+    let basemap = BaseMapTiles::new(basemap_cache_path);
 
     // The runtime serves HTTP and hosts the shared network file source the render
     // workers' mbgl instances fetch through, so it must exist — and the source must
@@ -879,6 +903,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
         dispatch: Arc::clone(&dispatch),
         shared: Arc::clone(&shared),
         watch,
+        basemap: Arc::clone(&basemap),
         worker_count,
     });
 
@@ -890,7 +915,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
             rt.block_on(run_server(listener, state2, shutdown_rx));
         })?;
 
-    Ok(OrmHandle { _shutdown_tx: shutdown_tx, shared, cache, dispatch })
+    Ok(OrmHandle { _shutdown_tx: shutdown_tx, shared, cache, dispatch, basemap })
 }
 
 /// Starts render worker `i`, restarting it after a panic up to [`MAX_WORKER_RESTARTS`] times.
@@ -996,6 +1021,7 @@ async fn run_server(
         .route("/tilejson.json", get(serve_tilejson))
         .route("/{style}/tilejson.json", get(serve_style_tilejson))
         .route("/{style}/{z}/{y}/{x_png}", get(serve_tile))
+        .route("/basemap/{theme}/{z}/{y}/{x_png}", get(serve_basemap))
         .layer(CorsLayer::permissive())
         .with_state(state);
 
@@ -1178,19 +1204,23 @@ fn rebase_style(json: &str, base: &str) -> String {
 }
 
 /// Blocks until a key is available, returning `(key, is_prefetch)`. Real requests
-/// (`main`, newest-first) take priority over speculative prefetches.
-/// `None` once the server is stopping.
-fn pop_key_blocking(dispatch: &Dispatch) -> Option<(Key, bool)> {
+/// (`main`, newest-first) take priority over speculative prefetches. Returns
+/// [`Popped::Warm`] when `warm` holds with no key queued, and
+/// [`Popped::Stopping`] once the server is stopping.
+fn pop_key_blocking(dispatch: &Dispatch, warm: impl Fn() -> bool) -> Popped {
     let mut q = dispatch.queues.lock().unpoison();
     loop {
         if dispatch.is_stopping() {
-            return None;
+            return Popped::Stopping;
         }
         if let Some(k) = q.main.pop_back() {
-            return Some((k, false));
+            return Popped::Key(k, false);
         }
         if let Some(k) = q.prefetch.pop_back() {
-            return Some((k, true));
+            return Popped::Key(k, true);
+        }
+        if warm() {
+            return Popped::Warm;
         }
         q = dispatch.cv.wait(q).unpoison();
     }
@@ -1200,6 +1230,8 @@ fn pop_key_blocking(dispatch: &Dispatch) -> Option<(Key, bool)> {
 enum Popped {
     Key(Key, bool),
     TimedOut,
+    /// The preview's window took focus: build the renderer before its tiles.
+    Warm,
     Stopping,
 }
 
@@ -1230,19 +1262,21 @@ fn pop_key_timeout(dispatch: &Dispatch, timeout: Duration) -> Popped {
 }
 
 /// Waits for the next key. A worker holding a renderer waits up to
-/// [`RENDERER_IDLE`], then drops it, stops keeping one warm, and waits on.
-/// `None` once the server is stopping.
+/// [`RENDERER_IDLE`], then drops it and stops keeping one warm, unless the
+/// preview's window has focus, where the next tile is likely. A worker without
+/// one returns [`Popped::Warm`] when the window has focus and `may_warm`.
+/// Never returns [`Popped::TimedOut`].
 fn wait_for_key(
     id: usize,
     dispatch: &Dispatch,
     renderer: &mut Option<StyleRenderer>,
     keep_warm: &mut bool,
     shared: &OrmShared,
-) -> Option<(Key, bool)> {
-    if renderer.is_some() {
+    may_warm: bool,
+) -> Popped {
+    while renderer.is_some() {
         match pop_key_timeout(dispatch, RENDERER_IDLE) {
-            Popped::Key(key, is_prefetch) => return Some((key, is_prefetch)),
-            Popped::Stopping => return None,
+            Popped::TimedOut if shared.preview_focused.load(Ordering::SeqCst) => {}
             Popped::TimedOut => {
                 tracing::debug!(
                     "worker {id} idle for {}s, dropping its renderer",
@@ -1251,9 +1285,12 @@ fn wait_for_key(
                 drop_renderer(renderer, shared);
                 *keep_warm = false;
             }
+            popped => return popped,
         }
     }
-    pop_key_blocking(dispatch)
+    pop_key_blocking(dispatch, || {
+        may_warm && shared.preview_focused.load(Ordering::SeqCst)
+    })
 }
 
 /// Non-blocking variant of `pop_key_blocking`: returns `None` when both queues are
@@ -1421,8 +1458,8 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
         }
         // When both queues are empty, build the renderer if it should be warm,
         // then re-check so a real request never waits behind a style build.
-        let next = if let Some(k) = try_pop_key(dispatch) {
-            Some(k)
+        let next = if let Some((k, is_prefetch)) = try_pop_key(dispatch) {
+            Popped::Key(k, is_prefetch)
         } else {
             refresh_generation(&mut renderer, shared, &mut current_gen);
             let warmed = if keep_warm {
@@ -1432,11 +1469,13 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
             };
             match warmed {
                 Ok(true) => continue,
-                Ok(false) => wait_for_key(id, dispatch, &mut renderer, &mut keep_warm, shared),
+                Ok(false) => {
+                    wait_for_key(id, dispatch, &mut renderer, &mut keep_warm, shared, true)
+                }
                 // Short of GPU memory: skip warming and serve requests as they come.
                 Err((BuildFailure::FailTile, e)) => {
                     tracing::debug!("worker {id}: warm-up build failed, waiting for requests: {e}");
-                    wait_for_key(id, dispatch, &mut renderer, &mut keep_warm, shared)
+                    wait_for_key(id, dispatch, &mut renderer, &mut keep_warm, shared, false)
                 }
                 Err((BuildFailure::Disable, e)) => {
                     // The graphics backend can't initialize; ORM can't render.
@@ -1449,8 +1488,13 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
                 }
             }
         };
-        let Some((key, is_prefetch)) = next else {
-            return;
+        let (key, is_prefetch) = match next {
+            Popped::Key(key, is_prefetch) => (key, is_prefetch),
+            Popped::Warm => {
+                keep_warm = true;
+                continue;
+            }
+            Popped::TimedOut | Popped::Stopping => return,
         };
         keep_warm = true;
         let style = Arc::clone(&key.0);
@@ -1766,6 +1810,14 @@ async fn serve_tile(
     }
 }
 
+/// A base map tile for the preview (see [`crate::basemap_tiles`]).
+async fn serve_basemap(
+    Path((theme, z, y, x_png)): Path<(String, u8, u32, String)>,
+    State(state): State<Arc<OrmTileState>>,
+) -> Response {
+    crate::basemap_tiles::serve(&state.basemap, &theme, z, y, &x_png).await
+}
+
 /// A tile response, noted as served to NIMBY Rails unless it is a screen tile.
 fn served_tile(
     state: &OrmTileState,
@@ -1907,6 +1959,48 @@ mod tests {
     }
 
     #[test]
+    fn focusing_the_preview_wakes_an_idle_worker_to_build_its_renderer() {
+        let state = test_state();
+        let handle = OrmHandle {
+            _shutdown_tx: watch::channel(false).0,
+            shared: Arc::clone(&state.shared),
+            cache: Arc::clone(&state.cache),
+            dispatch: Arc::clone(&state.dispatch),
+            basemap: Arc::clone(&state.basemap),
+        };
+        let (dispatch, shared) = (Arc::clone(&state.dispatch), Arc::clone(&state.shared));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let popped =
+                pop_key_blocking(&dispatch, || shared.preview_focused.load(Ordering::SeqCst));
+            let _ = done_tx.send(matches!(popped, Popped::Warm));
+        });
+        handle.set_preview_focused(true);
+        let warmed = done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the worker woke");
+        assert!(warmed, "an idle worker is told to build its renderer");
+        worker.join().expect("worker thread");
+        handle.set_preview_focused(false);
+        assert!(!state.shared.preview_focused.load(Ordering::SeqCst));
+        handle.dispatch.stop_workers(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_wait_asked_to_warm_returns_at_once_and_a_queued_key_comes_first() {
+        let dispatch = Dispatch::new();
+        assert!(matches!(pop_key_blocking(&dispatch, || true), Popped::Warm));
+        let key: Key = (Arc::from("orm"), 3, 1, 2);
+        dispatch
+            .queues
+            .lock()
+            .unpoison()
+            .main
+            .push_back(key.clone());
+        assert!(matches!(pop_key_blocking(&dispatch, || true), Popped::Key(k, false) if k == key));
+    }
+
+    #[test]
     fn stopping_wakes_idle_workers_and_waits_for_them() {
         let dispatch = Arc::new(Dispatch::new());
         let workers: Vec<_> = (0..3)
@@ -1914,9 +2008,9 @@ mod tests {
                 *dispatch.running.lock().unpoison() += 1;
                 let dispatch = Arc::clone(&dispatch);
                 std::thread::spawn(move || {
-                    let popped = pop_key_blocking(&dispatch);
+                    let popped = pop_key_blocking(&dispatch, || false);
                     dispatch.worker_ended();
-                    popped.is_none()
+                    matches!(popped, Popped::Stopping)
                 })
             })
             .collect();
@@ -1940,6 +2034,7 @@ mod tests {
             renderer_built: AtomicBool::new(false),
             trim_requested_at: Mutex::new(None),
             nimby: NimbyActivity::new(),
+            preview_focused: AtomicBool::new(false),
         }
     }
 
@@ -2007,6 +2102,7 @@ mod tests {
             dispatch: Arc::new(Dispatch::new()),
             shared: Arc::new(test_shared()),
             watch: Arc::new(RenderWatch::new(WORKER_COUNT)),
+            basemap: BaseMapTiles::new(PathBuf::from("unused.db")),
             worker_count: WORKER_COUNT,
         })
     }
@@ -2076,6 +2172,7 @@ mod tests {
             shared: Arc::clone(&state.shared),
             cache: Arc::clone(&state.cache),
             dispatch: Arc::clone(&state.dispatch),
+            basemap: Arc::clone(&state.basemap),
         };
         handle.set_orm_options(
             json!({"tracks": "maxspeed", "theme": "dark"})
@@ -2129,6 +2226,7 @@ mod tests {
             shared: Arc::new(test_shared()),
             cache: Arc::new(png_cache()),
             dispatch: Arc::new(Dispatch::new()),
+            basemap: BaseMapTiles::new(PathBuf::from("unused.db")),
         };
         let generation = || handle.shared.generation.load(Ordering::SeqCst);
         let preset = json!({"tracks": "speed", "signals": ["main"], "platforms": "none"});
