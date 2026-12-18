@@ -4,10 +4,7 @@ use std::rc::Rc;
 
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{
-    AppContext, Context, Entity, InteractiveElement, IntoElement, Render, TestAppContext,
-    TestSupportExt, Window, WindowHandle, div, px, size,
-};
+use gpui_kit::{AppContext, Entity, TestAppContext, WindowHandle, px, size};
 
 use super::fake::{FakeSettings, SERVER_PROBLEM, sample_settings};
 use super::model::{AppSettings, MapTheme};
@@ -102,6 +99,16 @@ fn every_page_renders_and_looking_saves_nothing(cx: &mut TestAppContext) {
         fixture.show(category, cx);
     }
     assert_eq!(fixture.backend.saves(), Vec::<AppSettings>::new());
+}
+
+#[gpui_kit::test]
+fn keep_running_can_be_disabled_in_general(cx: &mut TestAppContext) {
+    let fixture = open(cx, AppSettings::default());
+    fixture.show(SettingsCategory::General, cx);
+    fixture.click("keep-running", cx);
+    assert!(!fixture.backend.settings_for_reopen().keep_running);
+    fixture.click("keep-running", cx);
+    assert!(fixture.backend.settings_for_reopen().keep_running);
 }
 
 #[gpui_kit::test]
@@ -271,24 +278,41 @@ fn map_data_holds_the_server_and_apple_maps_groups(cx: &mut TestAppContext) {
     assert!(fixture.has("apple-auto-refresh", cx));
 }
 
-/// Stands in for the updater's section of the General page's Updates group.
-struct UpdatesProbe;
-
-impl Render for UpdatesProbe {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().id("updates-probe").test_support()
-    }
-}
-
 #[gpui_kit::test]
 fn the_general_page_shows_the_updaters_section(cx: &mut TestAppContext) {
+    use super::updates::{CHECK_NOW_ID, ExampleUpdates, TOGGLE_ID};
     let fixture = open(cx, sample_settings());
     fixture.show(SettingsCategory::General, cx);
     assert!(fixture.has(super::pages::UPDATES_ID, cx));
-    assert!(!fixture.has("updates-probe", cx));
-    let probe = cx.new(|_| UpdatesProbe);
-    fixture
-        .pages
-        .update(cx, |pages, cx| pages.set_updates_section(probe.into(), cx));
-    assert!(fixture.has("updates-probe", cx));
+    assert!(!fixture.has(TOGGLE_ID, cx));
+    let section = cx.new(|_| ExampleUpdates {
+        enabled: true,
+        checked: false,
+    });
+    fixture.pages.update(cx, |pages, cx| {
+        pages.set_updates_section(section.clone().into(), cx);
+    });
+    fixture.click(TOGGLE_ID, cx);
+    assert!(!section.read_with(cx, |state, _| state.enabled));
+    fixture.click(CHECK_NOW_ID, cx);
+    assert!(fixture.has("up-to-date", cx));
+    assert_eq!(fixture.backend.saves(), Vec::<AppSettings>::new());
+}
+
+#[gpui_kit::test]
+fn automatic_refresh_shows_errors_and_reloads_the_saved_apple_key(cx: &mut TestAppContext) {
+    use super::{AppleRefreshResult, SettingsBackend};
+    let fixture = open(cx, sample_settings());
+    fixture.show(SettingsCategory::MapData, cx);
+    fixture.click("apple-auto-refresh", cx);
+    cx.update(|cx| cx.set_global(AppleRefreshResult(Err("Service unavailable".into()))));
+    assert!(fixture.has("apple-refresh-failed", cx));
+    futures::executor::block_on(fixture.backend.refresh_apple_key()).expect("fake refresh");
+    cx.update(|cx| cx.set_global(AppleRefreshResult(Ok(()))));
+    assert!(fixture.has("apple-refreshed", cx));
+    fixture.click("apple-auto-refresh", cx);
+    assert_eq!(
+        fixture.last_save().apple.map_version.as_deref(),
+        Some("10518")
+    );
 }

@@ -77,9 +77,11 @@ impl Default for AppleMaps {
 
 /// Every setting the settings window edits. The store keys each field maps to
 /// are named on the field. "Check for updates" (`check_for_updates`) belongs to
-/// the updater, which shows its own section on the Updates page.
+/// the updater, which shows its own section on the General page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppSettings {
+    /// `on_close`: keep serving maps after closing the main window.
+    pub keep_running: bool,
     /// `map_theme`.
     pub map_theme: MapTheme,
     /// `orm_base_url`. `None` uses [`DEFAULT_ORM_BASE`].
@@ -94,6 +96,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            keep_running: true,
             map_theme: MapTheme::System,
             orm_base_url: None,
             gpu_adapter: None,

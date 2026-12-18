@@ -173,6 +173,7 @@ pub mod fake {
     #[must_use]
     pub fn sample_settings() -> AppSettings {
         AppSettings {
+            keep_running: false,
             map_theme: MapTheme::Dark,
             orm_base_url: Some("https://orm.example.net".to_owned()),
             gpu_adapter: Some("AMD Radeon Graphics (RADV RAPHAEL_MENDOCINO)".to_owned()),

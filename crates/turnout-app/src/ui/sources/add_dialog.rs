@@ -9,7 +9,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    ClickEvent, Context, Div, Entity, PathPromptOptions, Role, SharedString, Stateful,
+    App, ClickEvent, Context, Div, Entity, PathPromptOptions, Role, SharedString, Stateful,
     TestSupportExt as _, WeakEntity, Window, div, px,
 };
 
@@ -23,6 +23,29 @@ use super::panel::SourcesPanel;
 const LIST_GAP: f32 = 6.;
 const ROW_PADDING: f32 = 8.;
 const LIST_MAX_HEIGHT: f32 = 320.;
+
+/// The same file choices and validation for adding and locating a map.
+pub(super) fn pick_map_file(
+    prompt: &'static str,
+    cx: &App,
+) -> super::backend::Reply<Option<NewLayer>> {
+    let picked = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some(prompt.into()),
+    });
+    Box::pin(async move {
+        match picked.await {
+            Ok(Ok(Some(paths))) => paths
+                .first()
+                .map(|path| model::file_layer(path))
+                .transpose(),
+            Ok(Ok(None)) | Err(_) => Ok(None),
+            Ok(Err(e)) => Err(format!("{} {e}", copy::PICKER_FAILED)),
+        }
+    })
+}
 
 /// Where the dialog is.
 enum Step {
@@ -174,27 +197,12 @@ impl AddMapDialog {
 
     /// Opens the system file picker, then checks what was picked before adding it.
     fn pick_file(window: &mut Window, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(copy::PICK_FILE_PROMPT.into()),
-        });
+        let picked = pick_map_file(copy::PICK_FILE_PROMPT, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let paths = match picked.await {
-                Ok(Ok(Some(paths))) => paths,
-                Ok(Ok(None)) | Err(_) => return,
-                Ok(Err(e)) => {
-                    let message = format!("{} {e}", copy::PICKER_FAILED);
-                    let _ = this.update(cx, |this, cx| this.show_error(message, cx));
-                    return;
-                }
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| match model::file_layer(&path) {
-                Ok(layer) => this.add(layer, window, cx),
+            let result = picked.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Some(layer)) => this.add(layer, window, cx),
+                Ok(None) => {}
                 Err(message) => this.show_error(message, cx),
             });
         })

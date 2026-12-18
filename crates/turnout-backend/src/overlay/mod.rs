@@ -57,6 +57,7 @@ pub struct LayerInfo {
     pub kind: LayerKind,
     pub visible: bool,
     pub opacity: f32,
+    /// West, south, east, north in degrees, as in `TileJSON`.
     pub bbox: [f64; 4],
     /// Why the layer isn't drawing, or `None` while it is.
     pub problem: Option<LayerProblem>,
@@ -263,20 +264,14 @@ pub async fn add_overlay(
     path: String,
     group_id: Option<u32>,
 ) -> CommandResult<OverlayStatus> {
-    let ext = std::path::Path::new(&path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if ext == "mbtiles" {
+    let kind = kind_for_extension(&path);
+    if kind == LayerKind::MbTiles {
         let display_name = std::path::Path::new(&path)
             .file_stem()
             .map_or_else(|| "MBTiles".into(), |s| s.to_string_lossy().to_string());
         return add_mbtiles_layer(state, store, path, display_name, group_id).await;
     }
 
-    let kind = kind_for_extension(&path);
     let mut data = parse_overlay_file(&path, kind)?;
 
     if data.bbox().is_none() {
@@ -386,6 +381,32 @@ pub async fn add_mbtiles_layer(
     Ok(status)
 }
 
+/// Load a replacement without holding the groups lock or changing a working
+/// layer. Keep the id, display settings, order and source link intact.
+pub(crate) fn relink_file(
+    state: &OverlayState,
+    store: &dyn SettingsStore,
+    group_id: u32,
+    layer_id: u32,
+    path: String,
+) -> CommandResult<OverlayStatus> {
+    let kind = kind_for_extension(&path);
+    let file = if kind == LayerKind::MbTiles {
+        tile_server::FileLayer::mbtiles(path)?
+    } else {
+        let data = parse_overlay_file(&path, kind)?;
+        tile_server::FileLayer::geometry(data, Some(path), kind)
+            .ok_or_else(|| CommandError::Invalid("File contains no geometry or overlays".into()))?
+    };
+    let groups = state.groups.lock().unpoison();
+    let group = find_group(&groups, Some(group_id))?;
+    group.handle.relink_file(layer_id, file)?;
+    let status = build_status(&groups);
+    drop(groups);
+    save_groups(state, store);
+    Ok(status)
+}
+
 pub fn move_layer(
     state: &OverlayState,
     store: &dyn SettingsStore,
@@ -400,9 +421,11 @@ pub fn move_layer(
     let to = groups.iter().find(|g| g.id == to_group_id)
         .ok_or_else(|| CommandError::NotFound("Destination group not found".into()))?;
 
-    let (layer, runtime) = from.handle.take_layer(layer_id)
+    let (layer, runtime, health) = from
+        .handle
+        .take_layer(layer_id)
         .ok_or_else(|| CommandError::NotFound("Layer not found in source group".into()))?;
-    to.handle.insert_layer(layer, runtime);
+    to.handle.insert_layer(layer, runtime, health);
 
     let status = build_status(&groups);
     drop(groups);
@@ -738,6 +761,7 @@ fn kind_for_extension(path: &str) -> LayerKind {
         .to_ascii_lowercase()
         .as_str()
     {
+        "mbtiles" => LayerKind::MbTiles,
         "shp" => LayerKind::Shp,
         "geojson" | "json" => LayerKind::GeoJson,
         _ => LayerKind::Kmz,
@@ -785,7 +809,7 @@ fn build_status(groups: &[TileGroup]) -> OverlayStatus {
                         kind: l.kind(),
                         visible: l.visible,
                         opacity: l.opacity,
-                        bbox: [l.bbox.1, l.bbox.0, l.bbox.3, l.bbox.2],
+                        bbox: [l.bbox.0, l.bbox.1, l.bbox.2, l.bbox.3],
                         problem: health.get(&l.id).and_then(|h| h.problem.clone()),
                         source_url,
                     }
@@ -956,6 +980,130 @@ mod tests {
         assert_eq!(error.port, port);
         assert!(error.to_string().contains(&port.to_string()), "{error}");
         drop(holder);
+    }
+
+    fn maps_store(dir: &tempfile::TempDir) -> (OverlayState, turnout_settings::Store) {
+        let db = turnout_settings::Store::open(dir.path().join("settings.json"));
+        let data = json!({"overlay_groups": [
+            {"id": 2, "name": "Survey", "layers": [
+                {"kind": "geoJson", "name": "Stations", "path": dir.path().join("stations.geojson"), "visible":false, "opacity":0.5},
+                {"kind": "xyz", "name": "Street map", "xyz_url": "https://tiles.example.org/{z}/{x}/{y}.png", "visible":true, "opacity":1.0}
+            ]},
+            {"id": 3, "name": "Plans", "layers": [
+                {"kind": "xyz", "name": "Aerial", "xyz_url": "https://aerial.example.org/{z}/{x}/{y}.png", "visible":true, "opacity":1.0}
+            ]}
+        ]});
+        (
+            restore_detached(stored(data.as_object().expect("settings"))),
+            db,
+        )
+    }
+
+    #[test]
+    fn renaming_a_source_and_layer_preserves_the_link_and_siblings() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (state, db) = maps_store(&dir);
+        let before = get_overlay_status(&state);
+        rename_group(&state, &db, 2, "Old Oslo".into());
+        rename_layer(
+            &state,
+            &db,
+            2,
+            before.groups[0].layers[1].id,
+            "Roads".into(),
+        );
+        let restored = get_overlay_status(&restore_detached(load_saved(&db)));
+        assert_eq!(
+            restored.groups[0].tilejson_url,
+            before.groups[0].tilejson_url
+        );
+        assert_eq!(restored.groups[0].name, "Old Oslo");
+        assert_eq!(restored.groups[0].layers[0].name, "Stations");
+        assert_eq!(restored.groups[0].layers[1].name, "Roads");
+    }
+
+    #[test]
+    fn a_transfer_preserves_health_and_uses_a_fresh_destination_id() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (state, db) = maps_store(&dir);
+        let before = get_overlay_status(&state);
+        let first = &before.groups[0].layers[0];
+        assert_eq!(first.id, before.groups[1].layers[0].id);
+        assert!(move_layer(&state, &db, first.id, 2, 99).is_err());
+        let moved = move_layer(&state, &db, first.id, 2, 3).expect("move");
+        assert_eq!(moved.groups[0].layers.len(), 1);
+        let dest = &moved.groups[1].layers;
+        assert_ne!(dest[0].id, dest[1].id);
+        assert_eq!(dest[1].problem, first.problem);
+        assert!(!dest[1].visible);
+        assert_eq!(dest[1].opacity, 0.5);
+        rename_layer(&state, &db, 3, dest[1].id, "Stops".into());
+        let restored = get_overlay_status(&restore_detached(load_saved(&db)));
+        assert_eq!(restored.groups[1].layers[0].name, "Aerial");
+        assert_eq!(restored.groups[1].layers[1].name, "Stops");
+    }
+
+    #[test]
+    fn locating_a_missing_file_keeps_the_layer_and_rejects_bad_replacements() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (state, db) = maps_store(&dir);
+        let before = get_overlay_status(&state);
+        let first = &before.groups[0].layers[0];
+        assert!(matches!(first.problem, Some(LayerProblem::FileMissing(_))));
+        let path = dir.path().join("oslo.geojson");
+        let locate = || relink_file(&state, &db, 2, first.id, path.display().to_string());
+        std::fs::write(&path, "{}").expect("empty geometry");
+        assert!(locate().is_err());
+        assert_eq!(
+            get_overlay_status(&state).groups[0].layers[0].problem,
+            first.problem
+        );
+        assert!(db.get("overlay_groups").is_none());
+        std::fs::write(&path, r#"{"type":"Feature","geometry":{"type":"LineString","coordinates":[[10.6,59.8],[10.9,60.0]]}}"#).expect("map");
+        let repaired = locate().expect("relink");
+        assert_eq!(repaired.groups[0].layers[0].id, first.id);
+        assert!(
+            locate().is_err(),
+            "a stale picker cannot overwrite a live map"
+        );
+        let restored = get_overlay_status(&restore_detached(load_saved(&db)));
+        let group = &restored.groups[0];
+        assert_eq!(group.tilejson_url, before.groups[0].tilejson_url);
+        assert_eq!(group.layers.len(), 2);
+        assert_eq!(group.layers[0].name, "Stations");
+        assert_eq!(group.layers[0].problem, None);
+        assert_eq!(group.layers[0].bbox, [10.6, 59.8, 10.9, 60.0]);
+        assert!(!group.layers[0].visible);
+        assert_eq!(group.layers[0].opacity, 0.5);
+    }
+
+    #[test]
+    fn locate_checks_the_database_schema_and_file_type() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("district.mbtiles");
+        let db = turnout_settings::Store::open(dir.path().join("settings.json"));
+        let data = json!({"overlay_groups": [{"id": 2, "name": "Plans", "layers": [
+            {"kind": "mbTiles", "name": "District", "path": path, "visible": true, "opacity": 1.0}
+        ]}]});
+        let state = restore_detached(stored(data.as_object().expect("settings")));
+        let status = get_overlay_status(&state);
+        let layer = &status.groups[0].layers[0];
+        let locate = |file: &std::path::Path| {
+            relink_file(&state, &db, 2, layer.id, file.display().to_string())
+        };
+        let wrong = dir.path().join("district.geojson");
+        std::fs::write(
+            &wrong,
+            r#"{"type":"Feature","geometry":{"type":"Point","coordinates":[10.6,59.8]}}"#,
+        )
+        .expect("map");
+        assert!(locate(&wrong).is_err());
+        let database = rusqlite::Connection::open(&path).expect("empty database");
+        assert!(locate(&path).is_err());
+        database.execute_batch("CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);").expect("tiles schema");
+        let repaired = locate(&path).expect("relink");
+        assert_eq!(repaired.groups[0].layers[0].problem, None);
+        assert_eq!(repaired.groups[0].layers[0].kind, LayerKind::MbTiles);
     }
 
     #[test]

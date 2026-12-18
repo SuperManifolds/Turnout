@@ -8,7 +8,7 @@ use gpui_kit::{App, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, Window
 use crate::ui::get_started::ShowGetStarted;
 use crate::ui::get_started::copy::ISSUES_URL;
 use crate::ui::help::{self, ShowAbout, ShowAddInNimby, ShowStartWithNimby, WIKI_URL};
-use crate::ui::notices::{ChooseGraphicsCard, OpenRailOverlayServer};
+use crate::ui::notices::{ChooseGraphicsCard, OpenRailOverlayServer, QuitOnClose};
 use crate::ui::settings::{RestartTurnout, SettingsCategory};
 use crate::ui::workspace::{ShowMapSources, ShowRailOverlay, TogglePanel};
 use crate::{backend, lifecycle, updater, window};
@@ -71,6 +71,7 @@ fn key_bindings() -> Vec<KeyBinding> {
 
 fn register_actions(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| lifecycle::request_quit(cx));
+    cx.on_action(|_: &QuitOnClose, cx| lifecycle::request_quit(cx));
     cx.on_action(|_: &OpenSettings, cx| window::settings::show(SettingsCategory::General, cx));
     cx.on_action(|_: &ShowAbout, cx| window::about::show(cx));
     cx.on_action(|_: &OpenWiki, cx| cx.open_url(WIKI_URL));
@@ -93,8 +94,16 @@ fn register_actions(cx: &mut App) {
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    cx.on_action(|_: &Minimize, cx| with_active_window(cx, |window| window.minimize_window()));
-    cx.on_action(|_: &CloseWindow, cx| with_active_window(cx, Window::remove_window));
+    cx.on_action(|_: &Minimize, cx| with_active_window(cx, |window, _| window.minimize_window()));
+    cx.on_action(|_: &CloseWindow, cx| {
+        with_active_window(cx, |window, cx| {
+            if window::main::open_handle(cx) == Some(window.window_handle()) {
+                window::main::close(window, cx);
+            } else {
+                window.remove_window();
+            }
+        });
+    });
 }
 
 /// Opens the problem report form, or Turnout's issue tracker when the tile
@@ -114,11 +123,11 @@ fn restart(cx: &mut App) {
     cx.restart();
 }
 
-fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window)) {
+fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
     let Some(handle) = cx.active_window() else {
         return;
     };
-    if handle.update(cx, |_, window, _| f(window)).is_err() {
+    if handle.update(cx, |_, window, cx| f(window, cx)).is_err() {
         tracing::debug!("the active window closed before its menu action ran");
     }
 }

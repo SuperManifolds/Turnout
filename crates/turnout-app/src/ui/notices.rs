@@ -86,6 +86,8 @@ gpui_kit::actions!(
     [
         /// Open Settings at "Graphics card".
         ChooseGraphicsCard,
+        /// Closing the main window with background operation turned off.
+        QuitOnClose,
         /// Open Settings at "Rail overlay server".
         OpenRailOverlayServer,
     ]
@@ -304,13 +306,18 @@ pub fn install_close_notice(window: &mut Window, cx: &App) {
     window.on_window_should_close(cx, first_close);
 }
 
-/// Whether `window` may close now. The first time, it shows the tray notice
-/// instead and closes the window once the notice is read.
+/// Whether the main window may close now. Either request a quit or keep
+/// serving maps, explaining the tray once before the first close.
 pub fn first_close(window: &mut Window, cx: &mut App) -> bool {
     let Some(state) = state(cx) else {
         return true;
     };
     let backend = Rc::clone(&state.read(cx).backend);
+    if !backend.keep_running() {
+        // Quit may need the main window to confirm, after this callback returns.
+        cx.defer(|cx| cx.dispatch_action(&QuitOnClose));
+        return false;
+    }
     if backend.tray_notice_shown() {
         return true;
     }

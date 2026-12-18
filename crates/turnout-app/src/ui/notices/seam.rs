@@ -42,6 +42,8 @@ pub trait NoticesBackend {
     /// The rail overlay's warnings.
     fn orm_warnings(&self) -> OrmWarnings;
 
+    fn keep_running(&self) -> bool;
+
     /// Whether the "still running in the tray" notice was shown.
     fn tray_notice_shown(&self) -> bool;
 
@@ -64,6 +66,7 @@ pub mod fake {
     pub struct FakeNotices {
         ports: RefCell<Vec<PortProblem>>,
         warnings: Cell<OrmWarnings>,
+        pub quit_on_close: Cell<bool>,
         tray_notice_shown: Cell<bool>,
         first_source: RefCell<Option<String>>,
     }
@@ -94,6 +97,10 @@ pub mod fake {
 
         fn orm_warnings(&self) -> OrmWarnings {
             self.warnings.get()
+        }
+
+        fn keep_running(&self) -> bool {
+            !self.quit_on_close.get()
         }
 
         fn tray_notice_shown(&self) -> bool {

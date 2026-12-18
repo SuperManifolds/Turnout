@@ -3,6 +3,7 @@
 //! same purpose.
 
 use std::future::Future;
+use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
 use turnout_app::ui::sources::backend::{
@@ -36,6 +37,34 @@ impl SourcesBackend for Facade {
 
     fn delete_source(&self, source: u32) -> SourcesSnapshot {
         snapshot(self, &self.remove_group(source))
+    }
+
+    fn rename_source(&self, source: u32, name: String) -> SourcesSnapshot {
+        snapshot(self, &self.rename_group(source, name))
+    }
+
+    fn rename_layer(&self, source: u32, layer: u32, name: String) -> SourcesSnapshot {
+        snapshot(
+            self,
+            &turnout_backend::Backend::rename_layer(self, source, layer, name),
+        )
+    }
+
+    fn transfer_layer(
+        &self,
+        source: u32,
+        layer: u32,
+        destination: u32,
+    ) -> Result<SourcesSnapshot, String> {
+        turnout_backend::Backend::move_layer(self, layer, source, destination)
+            .map(|status| snapshot(self, &status))
+            .map_err(|error| error.to_string())
+    }
+
+    fn relink_file(&self, source: u32, layer: u32, path: PathBuf) -> Reply<SourcesSnapshot> {
+        self.changed(turnout_backend::Backend::relink_file(
+            self, source, layer, path,
+        ))
     }
 
     fn move_source(&self, source: u32, direction: Direction) -> SourcesSnapshot {

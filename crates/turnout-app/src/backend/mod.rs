@@ -183,7 +183,7 @@ pub fn install(started: Started, cx: &mut App) {
     turnout_app::ui::sources::install(Rc::new(facade.clone()), cx);
     turnout_app::ui::help::init(Rc::new(facade.clone()), cx);
     turnout_app::ui::notices::init(Rc::new(facade.clone()), cx);
-    let preview = cx.new(|_| Preview::read(&facade));
+    let preview = cx.new(|cx| Preview::read(&facade, cx));
     cx.set_global(map::PreviewModel(preview));
     updates::start(&facade, cx);
     let map = map::services(&facade);

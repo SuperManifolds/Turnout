@@ -21,6 +21,7 @@ pub struct RailState {
     links: Vec<OrmLink>,
     activity: Vec<OrmActivity>,
     unavailable: Option<String>,
+    preview_visible: bool,
     copied: Option<OrmLink>,
     error: Option<String>,
     /// Each row's NIMBY Rails status as of the last refresh, whose "3 min ago"
@@ -44,6 +45,7 @@ impl RailState {
             links: backend.orm_links(),
             activity: backend.orm_activity(),
             unavailable: backend.orm_unavailable(),
+            preview_visible: true,
             backend,
             copied: None,
             error: None,
@@ -52,6 +54,17 @@ impl RailState {
         };
         state.statuses = state.statuses(SystemTime::now());
         state
+    }
+
+    /// Visibility is local to the preview. It never enters a NIMBY link.
+    #[must_use]
+    pub fn preview_visible(&self) -> bool {
+        self.preview_visible
+    }
+
+    pub(super) fn set_preview_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.preview_visible = visible;
+        cx.notify();
     }
 
     /// The current option values.

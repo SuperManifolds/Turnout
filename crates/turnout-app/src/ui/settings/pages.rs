@@ -5,8 +5,8 @@ use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, IconName, v_flex};
 use gpui_kit::{
-    AnyElement, AnyView, App, Context, ElementId, InteractiveElement, IntoElement, ParentElement,
-    Render, Styled, Window, div, px,
+    AnyElement, App, Context, ElementId, InteractiveElement, IntoElement, ParentElement, Render,
+    Styled, Window, div, px,
 };
 
 use super::layout;
@@ -21,6 +21,12 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SAVED: &str = "Saved";
 const SAVE_FAILED: &str = "Couldn't save your settings";
 
+const KEEP_RUNNING_TITLE: &str = if cfg!(target_os = "macos") {
+    "Keep running in the menu bar"
+} else {
+    "Keep running in the system tray"
+};
+const KEEP_RUNNING_DESCRIPTION: &str = "Keep serving maps to NIMBY Rails when you close the main window. Turn this off to quit on close.";
 const THEME_TITLE: &str = "Map theme";
 const THEME_DESCRIPTION: &str = "The look of Turnout's own map. The rail overlay's colours in the game are set under Rail overlay > Customize.";
 
@@ -56,7 +62,7 @@ const VERSION_TITLE: &str = "Version";
 
 const GROUPS_GAP: f32 = 20.0;
 
-const APPEARANCE_GROUP: &str = "Appearance";
+const APPEARANCE_GROUP: &str = "Appearance and behavior";
 const UPDATES_GROUP: &str = "Updates";
 const LAUNCH_GROUP: &str = "Steam launch options";
 const SERVER_GROUP: &str = "Rail overlay server";
@@ -84,7 +90,7 @@ impl Render for SettingsPages {
                 layout::group(
                     APPEARANCE_ID,
                     APPEARANCE_GROUP,
-                    vec![self.render_general(cx)],
+                    vec![self.render_general(cx), self.render_keep_running(cx)],
                     cx,
                 ),
                 layout::group(UPDATES_ID, UPDATES_GROUP, self.render_updates(cx), cx),
@@ -158,6 +164,14 @@ impl SettingsPages {
                 }
             }));
         layout::stacked_row(THEME_TITLE, THEME_DESCRIPTION, themes, cx).into_any_element()
+    }
+
+    fn render_keep_running(&self, cx: &mut Context<Self>) -> AnyElement {
+        let switch = Switch::new("keep-running")
+            .checked(self.settings.keep_running)
+            .accessibility_label(KEEP_RUNNING_TITLE)
+            .on_click(cx.listener(|this, on: &bool, _, cx| this.set_keep_running(*on, cx)));
+        layout::row(KEEP_RUNNING_TITLE, KEEP_RUNNING_DESCRIPTION, switch, cx).into_any_element()
     }
 
     fn render_server(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -304,15 +318,16 @@ impl SettingsPages {
     }
 
     fn render_updates(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if let Some(section) = &self.updates {
+            return vec![section.clone().into_any_element()];
+        }
         let version = layout::row(
             VERSION_TITLE,
             format!("This is Turnout {VERSION}."),
             div(),
             cx,
         );
-        std::iter::once(version.into_any_element())
-            .chain(self.updates.clone().map(AnyView::into_any_element))
-            .collect()
+        vec![version.into_any_element()]
     }
 }
 

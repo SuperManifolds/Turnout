@@ -46,7 +46,7 @@ pub fn kind_label(kind: LayerKind) -> &'static str {
 /// What the user can do about a layer problem, beyond reading about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProblemAction {
-    Remove,
+    Locate,
     ZoomTo,
     OpenSettings,
 }
@@ -101,13 +101,13 @@ pub fn problem_note(problem: &LayerProblem, kind: LayerKind) -> ProblemNote {
         ),
         LayerProblem::FileMissing(path) => note(
             format!("File not found: {}.", path.display()),
-            "It was moved or deleted. Put it back, or remove this map and add the file again.",
-            Some(ProblemAction::Remove),
+            "Choose the file at its new location to keep this map’s settings.",
+            Some(ProblemAction::Locate),
         ),
         LayerProblem::FileUnreadable(message) => note(
             format!("Couldn't read this file: {}.", first_line(message)),
-            "Remove this map, then fix or replace the file and add it again.",
-            Some(ProblemAction::Remove),
+            "Choose a working file of the same type.",
+            Some(ProblemAction::Locate),
         ),
     }
 }
@@ -511,7 +511,7 @@ mod tests {
         );
         let missing = problem_note(&problems[5], LayerKind::Kmz);
         assert_eq!(missing.text, "File not found: /maps/survey.kmz.");
-        assert_eq!(missing.action, Some(ProblemAction::Remove));
+        assert_eq!(missing.action, Some(ProblemAction::Locate));
     }
 
     #[test]

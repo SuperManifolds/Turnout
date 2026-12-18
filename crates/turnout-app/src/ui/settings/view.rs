@@ -25,6 +25,11 @@ pub enum SaveState {
     Failed(String),
 }
 
+/// Result of a background Apple Maps key refresh, for open settings windows.
+pub struct AppleRefreshResult(pub Result<(), String>);
+
+impl gpui_kit::Global for AppleRefreshResult {}
+
 /// The state of the "Refresh now" Apple Maps key button.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum AppleRefresh {
@@ -62,7 +67,7 @@ pub struct SettingsPages {
     /// The graphics card the rail overlay is drawing with in this run.
     pub(super) running_gpu: Option<String>,
     pub(super) launch: Entity<LaunchOptionsCard>,
-    /// The updater's own section of the Updates page (`updater::settings_section`).
+    /// The updater's own section of the General page (`updater::settings_section`).
     pub(super) updates: Option<AnyView>,
     pending_save: Option<Task<()>>,
     server_check_task: Option<Task<()>>,
@@ -91,7 +96,7 @@ impl SettingsPages {
             window,
             cx,
         );
-        let subscriptions = [
+        let mut subscriptions: Vec<_> = [
             (&orm_base, TextField::OrmBase),
             (&apple_key, TextField::AppleKey),
             (&apple_map_version, TextField::AppleMapVersion),
@@ -106,6 +111,15 @@ impl SettingsPages {
             })
         })
         .collect();
+        subscriptions.push(cx.observe_global_in::<AppleRefreshResult>(
+            window,
+            |this, window, cx| {
+                if this.settings.apple.auto_refresh {
+                    let result = cx.global::<AppleRefreshResult>().0.clone();
+                    this.apple_refreshed(result, window, cx);
+                }
+            },
+        ));
         let launch = cx.new(|_| LaunchOptionsCard::new(backend.launch_setup()));
         let mut pages = Self {
             running_gpu: settings.gpu_adapter.clone(),
@@ -145,7 +159,7 @@ impl SettingsPages {
     }
 
     /// Shows the updater's section ("Check for updates", Check now) on the
-    /// Updates page.
+    /// General page.
     pub fn set_updates_section(&mut self, section: AnyView, cx: &mut Context<Self>) {
         self.updates = Some(section);
         cx.notify();
@@ -167,6 +181,11 @@ impl SettingsPages {
             Err(error) => SaveState::Failed(error),
         };
         cx.notify();
+    }
+
+    pub(super) fn set_keep_running(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.keep_running = on;
+        self.save(cx);
     }
 
     pub(super) fn set_theme(&mut self, theme: MapTheme, cx: &mut Context<Self>) {

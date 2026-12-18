@@ -6,8 +6,8 @@ use gpui::{
     SharedString, Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use turnout_app::ui::settings::updates;
 use turnout_app::ui::style;
 use turnout_updater::{Error, RELEASES_PAGE};
 
@@ -17,15 +17,13 @@ use super::{AutoUpdater, CheckType, FailedStep, UpdateEvent, UpdateStatus};
 pub(super) const CHIP_ID: &str = "update-chip";
 pub(super) const INSTALL_ID: &str = "update-install";
 pub(super) const LATER_ID: &str = "update-later";
-pub(super) const TOGGLE_ID: &str = "check-for-updates";
-pub(super) const CHECK_NOW_ID: &str = "check-for-updates-now";
+#[cfg(test)]
+pub(super) use updates::TOGGLE_ID;
 pub(super) const DOWNLOAD_PAGE_ID: &str = "update-download-page";
 
 const PROMPT_TITLE: &str = "Update Available";
 const INSTALL_LABEL: &str = "Install & Restart";
 const LATER_LABEL: &str = "Later";
-const TOGGLE_LABEL: &str = "Check for updates";
-const CHECK_NOW_LABEL: &str = "Check now";
 const DOWNLOAD_PAGE_LABEL: &str = "Open the download page";
 const UP_TO_DATE: &str = "You're running the latest version.";
 
@@ -218,7 +216,7 @@ impl Render for UpdateSettings {
             UpdateStatus::Errored { error, .. } if matches!(**error, Error::ManualUpdate(_))
         );
         let line = status_line(status, self.up_to_date);
-        let version = format!("Turnout {}", updater.current_version());
+        let version = updater.current_version();
         let enabled = updater.enabled();
         let muted = cx.theme().muted_foreground;
         let toggle_target = self.updater.clone();
@@ -226,43 +224,27 @@ impl Render for UpdateSettings {
             .flex()
             .flex_col()
             .gap(px(SECTION_GAP))
-            .child(
-                Switch::new(TOGGLE_ID)
-                    .label(TOGGLE_LABEL)
-                    .checked(enabled)
-                    .on_click(move |checked, _, cx| {
-                        let checked = *checked;
-                        toggle_target.update(cx, |updater, cx| updater.set_enabled(checked, cx));
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(BUTTON_GAP))
-                    .child(
-                        Button::new(CHECK_NOW_ID)
-                            .label(CHECK_NOW_LABEL)
-                            .small()
-                            .outline()
-                            .loading(checking)
-                            .on_click(on_updater(&self.updater, |updater, cx| {
-                                updater.poll(CheckType::Manual, cx);
-                            })),
-                    )
-                    .when(manual_download, |row| {
-                        row.child(
-                            Button::new(DOWNLOAD_PAGE_ID)
-                                .label(DOWNLOAD_PAGE_LABEL)
-                                .small()
-                                .outline()
-                                .on_click(|_, _, cx| cx.open_url(RELEASES_PAGE)),
-                        )
-                    }),
-            )
+            .child(updates::controls(
+                &version,
+                enabled,
+                checking,
+                move |on, cx| toggle_target.update(cx, |updater, cx| updater.set_enabled(on, cx)),
+                on_updater(&self.updater, |updater, cx| {
+                    updater.poll(CheckType::Manual, cx);
+                }),
+                cx,
+            ))
+            .when(manual_download, |row| {
+                row.child(
+                    Button::new(DOWNLOAD_PAGE_ID)
+                        .label(DOWNLOAD_PAGE_LABEL)
+                        .small()
+                        .outline()
+                        .on_click(|_, _, cx| cx.open_url(RELEASES_PAGE)),
+                )
+            })
             .when_some(line, |section, line| {
                 section.child(div().text_color(muted).child(SharedString::from(line)))
             })
-            .child(div().text_color(muted).child(version))
     }
 }

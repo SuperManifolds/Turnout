@@ -13,6 +13,7 @@ use gpui_kit::{
 use crate::ui::help::{ReportProblem, ShowStartWithNimby};
 use crate::ui::rail::indexed_id;
 
+const WORKSHOP_URL: &str = "https://steamcommunity.com/sharedfiles/filedetails/?id=3763998309";
 const DIALOG_WIDTH: f32 = 560.0;
 /// The guide's text scrolls past this height, so the dialog fits small windows.
 const CONTENT_MAX_HEIGHT: f32 = 440.0;
@@ -150,8 +151,28 @@ impl RenderOnce for GuideContent {
             .iter()
             .enumerate()
             .map(|(index, section)| render_section(index, section, cx));
-        let buttons = (guide == Guide::Troubleshooting).then(|| {
-            h_flex()
+        let buttons = match guide {
+            Guide::Levels => h_flex()
+                .gap(px(LINE_GAP))
+                .child(
+                    Button::new("levels-workshop")
+                        .label("Open Steam Workshop")
+                        .small()
+                        .outline()
+                        .on_click(|_, _, cx| cx.open_url(WORKSHOP_URL)),
+                )
+                .child(
+                    Button::new("levels-copy")
+                        .label("Copy levels link")
+                        .small()
+                        .outline()
+                        .on_click(|_, _, cx| {
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                turnout_core::orm_levels::LEVELS_TILEJSON_URL.to_owned(),
+                            ));
+                        }),
+                ),
+            Guide::Troubleshooting => h_flex()
                 .gap(px(LINE_GAP))
                 .child(
                     Button::new(START_WITH_NIMBY_ID)
@@ -170,8 +191,8 @@ impl RenderOnce for GuideContent {
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(ReportProblem), cx);
                         }),
-                )
-        });
+                ),
+        };
         let text = v_flex()
             .id(TEXT_ID)
             .max_h(px(CONTENT_MAX_HEIGHT))
@@ -182,7 +203,7 @@ impl RenderOnce for GuideContent {
             .id(GUIDE_ID)
             .gap(px(GAP))
             .child(text)
-            .children(buttons)
+            .child(buttons)
             .test_support()
     }
 }
@@ -289,6 +310,31 @@ mod tests {
         let launch = counter::<ShowStartWithNimby>(cx);
         click(window, START_WITH_NIMBY_ID, cx);
         assert_eq!(launch.get(), 1);
+    }
+
+    #[test]
+    fn the_levels_instructions_match_the_copied_url() {
+        assert!(
+            LEVELS
+                .iter()
+                .flat_map(|section| section.lines)
+                .any(|line| line.contains(turnout_core::orm_levels::LEVELS_TILEJSON_URL))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_levels_guide_copies_the_link_and_opens_the_workshop(cx: &mut TestAppContext) {
+        let window = open(cx);
+        pick(window, HelpItem::Guide(Guide::Levels), cx);
+        click(window, "levels-copy", cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("https://orm.sorlie.io/levels.json")
+        );
+        click(window, "levels-workshop", cx);
+        assert_eq!(cx.opened_url().as_deref(), Some(WORKSHOP_URL));
     }
 
     #[gpui_kit::test]

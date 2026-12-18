@@ -60,6 +60,22 @@ fn clipboard(cx: &mut TestAppContext) -> Option<String> {
 }
 
 #[gpui_kit::test]
+fn hiding_the_preview_leaves_the_served_link_alone(cx: &mut TestAppContext) {
+    let backend = FakeRailBackend::new();
+    let window = open(cx, backend.clone());
+    let expected = expected_url(&backend, "Speed");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("rail-preview", cx);
+        window.click(indexed_id(PRESET_ID, SPEED_CARD), cx);
+        assert!(!super::state(cx).expect("rail").read(cx).preview_visible());
+        window.click(COPY_ID, cx);
+    })
+    .expect("window");
+    assert_eq!(clipboard(cx), Some(expected));
+}
+
+#[gpui_kit::test]
 fn copying_puts_the_exact_url_on_the_clipboard(cx: &mut TestAppContext) {
     let backend = FakeRailBackend::new();
     let window = open(cx, Rc::clone(&backend));

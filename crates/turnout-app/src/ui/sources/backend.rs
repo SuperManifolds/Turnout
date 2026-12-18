@@ -28,6 +28,20 @@ pub trait SourcesBackend {
     /// Stops a source's server and removes it with its layers.
     fn delete_source(&self, source: u32) -> SourcesSnapshot;
 
+    fn rename_source(&self, source: u32, name: String) -> SourcesSnapshot;
+    fn rename_layer(&self, source: u32, layer: u32, name: String) -> SourcesSnapshot;
+
+    /// Appends the layer to another source, which assigns its own layer id.
+    fn transfer_layer(
+        &self,
+        source: u32,
+        layer: u32,
+        destination: u32,
+    ) -> Result<SourcesSnapshot, String>;
+
+    /// Reconnects a file while preserving the layer and its display settings.
+    fn relink_file(&self, source: u32, layer: u32, path: PathBuf) -> Reply<SourcesSnapshot>;
+
     /// Moves a source one place up or down the list.
     fn move_source(&self, source: u32, direction: Direction) -> SourcesSnapshot;
 
@@ -251,6 +265,22 @@ impl SourcesBackend for NoSources {
 
     fn delete_source(&self, _: u32) -> SourcesSnapshot {
         self.snapshot()
+    }
+
+    fn rename_source(&self, _: u32, _: String) -> SourcesSnapshot {
+        self.snapshot()
+    }
+
+    fn rename_layer(&self, _: u32, _: u32, _: String) -> SourcesSnapshot {
+        self.snapshot()
+    }
+
+    fn transfer_layer(&self, _: u32, _: u32, _: u32) -> Result<SourcesSnapshot, String> {
+        Err(NOT_SERVING.to_owned())
+    }
+
+    fn relink_file(&self, _: u32, _: u32, _: PathBuf) -> Reply<SourcesSnapshot> {
+        not_serving()
     }
 
     fn move_source(&self, _: u32, _: Direction) -> SourcesSnapshot {
