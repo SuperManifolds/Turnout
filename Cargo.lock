@@ -11643,10 +11643,17 @@ dependencies = [
 name = "turnout-app"
 version = "1.0.0-rc.1"
 dependencies = [
+ "dirs-next",
+ "futures",
  "gpui",
  "gpui-kit",
+ "image",
+ "reqwest 0.12.28",
+ "rusqlite",
  "semver",
+ "serde",
  "serde_json",
+ "smallvec",
  "tempfile",
  "tokio",
  "tracing",

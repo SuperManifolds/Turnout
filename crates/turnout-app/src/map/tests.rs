@@ -1,0 +1,363 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use gpui::{
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollDelta, ScrollEvent,
+    TestAppContext, VisualTestContext, point, px, size,
+};
+use turnout_core::map_camera::{Camera, Viewport};
+use turnout_core::tile_budget::DECODED_BUDGET;
+use turnout_core::web_mercator::{LngLat, LngLatBounds, project};
+
+use super::basemap::BaseMap;
+use super::fixture::{FixtureGeocoder, FixtureTiles};
+use super::layer::{GroupTiles, LayerKey, OrmPreview};
+use super::search::Place;
+use super::store::TileKey;
+use super::view::{MapView, MemoryViewStore, ViewStore};
+use super::{IDLE_DELAY, MapServices, TileMap};
+
+const SIDE: f32 = 512.0;
+const ORM_PORT: u16 = 17854;
+/// Screens panned across in the budget test, enough to fill the budget.
+const PAN_SCREENS: usize = 20;
+
+struct Harness<'a> {
+    map: gpui::Entity<TileMap>,
+    cx: &'a mut VisualTestContext,
+    tiles: Arc<FixtureTiles>,
+    views: Arc<MemoryViewStore>,
+}
+
+fn open(cx: &mut TestAppContext, view: MapView, base: BaseMap) -> Harness<'_> {
+    open_with(cx, view, base, FixtureGeocoder::new(Ok(Vec::new())))
+}
+
+fn open_with(
+    cx: &mut TestAppContext,
+    view: MapView,
+    base: BaseMap,
+    geocoder: FixtureGeocoder,
+) -> Harness<'_> {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let tiles = Arc::new(FixtureTiles::solid());
+    let views = Arc::new(MemoryViewStore::new(Some(view)));
+    let services = MapServices {
+        tiles: tiles.clone(),
+        geocoder: Arc::new(geocoder),
+        views: views.clone(),
+    };
+    let (map, cx) = cx.add_window_view(|window, cx| TileMap::new(services, base, window, cx));
+    cx.simulate_resize(size(px(SIDE), px(SIDE)));
+    cx.run_until_parked();
+    Harness {
+        map,
+        cx,
+        tiles,
+        views,
+    }
+}
+
+fn orm() -> OrmPreview {
+    OrmPreview {
+        port: ORM_PORT,
+        style: "orm".into(),
+        query: "tracks=usage".into(),
+        visible: true,
+    }
+}
+
+fn keyed_base() -> BaseMap {
+    BaseMap::Carto {
+        dark: false,
+        key: "fixture".into(),
+    }
+}
+
+fn centre_view(zoom: f64) -> MapView {
+    MapView {
+        lng: 0.0,
+        lat: 0.0,
+        zoom,
+    }
+}
+
+impl Harness<'_> {
+    fn with_orm(self) -> Self {
+        self.map
+            .update(self.cx, |map, cx| map.set_orm(Some(orm()), cx));
+        self.cx.run_until_parked();
+        self
+    }
+
+    fn camera(&mut self) -> Camera {
+        self.map.read_with(self.cx, |map, _| map.camera())
+    }
+
+    fn painted(&mut self, layer: LayerKey) -> BTreeSet<(u8, u32, u32)> {
+        self.map.read_with(self.cx, |map, _| {
+            map.painted()
+                .iter()
+                .filter(|k| k.layer == layer)
+                .map(|k: &TileKey| (k.id.z, k.id.x, k.id.y))
+                .collect()
+        })
+    }
+
+    fn viewport(&mut self) -> Viewport {
+        self.map
+            .read_with(self.cx, |map, _| map.viewport().expect("laid out"))
+    }
+
+    fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
+        let (from, to) = (point(px(from.0), px(from.1)), point(px(to.0), px(to.1)));
+        self.cx.simulate_event(MouseDownEvent {
+            position: from,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        self.cx.simulate_event(MouseMoveEvent {
+            position: to,
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        });
+        self.cx.simulate_event(MouseUpEvent {
+            position: to,
+            button: MouseButton::Left,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        self.cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn a_fixed_viewport_draws_the_expected_tiles(cx: &mut TestAppContext) {
+    let mut h = open(cx, centre_view(2.0), keyed_base()).with_orm();
+    // 512 px around the world centre at zoom 2: the world is 2048 px wide, so
+    // the view spans 768..1280 px, which is ORM (512 px) tiles 1..=2 at level 2
+    // and base (256 px) tiles 3..=4 at level 3.
+    let orm: BTreeSet<_> = [(2, 1, 1), (2, 2, 1), (2, 1, 2), (2, 2, 2)].into();
+    let base: BTreeSet<_> = [(3, 3, 3), (3, 4, 3), (3, 3, 4), (3, 4, 4)].into();
+    assert_eq!(h.painted(LayerKey::Orm), orm);
+    assert_eq!(h.painted(LayerKey::Base), base);
+
+    let urls: BTreeSet<String> = h.tiles.requests().into_iter().map(|r| r.url).collect();
+    // The test window's scale picks `@1x` or `@2x` ORM tiles; y comes before x.
+    let ratio = h.map.read_with(h.cx, |map, _| {
+        map.painted()
+            .iter()
+            .find(|k| k.layer == LayerKey::Orm)
+            .map(|k| k.ratio)
+    });
+    let orm_url = format!(
+        "http://127.0.0.1:17854/orm/2/1/2@{}x.png?tracks=usage",
+        ratio.expect("ORM painted")
+    );
+    assert!(urls.contains(&orm_url), "{urls:?}");
+    assert!(
+        urls.iter()
+            .any(|u| u.starts_with("https://a.basemaps.cartocdn.com/rastertiles/light_all/3/4/4")),
+        "{urls:?}"
+    );
+}
+
+#[gpui::test]
+fn a_map_source_is_drawn_inside_its_bounds_only(cx: &mut TestAppContext) {
+    let mut h = open(cx, centre_view(2.0), BaseMap::None);
+    let group = GroupTiles {
+        id: 1,
+        tile_url: "http://127.0.0.1:17854/{z}/{x}/{y}".into(),
+        // The north-east quarter of the world.
+        bounds: Some(LngLatBounds {
+            west: 0.5,
+            south: 0.5,
+            east: 179.0,
+            north: 80.0,
+        }),
+        revision: 0,
+        visible: true,
+    };
+    h.map.update(h.cx, |map, cx| map.set_groups(&[group], cx));
+    h.cx.run_until_parked();
+    let drawn: BTreeSet<_> = [(3, 4, 3)].into();
+    assert_eq!(h.painted(LayerKey::Group(1)), drawn);
+}
+
+#[gpui::test]
+fn without_a_key_nothing_is_fetched_for_the_base_map(cx: &mut TestAppContext) {
+    let base = BaseMap::Carto {
+        dark: false,
+        key: String::new(),
+    };
+    let mut h = open(cx, centre_view(2.0), base).with_orm();
+    assert!(h.tiles.requests().iter().all(|r| r.layer == LayerKey::Orm));
+    assert!(h.painted(LayerKey::Base).is_empty());
+    assert!(!h.painted(LayerKey::Orm).is_empty());
+}
+
+#[gpui::test]
+fn dragging_moves_the_map_with_the_pointer(cx: &mut TestAppContext) {
+    let mut h = open(cx, centre_view(14.0), BaseMap::None);
+    let vp = h.viewport();
+    let grabbed = h.camera().screen_to_world(vp, 200.0, 300.0);
+    h.drag((200.0, 300.0), (260.0, 280.0));
+    let (x, y) = h.camera().world_to_screen(vp, grabbed);
+    assert!(
+        (x - 260.0).abs() < 1e-6 && (y - 280.0).abs() < 1e-6,
+        "({x}, {y})"
+    );
+}
+
+#[gpui::test]
+fn wheel_zoom_keeps_the_point_under_the_cursor(cx: &mut TestAppContext) {
+    let mut h = open(cx, centre_view(10.0), BaseMap::None);
+    let vp = h.viewport();
+    let before = h.camera();
+    let anchor = (120.0, 400.0);
+    let under = before.screen_to_world(vp, anchor.0, anchor.1);
+    h.cx.simulate_event(ScrollEvent {
+        position: point(px(anchor.0 as f32), px(anchor.1 as f32)),
+        delta: ScrollDelta::Lines(point(0.0, 2.0)),
+        ..ScrollEvent::default()
+    });
+    h.cx.run_until_parked();
+    let after = h.camera();
+    assert!((after.zoom - before.zoom - 0.5).abs() < 1e-9);
+    let (x, y) = after.world_to_screen(vp, under);
+    assert!(
+        (x - anchor.0).abs() < 1e-6 && (y - anchor.1).abs() < 1e-6,
+        "({x}, {y})"
+    );
+}
+
+#[gpui::test]
+fn double_click_zooms_in_one_level(cx: &mut TestAppContext) {
+    let mut h = open(cx, centre_view(10.0), BaseMap::None);
+    h.cx.simulate_event(MouseDownEvent {
+        position: point(px(100.0), px(100.0)),
+        button: MouseButton::Left,
+        modifiers: Modifiers::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    h.cx.run_until_parked();
+    assert!((h.camera().zoom - 11.0).abs() < 1e-9);
+}
+
+#[gpui::test]
+fn the_camera_is_saved_once_it_settles(cx: &mut TestAppContext) {
+    let mut h = open(cx, centre_view(10.0), BaseMap::None);
+    h.drag((200.0, 200.0), (300.0, 250.0));
+    assert_eq!(
+        h.views.load(),
+        Some(centre_view(10.0)),
+        "not saved while moving"
+    );
+    h.cx.executor().advance_clock(IDLE_DELAY);
+    h.cx.run_until_parked();
+    let camera = h.camera();
+    assert_eq!(h.views.load(), Some(MapView::of(&camera)));
+}
+
+#[gpui::test]
+fn an_idle_map_does_not_redraw(cx: &mut TestAppContext) {
+    let h = open(cx, centre_view(3.0), keyed_base()).with_orm();
+    h.cx.executor().advance_clock(IDLE_DELAY * 4);
+    h.cx.run_until_parked();
+    let renders = h.map.read_with(h.cx, |map, _| map.renders());
+    h.cx.executor().advance_clock(IDLE_DELAY * 4);
+    h.cx.run_until_parked();
+    assert_eq!(h.map.read_with(h.cx, |map, _| map.renders()), renders);
+}
+
+#[gpui::test]
+fn panning_far_stays_inside_the_decoded_budget(cx: &mut TestAppContext) {
+    let mut h = open(cx, centre_view(12.0), keyed_base()).with_orm();
+    let mut peak = 0;
+    for _ in 0..PAN_SCREENS {
+        h.drag((500.0, 260.0), (10.0, 250.0));
+        let used = h.map.read_with(h.cx, |map, _| map.decoded_bytes());
+        assert!(used <= DECODED_BUDGET, "{used} bytes decoded");
+        peak = peak.max(used);
+    }
+    assert!(
+        peak > DECODED_BUDGET / 2,
+        "the pan must fill the budget, peak {peak}"
+    );
+}
+
+#[gpui::test]
+fn a_pasted_orm_link_flies_to_its_view(cx: &mut TestAppContext) {
+    let mut h = open(cx, centre_view(3.0), BaseMap::None);
+    let search = h.map.read_with(h.cx, |map, _| map.search_box().clone());
+    search.update(h.cx, |search, cx| {
+        search.submit(
+            "https://www.openrailwaymap.org/#view=17.33/55.86/-4.25&style=speed",
+            cx,
+        );
+    });
+    h.cx.run_until_parked();
+    let camera = h.camera();
+    let expected = project(LngLat {
+        lng: -4.25,
+        lat: 55.86,
+    });
+    assert!((camera.zoom - 17.33).abs() < 1e-9);
+    assert!((camera.center.x - expected.x).abs() < 1e-12);
+    assert!((camera.center.y - expected.y).abs() < 1e-12);
+}
+
+#[gpui::test]
+fn a_search_fits_the_first_place(cx: &mut TestAppContext) {
+    let leeds = Place {
+        name: "Leeds".into(),
+        center: LngLat {
+            lng: -1.54,
+            lat: 53.80,
+        },
+        bounds: Some(LngLatBounds {
+            west: -1.80,
+            south: 53.70,
+            east: -1.29,
+            north: 53.95,
+        }),
+    };
+    let geocoder = FixtureGeocoder::new(Ok(vec![leeds]));
+    let mut h = open_with(cx, centre_view(3.0), BaseMap::None, geocoder);
+    let search = h.map.read_with(h.cx, |map, _| map.search_box().clone());
+    search.update(h.cx, |search, cx| search.submit("Leeds", cx));
+    h.cx.run_until_parked();
+    let camera = h.camera();
+    let centre = project(LngLat {
+        lng: (-1.80 - 1.29) / 2.0,
+        lat: 53.8,
+    });
+    assert!(
+        camera.zoom > 9.0 && camera.zoom < 12.0,
+        "zoom {}",
+        camera.zoom
+    );
+    assert!((camera.center.x - centre.x).abs() < 1e-4);
+}
+
+#[gpui::test]
+fn a_failed_search_says_so(cx: &mut TestAppContext) {
+    let geocoder = FixtureGeocoder::new(Err(super::search::SearchError::Unreachable(
+        "offline".into(),
+    )));
+    let h = open_with(cx, centre_view(3.0), BaseMap::None, geocoder);
+    let search = h.map.read_with(h.cx, |map, _| map.search_box().clone());
+    search.update(h.cx, |search, cx| search.submit("Leeds", cx));
+    h.cx.run_until_parked();
+    let status = search.read_with(h.cx, |search, _| search.status_text());
+    assert_eq!(
+        status.as_deref(),
+        Some("Couldn't reach the place search. Check your internet connection.")
+    );
+}

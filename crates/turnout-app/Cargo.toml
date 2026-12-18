@@ -26,7 +26,14 @@ gpui = "=0.3.0"
 # `gpui-pre` selects the crates.io `gpui =0.3.0` platform crates.
 gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 semver = "1"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+dirs-next = "2.0"
+futures = "0.3"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+reqwest = { version = "0.12", features = ["rustls-tls", "http2"], default-features = false }
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+smallvec = "1"
 serde_json = "1"
 tracing = "0.1"
 turnout-core = { path = "../../core" }
@@ -40,6 +47,16 @@ turnout-updater = { path = "../turnout-updater", features = ["test-support"] }
 # The rail overlay panel on its own in a window, with fake data.
 [[example]]
 name = "rail"
+
+# The map on its own in a window, for running, screenshots and memory checks.
+[[example]]
+name = "map"
+
+# Pixel snapshots of the map from fixture tiles (headless Metal or wgpu).
+[[test]]
+name = "snapshots"
+harness = false
+required-features = ["test-support"]
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { version = "0.25", default-features = false }
