@@ -144,6 +144,8 @@ const MAX_WORKER_RESTARTS: u32 = 10;
 /// How long dropping the [`OrmHandle`] waits for the render workers to finish
 /// their current render and drop their renderers. A hung render is left behind.
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound the wait for HTTP connections to drain once the listener closes.
+const HTTP_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_CONTROL: &str = "public, max-age=3600";
 /// Number of independently locked PNG cache shards. Requests are spread across
 /// shards by key hash so lookups and inserts rarely contend on a single lock.
@@ -609,7 +611,8 @@ struct OrmTileState {
 }
 
 pub struct OrmHandle {
-    _shutdown_tx: watch::Sender<bool>,
+    shutdown_tx: watch::Sender<bool>,
+    http_stopped: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     shared: Arc<OrmShared>,
     cache: Arc<TileCache>,
     dispatch: Arc<Dispatch>,
@@ -624,12 +627,17 @@ impl Drop for OrmHandle {
 }
 
 impl OrmHandle {
-    /// Stops the render workers, waiting up to [`WORKER_STOP_TIMEOUT`] for
-    /// them, so no renderer is still working when the process exits. A second
-    /// call returns at once.
+    /// Stop accepting requests before shutting down the render workers. The
+    /// HTTP runtime is independent of the backend runtime and can outlive it.
     pub fn stop(&self) {
+        let _ = self.shutdown_tx.send(true);
         self.dispatch.stop_workers(WORKER_STOP_TIMEOUT);
         self.basemap.stop();
+        if let Some(stopped) = self.http_stopped.lock().unpoison().take()
+            && let Err(error) = stopped.recv_timeout(HTTP_STOP_TIMEOUT)
+        {
+            tracing::warn!("waiting for the ORM HTTP server to stop: {error}");
+        }
     }
 
     /// Why the render backend disabled itself after a runtime warm-up failure, or
@@ -907,15 +915,32 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
         worker_count,
     });
 
+    Ok(start_http(rt, listener, &state)?)
+}
+
+fn start_http(
+    rt: tokio::runtime::Runtime,
+    listener: tokio::net::TcpListener,
+    state: &Arc<OrmTileState>,
+) -> std::io::Result<OrmHandle> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let state2 = Arc::clone(&state);
+    let (done, stopped) = std::sync::mpsc::channel();
+    let server = Arc::clone(state);
     std::thread::Builder::new()
         .name("orm-http".into())
         .spawn(move || {
-            rt.block_on(run_server(listener, state2, shutdown_rx));
+            rt.block_on(run_server(listener, server, shutdown_rx));
+            let _ = done.send(());
         })?;
 
-    Ok(OrmHandle { _shutdown_tx: shutdown_tx, shared, cache, dispatch, basemap })
+    Ok(OrmHandle {
+        shutdown_tx,
+        http_stopped: Mutex::new(Some(stopped)),
+        shared: Arc::clone(&state.shared),
+        cache: Arc::clone(&state.cache),
+        dispatch: Arc::clone(&state.dispatch),
+        basemap: Arc::clone(&state.basemap),
+    })
 }
 
 /// Starts render worker `i`, restarting it after a panic up to [`MAX_WORKER_RESTARTS`] times.
@@ -1962,7 +1987,8 @@ mod tests {
     fn focusing_the_preview_wakes_an_idle_worker_to_build_its_renderer() {
         let state = test_state();
         let handle = OrmHandle {
-            _shutdown_tx: watch::channel(false).0,
+            shutdown_tx: watch::channel(false).0,
+            http_stopped: Mutex::new(None),
             shared: Arc::clone(&state.shared),
             cache: Arc::clone(&state.cache),
             dispatch: Arc::clone(&state.dispatch),
@@ -1998,6 +2024,23 @@ mod tests {
             .main
             .push_back(key.clone());
         assert!(matches!(pop_key_blocking(&dispatch, || true), Popped::Key(k, false) if k == key));
+    }
+
+    #[test]
+    fn stop_releases_the_listener_while_the_handle_is_alive() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .expect("listener");
+        let addr = listener.local_addr().expect("local address");
+        let handle = start_http(runtime, listener, &test_state()).expect("server thread");
+        handle.stop();
+        let rebound = std::net::TcpListener::bind(addr).expect("stop frees the port");
+        drop(handle);
+        drop(rebound);
     }
 
     #[test]
@@ -2168,7 +2211,8 @@ mod tests {
         use serde_json::json;
         let state = test_state();
         let handle = OrmHandle {
-            _shutdown_tx: watch::channel(false).0,
+            shutdown_tx: watch::channel(false).0,
+            http_stopped: Mutex::new(None),
             shared: Arc::clone(&state.shared),
             cache: Arc::clone(&state.cache),
             dispatch: Arc::clone(&state.dispatch),
@@ -2222,7 +2266,8 @@ mod tests {
     fn set_orm_options_bumps_the_generation_once_per_change() {
         use serde_json::json;
         let handle = OrmHandle {
-            _shutdown_tx: watch::channel(false).0,
+            shutdown_tx: watch::channel(false).0,
+            http_stopped: Mutex::new(None),
             shared: Arc::new(test_shared()),
             cache: Arc::new(png_cache()),
             dispatch: Arc::new(Dispatch::new()),

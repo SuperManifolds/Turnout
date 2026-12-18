@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use futures::StreamExt;
 use lru::LruCache;
 use tiny_skia::Pixmap;
 use tokio::sync::watch;
@@ -38,7 +39,7 @@ use fetch::{
     RemoteReq, fetch_arcgis_tile, fetch_wms_tile, fetch_xyz_tile, get_remote_cached, mbtiles_conn,
     put_remote_cached, read_mbtiles_tile,
 };
-use render::render_tile;
+use render::Composite;
 
 const TILE_SIZE: u32 = 256;
 /// Budget for one group server's composited PNG tiles, in encoded bytes: about
@@ -48,10 +49,11 @@ const RENDER_CACHE_BYTES: usize = 4 * 1024 * 1024;
 /// their servers sent: about 2000 imagery tiles, so panning back over an area
 /// doesn't fetch it again, however many groups there are.
 const REMOTE_CACHE_BYTES: usize = 40 * 1024 * 1024;
-/// Most tiles composited at once across every group server. Each holds a decoded
-/// layer tile, the composite and its PNG encoder (about 1 MiB); the rest wait
-/// with only the encoded tiles they fetched.
+/// Every group shares these slots, held from upstream fetch through PNG encoding.
 const RENDER_SLOTS: usize = 4;
+/// Ordered lookahead per composite. At most 8 upstream bodies (16 MiB total)
+/// are being read across all groups, independent of the number of layers.
+const LAYER_FETCHES: usize = 2;
 /// Max cached open `MBTiles` read connections; bounds file descriptors when many
 /// distinct `MBTiles` layers are added. Evicting closes the connection once unused.
 const MBTILES_CONN_CACHE: usize = 16;
@@ -166,12 +168,6 @@ impl SourceDef {
             SourceDef::MbTiles { .. } => LayerKind::MbTiles,
         }
     }
-
-    /// True for the file-backed kinds, whose geometry is rendered locally from
-    /// [`RuntimeData::File`] rather than fetched as remote raster tiles.
-    fn is_file(&self) -> bool {
-        matches!(self, SourceDef::Kmz { .. } | SourceDef::Shp { .. } | SourceDef::GeoJson { .. })
-    }
 }
 
 /// Runtime-only companion to a [`Layer`], held in [`TileState::runtime`] keyed by
@@ -203,15 +199,22 @@ impl Layer {
     }
 }
 
-/// One layer's tile for a composite: as its server sent it, decoded only while
-/// it is drawn, or pixels read from a local file.
+/// Inputs in draw order, captured without holding layer locks across I/O.
+enum LayerInput {
+    Geometry,
+    MbTiles(String, u8),
+    Remote(RemoteReq),
+}
+
 enum LayerTile {
-    Encoded(Bytes),
-    Decoded(Pixmap),
+    Geometry,
+    Raster(Pixmap),
 }
 
 pub struct TileState {
     pub(crate) layers: RwLock<Vec<Layer>>,
+    /// Every source edit invalidates in-flight composites and upstream results.
+    generation: AtomicU64,
     /// Runtime-only per-layer data (parsed file geometry / rasterized overlays, and
     /// Apple's live URL), keyed by layer id. Rebuilt on restore; never persisted.
     runtime: RwLock<HashMap<u32, RuntimeData>>,
@@ -335,9 +338,8 @@ impl ServerHandle {
         drop(layers);
         if removed {
             self.state.runtime.write().unpoison().remove(&id);
+            self.invalidate_layer(id);
             self.state.health.lock().unpoison().remove(&id);
-            self.evict_remote_cache(id);
-            self.clear_cache();
         }
         removed
     }
@@ -351,9 +353,8 @@ impl ServerHandle {
         let layer = layers.remove(idx);
         drop(layers);
         let runtime = self.state.runtime.write().unpoison().remove(&id);
+        self.invalidate_layer(id);
         let health = self.state.health.lock().unpoison().remove(&id);
-        self.evict_remote_cache(id);
-        self.clear_cache();
         Some((layer, runtime, health))
     }
 
@@ -400,8 +401,7 @@ impl ServerHandle {
     /// persisted), so it is stored in the runtime cache rather than the definition.
     pub fn update_apple_url(&self, id: u32, url_template: String) {
         self.state.runtime.write().unpoison().insert(id, RuntimeData::Apple { url_template });
-        self.clear_cache();
-        self.evict_remote_cache(id);
+        self.invalidate_layer(id);
     }
 
     pub fn rename_layer(&self, id: u32, name: String) {
@@ -444,9 +444,8 @@ impl ServerHandle {
         }
     }
 
-    #[must_use]
-    pub fn layer_count(&self) -> usize {
-        self.state.layers.read().unpoison().len()
+    pub(crate) fn generation(&self) -> u64 {
+        self.state.generation.load(Ordering::Acquire)
     }
 
     fn next_id(&self) -> u32 {
@@ -457,15 +456,15 @@ impl ServerHandle {
     }
 
     pub fn clear_cache(&self) {
+        self.state.generation.fetch_add(1, Ordering::AcqRel);
         self.state.render_cache.clear();
     }
 
-    pub fn evict_remote_cache(&self, layer_id: u32) {
-        self.state
-            .remote_cache
-            .lock()
-            .unpoison()
-            .evict_layer(layer_key(self.state.server_key, layer_id));
+    fn invalidate_layer(&self, layer_id: u32) {
+        // No fetch may see the new generation with the previous URL's cached bytes.
+        let mut cache = self.state.remote_cache.lock().unpoison();
+        cache.evict_layer(layer_key(self.state.server_key, layer_id));
+        self.clear_cache();
     }
 
     /// The health of layer `id`; a layer that has fetched nothing yet is healthy.
@@ -535,6 +534,7 @@ fn own_remote_cache() -> Arc<Mutex<RemoteCache>> {
 fn new_state(port: u16, remote_cache: Arc<Mutex<RemoteCache>>) -> Arc<TileState> {
     Arc::new(TileState {
         layers: RwLock::new(Vec::new()),
+        generation: AtomicU64::new(0),
         runtime: RwLock::new(HashMap::new()),
         render_cache: server_core::TileCache::with_max_bytes(RENDER_CACHE_BYTES, 1),
         remote_cache,
@@ -661,62 +661,107 @@ async fn serve_tile(
         return (StatusCode::OK, [("content-type", "image/png")], png);
     }
 
-    let (remote_requests, mbtiles_layers) = {
-        let layers = state.layers.read().unpoison();
-        let runtime = state.runtime.read().unpoison();
-        let mut reqs = Vec::new();
-        let mut local = Vec::new();
-        for l in layers.iter() {
-            if !l.visible { continue; }
-            match &l.source {
-                SourceDef::Kmz { .. } | SourceDef::Shp { .. } | SourceDef::GeoJson { .. } => {}
-                SourceDef::Wms { base_url, layer_name, crs } =>
-                    reqs.push((l.id, RemoteReq::Wms(base_url.clone(), layer_name.clone(), crs.clone()))),
-                SourceDef::ArcGis { base_url, service_name } =>
-                    reqs.push((l.id, RemoteReq::ArcGis(base_url.clone(), service_name.clone()))),
-                SourceDef::Xyz { url_template }
-                | SourceDef::Wmts { url_template }
-                | SourceDef::Bing { url_template } =>
-                    reqs.push((l.id, RemoteReq::Xyz(url_template.clone()))),
-                SourceDef::Apple { .. } => {
-                    if let Some(RuntimeData::Apple { url_template }) = runtime.get(&l.id) {
-                        reqs.push((l.id, RemoteReq::Xyz(url_template.clone())));
+    let _slot = RENDER_PERMITS
+        .acquire()
+        .await
+        .expect("render slots stay open");
+    // Another request may have filled the cache while we waited.
+    if let Some(png) = state.render_cache.get(&(z, x, y)) {
+        return (StatusCode::OK, [("content-type", "image/png")], png);
+    }
+    let generation = state.generation.load(Ordering::Acquire);
+    let inputs = visible_inputs(&state);
+    let fetches = futures::stream::iter(inputs)
+        .map(|(id, opacity, input)| {
+            let state = &state;
+            async move {
+                let tile = match input {
+                    LayerInput::Remote(req) => {
+                        remote_layer_tile(state, generation, id, &req, z, x, y)
+                            .await
+                            .map(LayerTile::Raster)
                     }
+                    LayerInput::MbTiles(path, max_zoom) => {
+                        mbtiles_tile(state, &path, max_zoom, z, x, y)
+                            .map(LayerTile::Raster)
+                            .ok_or(LayerProblem::NoTilesHere)
+                    }
+                    LayerInput::Geometry => Ok(LayerTile::Geometry),
+                };
+                (id, opacity, tile)
+            }
+        })
+        .buffered(LAYER_FETCHES);
+    let mut fetches = std::pin::pin!(fetches);
+    let mut composite = Composite::new(z, x, y);
+    let mut failed = false;
+    while let Some((id, opacity, tile)) = fetches.next().await {
+        match tile {
+            Ok(LayerTile::Geometry) => composite.draw_file(&state, id, opacity),
+            Ok(LayerTile::Raster(tile)) => composite.draw_raster(&tile, opacity),
+            // Sparse coverage is a complete answer for this coordinate.
+            Err(LayerProblem::NoTilesHere) => {}
+            Err(_) => failed = true,
+        }
+    }
+    let current = || state.generation.load(Ordering::Acquire) == generation;
+    if is_preview(&headers) && (failed || !current()) {
+        // The preview backs off on 5xx. NIMBY still gets the layers that drew.
+        return (
+            StatusCode::BAD_GATEWAY,
+            [("content-type", "text/plain")],
+            Bytes::from_static(b"incomplete tile"),
+        );
+    }
+    let png = Bytes::from(composite.into_png());
+    if !failed {
+        state.render_cache.put_if((z, x, y), png.clone(), current);
+    }
+    (StatusCode::OK, [("content-type", "image/png")], png)
+}
+
+fn visible_inputs(state: &TileState) -> Vec<(u32, f32, LayerInput)> {
+    let layers = state.layers.read().unpoison();
+    let runtime = state.runtime.read().unpoison();
+    layers
+        .iter()
+        .filter(|layer| layer.visible)
+        .filter_map(|layer| {
+            let input = match &layer.source {
+                SourceDef::Kmz { .. } | SourceDef::Shp { .. } | SourceDef::GeoJson { .. } => {
+                    LayerInput::Geometry
                 }
                 SourceDef::MbTiles { path, max_zoom } => {
-                    local.push((l.id, path.clone(), *max_zoom));
+                    LayerInput::MbTiles(path.clone(), *max_zoom)
                 }
-            }
-        }
-        (reqs, local)
-    };
-
-    let fetches = remote_requests
-        .iter()
-        .map(|(id, req)| remote_layer_tile(&state, *id, req, z, x, y));
-    let fetch_results: Vec<(u32, Option<Bytes>)> = futures::future::join_all(fetches).await;
-    let any_failed = fetch_results.iter().any(|(_, tile)| tile.is_none());
-    let mut layer_tiles: HashMap<u32, LayerTile> = fetch_results
-        .into_iter()
-        .filter_map(|(id, tile)| tile.map(|bytes| (id, LayerTile::Encoded(bytes))))
-        .collect();
-    // `RENDER_PERMITS` is never closed, so this always gets a slot.
-    let _slot = RENDER_PERMITS.acquire().await.ok();
-    // Read after the fetches, so no decoded pixels wait on the network.
-    layer_tiles.extend(mbtiles_layers.iter().filter_map(|(id, path, max_zoom)| {
-        mbtiles_tile(&state, path, *max_zoom, z, x, y).map(|pm| (*id, LayerTile::Decoded(pm)))
-    }));
-
-    let composite = render_tile(&state, &layer_tiles, z.into(), x, y);
-    drop(layer_tiles);
-    forget_undecodable(&state, &composite.undecodable, z, x, y);
-    let png = Bytes::from(composite.png);
-
-    if !any_failed && composite.undecodable.is_empty() {
-        state.render_cache.put((z, x, y), png.clone());
-    }
-
-    (StatusCode::OK, [("content-type", "image/png")], png)
+                SourceDef::Wms {
+                    base_url,
+                    layer_name,
+                    crs,
+                } => LayerInput::Remote(RemoteReq::Wms(
+                    base_url.clone(),
+                    layer_name.clone(),
+                    crs.clone(),
+                )),
+                SourceDef::ArcGis {
+                    base_url,
+                    service_name,
+                } => LayerInput::Remote(RemoteReq::ArcGis(base_url.clone(), service_name.clone())),
+                SourceDef::Xyz { url_template }
+                | SourceDef::Wmts { url_template }
+                | SourceDef::Bing { url_template } => {
+                    LayerInput::Remote(RemoteReq::Xyz(url_template.clone()))
+                }
+                SourceDef::Apple { .. } => {
+                    let RuntimeData::Apple { url_template } = runtime.get(&layer.id)? else {
+                        return None;
+                    };
+                    LayerInput::Remote(RemoteReq::Xyz(url_template.clone()))
+                }
+            };
+            Some((layer.id, layer.opacity, input))
+        })
+        .collect()
 }
 
 /// An `MBTiles` layer's tile, read from its file.
@@ -733,31 +778,23 @@ fn mbtiles_tile(
     read_mbtiles_tile(&conn.lock().unpoison(), z, x, tms_y, max_zoom)
 }
 
-/// Drops the cached tiles at `(z, x, y)` of `layers` that turned out not to be
-/// images, so the next request fetches them again.
-fn forget_undecodable(state: &TileState, layers: &[u32], z: u8, x: u32, y: u32) {
-    if layers.is_empty() {
-        return;
-    }
-    let mut cache = state.remote_cache.lock().unpoison();
-    for &id in layers {
-        cache.remove(&(layer_key(state.server_key, id), z, x, y));
-    }
-}
-
-/// Layer `id`'s tile from the remote cache, else fetched, with the fetch's
-/// outcome recorded in the layer's health. The tile stays encoded as its server
-/// sent it; [`render_tile`] decodes it.
+/// Decode before recording a successful fetch or sharing the upstream bytes.
 async fn remote_layer_tile(
     state: &TileState,
+    generation: u64,
     id: u32,
     req: &RemoteReq,
     z: u8,
     x: u32,
     y: u32,
-) -> (u32, Option<Bytes>) {
+) -> Result<Pixmap, LayerProblem> {
+    let decode = |bytes: &[u8]| {
+        fetch::decode_remote_bytes(bytes).ok_or_else(|| {
+            LayerProblem::ServerMessage("The server did not return a readable image".into())
+        })
+    };
     if let Some(cached) = get_remote_cached(state, id, z, x, y) {
-        return (id, Some(cached));
+        return decode(&cached);
     }
     let client = &state.http;
     let fetched = match req {
@@ -767,18 +804,18 @@ async fn remote_layer_tile(
         RemoteReq::ArcGis(url, svc) => fetch_arcgis_tile(client, url, svc, z.into(), x, y).await,
         RemoteReq::Xyz(tpl) => fetch_xyz_tile(client, tpl, z.into(), x, y).await,
     };
-    state
-        .health
-        .lock()
-        .unpoison()
-        .entry(id)
-        .or_default()
-        .record(fetched.as_ref().map(|_| ()));
-    let Ok(mut encoded) = fetched else {
-        return (id, None);
-    };
-    encoded.shrink_to_fit();
-    let encoded = Bytes::from(encoded);
-    put_remote_cached(state, id, z, x, y, encoded.clone());
-    (id, Some(encoded))
+    let tile = fetched.and_then(|mut encoded| {
+        let tile = decode(&encoded)?;
+        encoded.shrink_to_fit();
+        put_remote_cached(state, generation, id, z, x, y, Bytes::from(encoded));
+        Ok(tile)
+    });
+    let mut health = state.health.lock().unpoison();
+    if state.generation.load(Ordering::Acquire) == generation {
+        health
+            .entry(id)
+            .or_default()
+            .record(tile.as_ref().map(|_| ()));
+    }
+    tile
 }

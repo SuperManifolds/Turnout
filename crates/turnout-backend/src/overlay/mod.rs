@@ -19,8 +19,10 @@ use persist::{
 
 pub struct OverlayState {
     groups: Mutex<Vec<TileGroup>>,
+    saving: Mutex<()>,
+    save_error: Mutex<Option<String>>,
     /// Stored groups this session doesn't serve (entries it can't read, groups
-    /// whose port was taken), written back unchanged where they were.
+    /// whose port was taken), written back in place with assigned ids preserved.
     held_groups: Mutex<Vec<HeldEntry>>,
     /// The id the next new group gets. Only ever grows, and is saved with the
     /// groups, so an id (and its port) is never handed out twice.
@@ -72,12 +74,29 @@ pub struct GroupInfo {
     pub tile_url: String,
     pub tilejson_url: String,
     pub layers: Vec<LayerInfo>,
+    /// Stored layers this build cannot read, preserved on save.
+    pub held_layer_count: usize,
+    /// Changes with the pixels served, including runtime Apple URL refreshes.
+    pub generation: u64,
 }
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayStatus {
     pub groups: Vec<GroupInfo>,
+    /// Stored entries without a served group or a reported port conflict.
+    pub held_group_count: usize,
+    /// Last failed save. Editing any source retries all pending changes.
+    pub save_error: Option<String>,
+}
+
+impl OverlayStatus {
+    fn saved(self) -> CommandResult<Self> {
+        if let Some(error) = self.save_error {
+            return Err(CommandError::Io(error));
+        }
+        Ok(self)
+    }
 }
 
 impl OverlayState {
@@ -85,6 +104,8 @@ impl OverlayState {
     pub fn new() -> Self {
         Self {
             groups: Mutex::new(Vec::new()),
+            saving: Mutex::new(()),
+            save_error: Mutex::new(None),
             held_groups: Mutex::new(Vec::new()),
             next_group_id: Mutex::new(0),
             unserved: Mutex::new(Vec::new()),
@@ -200,10 +221,8 @@ pub async fn create_group(
         handle,
         held_layers: Vec::new(),
     });
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    Ok(status)
+    save_groups(state, store).saved()
 }
 
 pub fn remove_group(
@@ -216,10 +235,8 @@ pub fn remove_group(
         let group = groups.remove(idx);
         let _ = group.handle.shutdown_tx.send(true);
     }
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    status
+    save_groups(state, store)
 }
 
 pub fn reorder_group(
@@ -236,10 +253,8 @@ pub fn reorder_group(
             _ => {}
         }
     }
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    status
+    save_groups(state, store)
 }
 
 pub fn rename_group(
@@ -252,10 +267,8 @@ pub fn rename_group(
     if let Some(group) = groups.iter_mut().find(|g| g.id == group_id) {
         group.name = name;
     }
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    status
+    save_groups(state, store)
 }
 
 pub async fn add_overlay(
@@ -290,10 +303,8 @@ pub async fn add_overlay(
     let group = find_group(&groups, group_id)?;
     // bbox was validated above, so the add succeeds; the id isn't needed here.
     let _ = group.handle.add_kmz_layer(data, Some(path), kind);
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    Ok(status)
+    save_groups(state, store).saved()
 }
 
 pub async fn add_wms_layer(
@@ -313,10 +324,8 @@ pub async fn add_wms_layer(
     let groups = state.groups.lock().unpoison();
     let group = find_group(&groups, group_id)?;
     group.handle.add_wms_layer(url, layer_name, crs, display_name);
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    Ok(status)
+    save_groups(state, store).saved()
 }
 
 pub async fn add_arcgis_layer(
@@ -332,10 +341,8 @@ pub async fn add_arcgis_layer(
     let groups = state.groups.lock().unpoison();
     let group = find_group(&groups, group_id)?;
     group.handle.add_arcgis_layer(url, service_name, display_name);
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    Ok(status)
+    save_groups(state, store).saved()
 }
 
 pub async fn add_xyz_layer(
@@ -357,10 +364,8 @@ pub async fn add_xyz_layer(
     let groups = state.groups.lock().unpoison();
     let group = find_group(&groups, group_id)?;
     group.handle.add_xyz_layer_with_kind(url_template, display_name, layer_kind);
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    Ok(status)
+    save_groups(state, store).saved()
 }
 
 pub async fn add_mbtiles_layer(
@@ -375,10 +380,8 @@ pub async fn add_mbtiles_layer(
     let groups = state.groups.lock().unpoison();
     let group = find_group(&groups, group_id)?;
     group.handle.add_mbtiles_layer(path, display_name)?;
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    Ok(status)
+    save_groups(state, store).saved()
 }
 
 /// Load a replacement without holding the groups lock or changing a working
@@ -401,10 +404,8 @@ pub(crate) fn relink_file(
     let groups = state.groups.lock().unpoison();
     let group = find_group(&groups, Some(group_id))?;
     group.handle.relink_file(layer_id, file)?;
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    Ok(status)
+    save_groups(state, store).saved()
 }
 
 pub fn move_layer(
@@ -427,10 +428,8 @@ pub fn move_layer(
         .ok_or_else(|| CommandError::NotFound("Layer not found in source group".into()))?;
     to.handle.insert_layer(layer, runtime, health);
 
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    Ok(status)
+    save_groups(state, store).saved()
 }
 
 pub fn remove_overlay(
@@ -439,19 +438,12 @@ pub fn remove_overlay(
     group_id: u32,
     layer_id: u32,
 ) -> OverlayStatus {
-    let mut groups = state.groups.lock().unpoison();
+    let groups = state.groups.lock().unpoison();
     if let Some(group) = groups.iter().find(|g| g.id == group_id) {
         group.handle.remove_layer(layer_id);
-        if group.handle.layer_count() == 0 && group.held_layers.is_empty() {
-            let idx = groups.iter().position(|g| g.id == group_id).expect("just found");
-            let removed = groups.remove(idx);
-            let _ = removed.handle.shutdown_tx.send(true);
-        }
     }
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    status
+    save_groups(state, store)
 }
 
 pub fn rename_layer(
@@ -465,10 +457,8 @@ pub fn rename_layer(
     if let Some(group) = groups.iter().find(|g| g.id == group_id) {
         group.handle.rename_layer(layer_id, name);
     }
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    status
+    save_groups(state, store)
 }
 
 pub fn set_group_visible(
@@ -481,10 +471,8 @@ pub fn set_group_visible(
     if let Some(group) = groups.iter().find(|g| g.id == group_id) {
         group.handle.set_all_visible(visible);
     }
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    status
+    save_groups(state, store)
 }
 
 pub fn reorder_layer(
@@ -502,10 +490,8 @@ pub fn reorder_layer(
             _ => {}
         }
     }
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    status
+    save_groups(state, store)
 }
 
 pub fn set_layer_visible(
@@ -519,10 +505,8 @@ pub fn set_layer_visible(
     if let Some(group) = groups.iter().find(|g| g.id == group_id) {
         group.handle.set_layer_visible(layer_id, visible);
     }
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    status
+    save_groups(state, store)
 }
 
 pub fn set_layer_opacity(
@@ -536,10 +520,8 @@ pub fn set_layer_opacity(
     if let Some(group) = groups.iter().find(|g| g.id == group_id) {
         group.handle.set_layer_opacity(layer_id, opacity);
     }
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    status
+    save_groups(state, store)
 }
 
 /// Rewrites every live Apple layer's tile URL with a fresh access key and per-kind
@@ -572,9 +554,7 @@ pub fn apply_apple_credentials(
             group.handle.update_apple_url(id, url);
         }
     }
-    let status = build_status(&groups);
-    drop(groups);
-    status
+    build_status(state, &groups)
 }
 
 /// When NIMBY Rails last read each served group, by group id.
@@ -615,15 +595,13 @@ pub fn restore_layer(
     let groups = state.groups.lock().unpoison();
     let group = find_group(&groups, Some(group_id))?;
     persist::restore_layer(&group.handle, layer, apple);
-    let status = build_status(&groups);
     drop(groups);
-    save_groups(state, store);
-    Ok(status)
+    save_groups(state, store).saved()
 }
 
 pub fn get_overlay_status(state: &OverlayState) -> OverlayStatus {
     let groups = state.groups.lock().unpoison();
-    build_status(&groups)
+    build_status(state, &groups)
 }
 
 /// Replaces the live groups with the ones saved in `store`, rebuilding Apple
@@ -637,13 +615,13 @@ pub async fn restore_overlays(
     restore_groups(state, stored, apple, tile_server::start).await;
 
     let groups = state.groups.lock().unpoison();
-    build_status(&groups)
+    build_status(state, &groups)
 }
 
 /// Replaces the live groups with the stored ones, starting each group's server
 /// with `start`. A group that can't be served (an entry this build can't read,
 /// an id without a port, a port that stays taken) is held and saved back
-/// unchanged, never dropped and never moved to another port.
+/// with its assigned id, never dropped or moved to another port.
 async fn restore_groups<F, Fut>(
     state: &OverlayState,
     stored: StoredOverlays,
@@ -695,7 +673,9 @@ async fn restore_groups<F, Fut>(
                     port,
                     reason: e.to_string(),
                 });
-                state.hold_group(index, group.raw);
+                let mut raw = group.raw;
+                raw["id"] = id.into();
+                state.hold_group(index, raw);
             }
         }
     }
@@ -731,7 +711,7 @@ async fn ensure_group_exists(
         drop(groups);
         // Save the new group and the advanced id mark right away, so its id is
         // never handed out again even if the add that needed it fails.
-        save_groups(state, store);
+        save_groups(state, store).saved()?;
     } else {
         let _ = handle.shutdown_tx.send(true);
     }
@@ -778,13 +758,19 @@ fn find_group(groups: &[TileGroup], group_id: Option<u32>) -> CommandResult<&Til
     }
 }
 
-fn build_status(groups: &[TileGroup]) -> OverlayStatus {
+fn build_status(state: &OverlayState, groups: &[TileGroup]) -> OverlayStatus {
+    let held = state.held_groups.lock().unpoison().len();
+    let blocked = state.unserved.lock().unpoison().len();
     OverlayStatus {
+        held_group_count: held.saturating_sub(blocked),
+        save_error: state.save_error.lock().unpoison().clone(),
         groups: groups.iter().map(|g| {
             let layers = g.handle.state.layers.read().unpoison();
             let health = g.handle.state.health.lock().unpoison();
             GroupInfo {
                 id: g.id,
+                held_layer_count: g.held_layers.len(),
+                generation: g.handle.generation(),
                 name: g.name.clone(),
                 tile_url: format!("http://127.0.0.1:{}/{{z}}/{{x}}/{{y}}", g.handle.port),
                 tilejson_url: format!("http://127.0.0.1:{}/tilejson.json", g.handle.port),
@@ -889,7 +875,7 @@ mod tests {
             group_ports(&state),
             vec![(0, 17853), (1, 18854), (2, 17855), (119, 18972), (5, 17858)]
         );
-        let status = build_status(&state.groups.lock().unpoison());
+        let status = get_overlay_status(&state);
         let urls: Vec<&str> = status
             .groups
             .iter()
@@ -938,6 +924,106 @@ mod tests {
         assert_eq!(store["overlay_groups"].as_array().map(Vec::len), Some(0));
         let state = restore_detached(stored(&store));
         assert_eq!(state.allocate_group(), Some((122, 17975)));
+    }
+
+    #[test]
+    fn blocked_idless_group_keeps_its_assigned_port_on_restart() {
+        let store = json!({"overlay_groups": [
+            {"name": "Survey", "layers": [], "notes": "keep"},
+            {"name": "Plans", "layers": []}
+        ]});
+        let state = OverlayState::new();
+        restore_into(
+            &state,
+            stored(store.as_object().expect("settings")),
+            |port| async move {
+                if port == 17853 {
+                    let source = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+                    return Err(crate::server_core::BindError { port, source });
+                }
+                Ok(tile_server::detached(port))
+            },
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = turnout_settings::Store::open(dir.path().join("settings.json"));
+        rename_group(&state, &db, 1, "Plans 2026".into());
+        assert_eq!(db.snapshot()["overlay_groups"][0]["notes"], "keep");
+        let restarted = restore_detached(load_saved(&turnout_settings::Store::open(db.path())));
+        assert_eq!(group_ports(&restarted), [(0, 17853), (1, 18854)]);
+    }
+
+    struct FailingStore<'a> {
+        state: &'a OverlayState,
+        writes: Mutex<Vec<String>>,
+    }
+
+    impl SettingsStore for FailingStore<'_> {
+        fn get(&self, _: &str) -> Option<serde_json::Value> {
+            None
+        }
+
+        fn set(&self, key: &str, _: serde_json::Value) {
+            self.writes.lock().unpoison().push(key.into());
+        }
+
+        fn set_pair(&self, entries: [(&str, serde_json::Value); 2]) {
+            assert!(
+                self.state.saving.try_lock().is_err(),
+                "serialized publication"
+            );
+            let [(groups_key, groups), (floor_key, floor)] = entries;
+            assert_eq!(groups_key, "overlay_groups");
+            assert_eq!(groups[0]["id"], 0);
+            assert_eq!(floor_key, NEXT_ID_KEY);
+            assert_eq!(floor, 1);
+            self.writes.lock().unpoison().push(groups_key.into());
+        }
+
+        fn save(&self) -> Result<(), String> {
+            Err("disk full".into())
+        }
+    }
+
+    #[test]
+    fn overlay_groups_and_id_floor_publish_together() {
+        let state = OverlayState::new();
+        let store = FailingStore {
+            state: &state,
+            writes: Mutex::default(),
+        };
+        add_detached_group(&state);
+        let status = rename_group(&state, &store, 0, "Survey".into());
+        assert!(status.save_error.is_some());
+        assert_eq!(store.writes.lock().unpoison().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_add_save_reports_the_error_and_retries_on_edit() {
+        let state = OverlayState::new();
+        let store = FailingStore {
+            state: &state,
+            writes: Mutex::default(),
+        };
+        add_detached_group(&state);
+        let result = block_on(add_xyz_layer(
+            &state,
+            &store,
+            "https://tiles.example.org/{z}/{x}/{y}.png".into(),
+            "Survey".into(),
+            Some(0),
+            None,
+        ));
+        assert!(matches!(result, Err(CommandError::Io(reason)) if reason.contains("disk full")));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = turnout_settings::Store::open(dir.path().join("settings.json"));
+        assert!(get_overlay_status(&state).save_error.is_some());
+        let status = rename_group(&state, &db, 0, "Plans".into());
+        assert!(status.save_error.is_none());
+        let restarted = restore_detached(load_saved(&turnout_settings::Store::open(db.path())));
+        assert_eq!(
+            get_overlay_status(&restarted).groups[0].layers[0].name,
+            "Survey"
+        );
     }
 
     #[test]
@@ -1023,6 +1109,23 @@ mod tests {
     }
 
     #[test]
+    fn removing_the_last_layer_keeps_the_source_and_its_port() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (state, db) = maps_store(&dir);
+        let before = get_overlay_status(&state);
+        let only = &before.groups[1].layers[0];
+        let after = remove_overlay(&state, &db, 3, only.id);
+        assert_eq!(after.groups.len(), 2);
+        assert!(after.groups[1].layers.is_empty());
+        let restarted = restore_detached(load_saved(&turnout_settings::Store::open(db.path())));
+        assert_eq!(group_ports(&restarted), group_ports(&state));
+        assert_eq!(
+            get_overlay_status(&restarted).groups[1].tile_url,
+            before.groups[1].tile_url
+        );
+    }
+
+    #[test]
     fn a_transfer_preserves_health_and_uses_a_fresh_destination_id() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (state, db) = maps_store(&dir);
@@ -1104,6 +1207,47 @@ mod tests {
         let repaired = locate(&path).expect("relink");
         assert_eq!(repaired.groups[0].layers[0].problem, None);
         assert_eq!(repaired.groups[0].layers[0].kind, LayerKind::MbTiles);
+    }
+
+    #[test]
+    fn status_counts_held_layers_and_unreadable_groups() {
+        let store = json!({"overlay_groups": [
+            {"id": 0, "name": "Survey", "layers": [{"kind": "pmTiles"}]},
+            {"id": 1, "layers": []},
+            {"id": 2, "name": "Plans", "layers": []}
+        ]});
+        let state = OverlayState::new();
+        restore_into(
+            &state,
+            stored(store.as_object().expect("settings")),
+            |port| async move {
+                if port == 17855 {
+                    let source = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+                    return Err(crate::server_core::BindError { port, source });
+                }
+                Ok(tile_server::detached(port))
+            },
+        );
+        let status = json!(get_overlay_status(&state));
+        assert_eq!(status["heldGroupCount"], 1);
+        assert_eq!(status["groups"][0]["heldLayerCount"], 1);
+    }
+
+    #[test]
+    fn apple_refresh_changes_the_preview_generation_without_exposing_credentials() {
+        let state = restore_detached(stored(&fixture()));
+        let before = json!(get_overlay_status(&state));
+        let after = json!(apply_apple_credentials(
+            &state,
+            "fresh-credential",
+            Some("12708"),
+            None
+        ));
+        assert_ne!(
+            before["groups"][3]["generation"],
+            after["groups"][3]["generation"]
+        );
+        assert!(!after.to_string().contains("fresh-credential"));
     }
 
     #[test]
