@@ -143,14 +143,34 @@ jobs:
 
       # Clippy runs in the Linux test job so the C++ core is built once per run:
       # check-mode and test builds share the build script's output. Clippy with
-      # --all-targets covers everything `cargo check --all-targets` does.
+      # --all-targets covers everything `cargo check --all-targets` does. The
+      # second pass covers the app's test-support code (UI tests, the examples'
+      # fakes) and the gpui-kit driver, which the default features leave out.
       - name: Clippy
         if: runner.os == 'Linux'
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p turnout-app --features test-support,driver --all-targets --locked -- -D warnings
 
       # The endpoint tests bind the servers' real fixed ports and serialize
       # themselves, so they share the run with the other tests.
-      - run: cargo test --workspace
+      - name: Test
+        run: cargo test --workspace --locked
+
+      # The app's UI tests and the map's pixel snapshots (tests/snapshots.rs)
+      # need test-support. Snapshots draw offscreen through Metal on macOS and
+      # wgpu on Linux (lavapipe, installed above); Windows has no offscreen
+      # renderer and skips them.
+      - name: Test app (test-support)
+        run: cargo test -p turnout-app --features test-support --locked
+
+      - name: Upload snapshot images
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-snapshots-${{ runner.os }}
+          path: target/tmp/snapshots/
+          if-no-files-found: ignore
 
       - name: Delete superseded cache entries (main)
         if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'

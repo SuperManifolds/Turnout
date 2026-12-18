@@ -34,47 +34,67 @@
 
 ## Verifying UI changes yourself
 
-Frontend changes (Leptos CSR — anything under `web/src`, `style/`, `static/`)
-can be verified visually WITHOUT the ~30-min Tauri native build. Drive the
-served web app in a headless browser and screenshot it:
+The app is native GPUI (`crates/turnout-app`), so there is no browser to drive.
+Pick the cheapest tier that shows what you changed:
 
-1. `trunk serve` — serves the frontend at `http://127.0.0.1:1420/` (see
-   `Trunk.toml`) and rebuilds on save. Run it in the background; check its log
-   for `✅ success`.
-2. Drive it with the `agent-browser` CLI (headless Chrome):
-   - `agent-browser open "http://127.0.0.1:1420/" --width 1280 --height 900`
-   - `agent-browser snapshot -i` → interactive elements with `@eN` refs
-   - `agent-browser click @e15`, `agent-browser screenshot <abs-path>.png`
-   - `agent-browser eval "<js>"` → read `getBoundingClientRect()`, computed
-     styles, element presence (invaluable for positioning/overlay bugs)
-   - Read the PNGs back with the Read tool to actually look at them.
+1. Headless tests (every OS, CI). `#[gpui::test]` and `#[gpui_kit::test]` tests
+   find elements by id or label, click and type, and check state, for example
+   that Copy puts the frozen URL on the clipboard or that closing the window
+   keeps the app running. Most `ui::*` tests sit behind the `test-support`
+   feature, which plain `cargo test --workspace` doesn't turn on:
+   `cargo test -p turnout-app --features test-support --locked`.
+2. Pixel snapshots (macOS locally, Linux CI). `tests/snapshots.rs` draws the map
+   from fixture tiles through GPUI's offscreen renderer (Metal on macOS, wgpu on
+   Linux) and checks pixel colours. It runs in the command above and writes
+   its images to `target/tmp/snapshots/`; read them back to look at them.
+   Windows has no offscreen renderer and skips it.
+3. The gpui-kit driver on a real window (macOS). It sends input and takes
+   screenshots in-process: it doesn't move the pointer or take the foreground.
+   It starts only in a debug build with the `driver` feature and
+   `GPUI_KIT_DRIVER` set. Commands go one per line on stdin and each gets a
+   one-line JSON reply, which should say `"ok":true`.
+   - One view with fake data, from `crates/turnout-app/examples/*.rs` (`map`,
+     `rail`, `settings`, `help`, `get_started`; each file's header lists its
+     options). `settings`, `help` and `get_started` need `test-support` for
+     their fakes:
+     `printf 'click label:"Graphics card"\nscreenshot /tmp/turnout/settings.png\nquit\n' | GPUI_KIT_DRIVER=stdin cargo run -p turnout-app --example settings --features test-support,driver`
+   - The whole app with the real backend (tile servers, settings file, tray).
+     Build first, then run the binary with a scratch `HOME` (setting `HOME`
+     on `cargo run` itself hides rustup's toolchains from cargo):
+     `cargo build -p turnout-app --features driver`, then
+     `printf 'windows\nscreenshot /tmp/turnout/main.png\nquit\n' | HOME="$(mktemp -d)" GPUI_KIT_DRIVER=stdin GPUI_KIT_DRIVER_SIZE=1280x800 target/debug/turnout-tauri`
+   - Commands: `windows`, `find label:Save`, `click label:Copy` or
+     `click id:rail-copy-link` or `click 600 400`, `drag 600 400 to 300 400
+     duration=400ms`, `scroll 600 400 0 -240`, `type <text>`, `key enter`,
+     `wait 500`, `resize 1280 800`, `appearance dark`, `screenshot <abs>.png`,
+     `quit`.
 
-Gotchas learned the hard way:
-- **`__TAURI__` is absent in the browser**, so `crate::tauri::*` commands fail
-  gracefully (e.g. `load_settings()` → `Settings::default()`). This is why
-  first-launch/default-gated UI shows up. Backend-integration behavior still
-  needs `cargo tauri dev`.
-- **Screenshots need absolute paths** — the shell cwd resets between calls.
-- **Refs go stale** after any reload/re-render — re-`snapshot` before clicking.
-- **Never nest `agent-browser` inside `$()`** — it hangs; use sequential calls.
-- If a session restores an unrelated tab, `agent-browser close --all`, kill
-  `Chrome for Testing`, and `rm -rf` the stale `agent-browser-chrome-*`
-  user-data-dir before reopening.
-- Clean up when done: `agent-browser close --all` and stop `trunk serve`.
-
-Driving the **real Tauri window** (`cargo tauri dev`, so `__TAURI__` and the
-backend are live) is the goal for backend-connected flows, but on macOS the
-webview is WKWebView — no CDP (agent-browser can't attach) and no WebDriver
-(`tauri-driver` doesn't support macOS). The only scriptable path is macOS
-Accessibility via `osascript`/System Events (read window bounds → `screencapture
--R`, click via AX), which needs a one-time **Accessibility permission** grant to
-the controlling terminal (System Settings → Privacy & Security → Accessibility).
-Without that grant it fails with `-25211 not allowed assistive access`. Until
-that's set up, use the `trunk serve` + agent-browser route above; it's a faithful
-proxy for layout/positioning since the DOM and CSS are identical.
+Gotchas:
+- The full app binds the fixed ports (17854, 17972, the group ports) and reads
+  and writes `settings.json` under the data folder. Run it with a scratch
+  `HOME` as above so it doesn't touch your real store, and only when no other
+  Turnout (or `cargo test`'s endpoint tests) holds the ports:
+  `lsof -iTCP -sTCP:LISTEN | rg 178`. A second instance asks the running one
+  to show its window and exits, so it never reaches the driver.
+- Quote a label with spaces: `click label:"Graphics card"`. Unquoted, the
+  second word is read as an option and the command fails.
+- Screenshot paths are absolute and must end in `.png`; create the folder first.
+- Release builds ignore `GPUI_KIT_DRIVER`, and release builds never enable the
+  `driver` feature.
+- Driver screenshots need GPUI's offscreen renderer: Metal on macOS, wgpu on
+  Linux (unproven on real Linux windows). Windows has none. On macOS,
+  `peekaboo see --window-id <id> --no-elements --path <abs.png>` is the fallback.
+- Backend-only changes need no UI: run the app and curl the tile URLs, or
+  `cargo test -p turnout-backend --test endpoints -- --test-threads=1`.
+- Memory: `python3 scripts/measure_memory.py run --app target/release/turnout-tauri --scenario S1,S5 --scratch-home --pan http --out <file>.json`
+  on a release build. The owner's ceiling: S5's steady state (p50) under
+  500 MB and brief render peaks under about 600 MB.
 
 ## Components
-- Avoid code inside components that is not directly related to UI. Model code should go in core/
-- Avoid large amount of function code inside event handlers, extract into functions
-- Prefer HTML5 semantic tags like <header> and <section> avoid div soup
-- Never use style tags except to apply a temporary reactive effect like moving an element
+- Keep model code out of views. It goes in `core/` (no I/O) or `crates/turnout-backend`.
+- A view reaches the backend through its module's seam trait (`ui/*/seam.rs`,
+  `ui/*/backend.rs`), which has a fake for tests and examples.
+- Avoid large amounts of code inside event handlers, extract it into functions
+- Give interactive elements ids so tests and the driver can find them.
+- Take colours from the theme (`cx.theme()`) and sizes from constants, never
+  literals in the element tree.

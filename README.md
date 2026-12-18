@@ -88,20 +88,18 @@ Turnout updates itself automatically once installed.
 
 ## Building
 
+Turnout is a native Rust app built with [GPUI](https://crates.io/crates/gpui). The
+toolchain version is pinned in `rust-toolchain.toml`, which rustup picks up.
+
 ```bash
-# Prerequisites: Rust, Trunk, wasm32 target, Tauri CLI
-cargo install --locked trunk
-cargo install tauri-cli
-rustup target add wasm32-unknown-unknown
-
 # Development
-cargo tauri dev
+cargo run -p turnout-app
 
-# Release build
-cargo tauri build
+# Release build (target/release/turnout-tauri)
+cargo build --release -p turnout-app
 ```
 
-The map renderer builds [maplibre-native](https://github.com/maplibre/maplibre-native)
+The overlay renderer builds [maplibre-native](https://github.com/maplibre/maplibre-native)
 from source, so a C++ toolchain (CMake, Ninja) is also required. See
 [CONTRIBUTING.md](CONTRIBUTING.md) for the full setup.
 

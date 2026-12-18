@@ -6,25 +6,19 @@ Thank you for your interest in contributing to Turnout! This document provides g
 
 ### Prerequisites
 
-- **Rust** (edition 2024)
-- **Trunk** (for building the web frontend)
-- **wasm32-unknown-unknown** target
-- **Tauri CLI** (for the desktop app)
+- **Rust**: the version pinned in `rust-toolchain.toml` (rustup installs it on the first `cargo` run)
+- **A C++ toolchain with CMake and Ninja**: the overlay renderer builds [maplibre-native](https://github.com/maplibre/maplibre-native) from source
+- **System libraries**, as CI installs them (`.github/workflows/ci.yml`):
+  - macOS: Xcode command line tools, then `brew install ninja webp jpeg-turbo libpng`
+  - Windows: Visual Studio 2022 C++ build tools, Ninja, and `git config --system core.longpaths true`
+  - Linux (Debian/Ubuntu): `libfontconfig1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libvulkan1 mesa-vulkan-drivers cmake pkg-config libcurl4-openssl-dev libuv1-dev libpng-dev libjpeg-turbo8-dev libwebp-dev libicu-dev libgl1-mesa-dev libegl1-mesa-dev glslang-dev glslang-tools`
 
 ### Development Setup
 
-1. **Install Rust and tools**
+1. **Install Rust**
 
 ```bash
-# Install Rust (if not already installed)
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
-# Install trunk and Tauri CLI
-cargo install --locked trunk
-cargo install tauri-cli
-
-# Add WebAssembly target
-rustup target add wasm32-unknown-unknown
 ```
 
 2. **Fork and Clone**
@@ -35,11 +29,14 @@ git clone https://github.com/YOUR_USERNAME/turnout.git
 cd turnout
 ```
 
-3. **Run the Desktop App**
+3. **Run the App**
 
 ```bash
-cargo tauri dev
+cargo run -p turnout-app
 ```
+
+The first build compiles maplibre-native's C++ core and takes a while; later
+builds reuse it.
 
 The `.nrclip` CLI tools live on the `archive/nrclip-tools` branch.
 
@@ -54,8 +51,16 @@ Before submitting changes, ensure your code passes quality checks:
 cargo check
 
 # Run clippy (treat warnings as errors)
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy -p turnout-app --features test-support,driver --all-targets --locked -- -D warnings
+
+# Run the tests (the app's UI tests need the test-support feature)
+cargo test --workspace --locked
+cargo test -p turnout-app --features test-support --locked
 ```
+
+`AGENTS.md` describes how to check UI changes: headless tests, pixel snapshots,
+and the gpui-kit driver for screenshots of a real window.
 
 ### Code Style
 
@@ -67,10 +72,9 @@ This project follows the Rust conventions outlined in `AGENTS.md`:
 - Follow Rust naming conventions and idiomatic patterns
 - Use constants at the top of files for magic numbers, colors, dimensions, etc.
 - Prefer declarative over imperative code (iterators, functional patterns)
-- Avoid code inside components that is not UI-related (model code goes in `core/`)
+- Keep model code out of views (it goes in `core/` or `crates/turnout-backend`)
 - Do not use `_` prefixes or `#[allow(dead_code)]` to silence warnings — remove unused code
-- Prefer HTML5 semantic tags (`<header>`, `<section>`, `<nav>`) over `<div>` soup
-- Never use inline `style` attributes except for temporary reactive effects
+- Take colours from the theme and sizes from constants, never literals in the element tree
 
 ## Making Changes
 
@@ -97,7 +101,7 @@ Write clear, professional commit messages that focus on what changed and why. Us
 ### Pull Requests
 
 1. **Ensure code is clean**
-   - Run `cargo clippy --all-targets -- -D warnings`
+   - Run the clippy and test commands above
 
 2. **Push your changes**
 
@@ -111,17 +115,23 @@ git push origin yourname/123-your-branch-name
 
 ```
 turnout/
-├── core/               # Core library (no I/O, no UI)
+├── core/                   # Core library (no I/O, no UI)
 │   └── src/
-│       ├── geo.rs      # Tile and Web Mercator math
-│       ├── kml.rs      # KML/KMZ overlays
-│       └── orm_*.rs    # OpenRailwayMap style, URL options, presets, levels
-├── web/                # Leptos WASM frontend
-│   └── src/
-│       └── components/ # UI components (map, search, settings, etc.)
-├── src-tauri/          # Tauri desktop wrapper
-├── static/             # JS bridge, HTML template
-└── style/              # SCSS stylesheets
+│       ├── geo.rs          # Tile and Web Mercator math
+│       ├── kml.rs          # KML/KMZ overlays
+│       ├── orm_*.rs        # OpenRailwayMap style, URL options, presets, levels
+│       └── tile_*.rs       # Map preview tile cover, plan and memory budget
+├── crates/
+│   ├── turnout-app/        # The GPUI app (binary `turnout-tauri`)
+│   │   ├── src/ui/         # Views: rail overlay, map sources, settings, help, get started
+│   │   ├── src/map/        # The map preview
+│   │   ├── examples/       # Single views with fake data, for screenshots
+│   │   └── tests/          # Pixel snapshots
+│   ├── turnout-backend/    # Tile servers, ORM renderer, overlay sources
+│   ├── turnout-settings/   # The settings store (settings.json)
+│   └── turnout-updater/    # Self-update through the release's latest.json
+├── packaging/              # Linux desktop file, bundling helpers
+└── scripts/                # Style builds, memory measurement
 ```
 
 ## Reporting Issues
