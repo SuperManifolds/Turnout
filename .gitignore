@@ -7,3 +7,4 @@ target/
 !crates/turnout-app/icons/*.png
 dist/
 scratch/
+!crates/*/tests/fixtures/*.png
