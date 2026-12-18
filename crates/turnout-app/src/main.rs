@@ -8,7 +8,6 @@ mod channel;
 mod instance;
 mod lifecycle;
 mod menu;
-mod theme;
 mod tray;
 mod updater;
 mod window;
@@ -16,7 +15,7 @@ mod window;
 mod testing;
 
 use gpui_kit::{App, QuitMode};
-use turnout_app::ui;
+use turnout_app::{theme, ui};
 
 use crate::backend::{CrashReporting, Started};
 use crate::instance::{Claim, Listener};
@@ -74,7 +73,7 @@ fn run(
     crash_reporting: Option<CrashReporting>,
 ) {
     let app = gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(turnout_app::assets::Assets)
         .with_quit_mode(lifecycle::QUIT_MODE);
     app.on_reopen(window::main::show);
     app.run(move |cx| {
@@ -90,6 +89,7 @@ fn run(
         menu::init(cx);
         let tray_shown = start_tray(cx);
         backend::install_get_started(tray_shown, cx);
+        ui::workspace::init(window::main::show, cx);
         if let Some(listener) = listener {
             instance::serve(listener, cx);
         }

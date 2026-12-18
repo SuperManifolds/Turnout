@@ -1,15 +1,15 @@
-//! The first-run guide, shown in place of the sidebar until it is finished
-//! (ux-onboarding 4). Its progress is the `onboarding_v3` setting.
+//! The first-run guide, on its own page of the main window until it is
+//! finished (ux-onboarding 4). Its progress is the `onboarding_v3` setting.
 //!
 //! - [`seam`]: what the guide asks of the rest of Turnout
 //!   ([`GetStartedBackend`]), and a fake for tests and the example.
 //! - [`model`]: the steps, where the guide opens, and the live check under
 //!   step 3. Plain Rust.
 //! - [`copy`]: every word it shows.
-//! - [`GetStarted`]: the element the main window's sidebar shows while
-//!   [`is_active`], and [`cards`]: the existing-user banner and "Finish
-//!   setting up", which `ui::notices` shows above the sidebar's sections
-//!   otherwise.
+//! - [`GetStarted`]: the element the Get started page shows, [`has_tab`] and
+//!   [`progress_label`] for its tab, and [`cards`]: the existing-user banner
+//!   and "Finish setting up", which `ui::notices` shows on the Rail overlay
+//!   page.
 //!
 //! The guide drives the rail overlay through its shared state
 //! (`ui::rail::state`): presets, the two game-only settings, copying a link
@@ -44,7 +44,7 @@ pub use view::{
 
 use crate::ui::help::ShowAddInNimby;
 
-/// The key the sidebar keeps the guide's view under in each window.
+/// The key the page keeps the guide's view under in each window.
 const VIEW_KEY: &str = "get-started-view";
 
 gpui_kit::actions!(
@@ -96,12 +96,31 @@ pub fn state(cx: &App) -> Option<Entity<GetStartedState>> {
     cx.try_global::<Guide>().map(|guide| guide.state.clone())
 }
 
-/// Whether the sidebar shows the guide instead of its sections.
+/// Whether the guide is open on its page.
 pub fn is_active(cx: &App) -> bool {
     state(cx).is_some_and(|state| state.read(cx).is_open())
 }
 
-/// The guide, in place of the sidebar's sections. Each window keeps its own
+/// Whether the main window has a Get started tab: while the guide is open,
+/// and until it is finished.
+pub fn has_tab(cx: &App) -> bool {
+    state(cx).is_some_and(|state| {
+        let state = state.read(cx);
+        state.is_open() || !state.finished()
+    })
+}
+
+/// How far the guide got, such as "3/5", for its tab. `None` on the welcome
+/// and once finished.
+pub fn progress_label(cx: &App) -> Option<String> {
+    let state = state(cx)?;
+    let state = state.read(cx);
+    let step = state.step();
+    (!state.finished() && step != GetStartedStep::Welcome)
+        .then(|| format!("{}/{}", step.index(), GetStartedStep::numbered().count()))
+}
+
+/// The guide, as the Get started page shows it. Each window keeps its own
 /// [`GetStartedView`] over the shared [`GetStartedState`].
 #[derive(IntoElement)]
 pub struct GetStarted;
@@ -121,7 +140,7 @@ impl RenderOnce for GetStarted {
 }
 
 /// The existing-user banner or "Finish setting up", whichever shows, for the
-/// top of the sidebar's sections.
+/// top of the Rail overlay page.
 #[must_use]
 pub fn cards(cx: &App) -> Vec<AnyElement> {
     let Some(state) = state(cx) else {

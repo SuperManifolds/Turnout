@@ -5,11 +5,11 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle};
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, Hsla, Role, SharedString,
@@ -17,17 +17,30 @@ use gpui_kit::{
 };
 
 use super::add_dialog::AddMapDialog;
+use super::backend::LayerProblem;
 use super::backend::{
     Direction, HeldEntry, LayerInfo, SourceInfo, SourcesBackend, SourcesSnapshot,
 };
 use super::copy;
-use super::model::{self, HeldKind, ProblemAction, StatusDot};
+use super::model::{self, HeldKind, StatusDot};
+use crate::ui::alert::{self, Alert};
+use crate::ui::style::{self, ButtonRole, Tone};
 
-const SECTION_GAP: f32 = 12.;
-const CARD_PADDING: f32 = 10.;
-const ROW_GAP: f32 = 6.;
-const DOT_SIZE: f32 = 8.;
+mod inspector;
+
+pub use inspector::{
+    INSPECTOR_CLOSE_ID, INSPECTOR_DOWN_ID, INSPECTOR_FIX_ID, INSPECTOR_ID, INSPECTOR_NAME_ID,
+    INSPECTOR_OPACITY_ID, INSPECTOR_PROBLEM_ID, INSPECTOR_REMOVE_ID, INSPECTOR_UP_ID,
+    INSPECTOR_ZOOM_ID, Inspector,
+};
+
+const SECTION_GAP: f32 = style::SPACE_LG;
+const ROW_GAP: f32 = style::SPACE_SM;
 const DOT_BORDER: f32 = 1.5;
+/// Layer rows indent their problem line and details past the eye button.
+const LAYER_INDENT: f32 = 28.;
+/// The kind tag's column, wide enough for "Shapefile", so tags line up.
+const TAG_WIDTH: f32 = 64.;
 const DIALOG_WIDTH: f32 = 560.;
 const OPACITY_STEP: f32 = 0.05;
 /// The two ends of the opacity slider.
@@ -214,6 +227,12 @@ impl SourcesPanel {
         cx.notify();
     }
 
+    /// Closes the inspector.
+    fn deselect(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        cx.notify();
+    }
+
     /// Shows the percentage while dragging and saves it on release, so the
     /// store is written once per drag.
     fn on_opacity(&mut self, _: Entity<SliderState>, event: &SliderEvent, cx: &mut Context<Self>) {
@@ -283,11 +302,7 @@ impl Render for SourcesPanel {
                 cx,
             ))
             .when_some(self.error.clone(), |el, error| {
-                el.child(div().text_sm().child(labelled(
-                    "sources-error".into(),
-                    error,
-                    cx.theme().danger,
-                )))
+                el.child(Alert::error("sources-error", error))
             })
             .when(!held.is_empty(), |el| {
                 el.child(self.render_held(None, HeldKind::Source, &held, cx))
@@ -296,14 +311,13 @@ impl Render for SourcesPanel {
             .children(sources.iter().map(|s| self.render_source(s, now, cx)))
             .when(!sources.is_empty(), |el| {
                 el.child(
-                    Button::new("new-source")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Plus)
-                        .label(copy::NEW_SOURCE)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.new_source(false, window, cx);
-                        })),
+                    h_flex().child(
+                        style::button("new-source", ButtonRole::Ghost, copy::NEW_SOURCE, cx)
+                            .icon(IconName::Plus)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.new_source(false, window, cx);
+                            })),
+                    ),
                 )
             })
     }
@@ -319,11 +333,8 @@ impl SourcesPanel {
             )
             .content(
                 EmptyContent::new().child(
-                    Button::new("add-first-map")
-                        .primary()
-                        .small()
+                    style::button("add-first-map", ButtonRole::Primary, copy::ADD_MAP, cx)
                         .icon(IconName::Plus)
-                        .label(copy::ADD_MAP)
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.new_source(true, window, cx);
                         })),
@@ -340,45 +351,39 @@ impl SourcesPanel {
         let sid = source.id;
         let status = model::nimby_status(source.nimby, now);
         let any_visible = source.layers.iter().any(|l| l.visible);
-        div()
+        style::card(cx)
             .id(id("source", sid))
             .test_support()
-            .flex()
-            .flex_col()
             .gap(px(ROW_GAP))
-            .p(px(CARD_PADDING))
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
+                h_flex()
+                    .h(px(style::ROW_HEIGHT))
+                    .gap(px(style::SPACE_XS))
                     .child(
-                        div()
+                        style::label(source.name.clone())
                             .flex_1()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .child(source.name.clone()),
+                            .min_w_0()
+                            .truncate(),
                     )
                     .child(
-                        Button::new(id("source-visible", sid))
-                            .ghost()
-                            .xsmall()
-                            .icon(if any_visible {
+                        style::icon_button(
+                            id("source-visible", sid),
+                            if any_visible {
                                 IconName::Eye
                             } else {
                                 IconName::EyeOff
-                            })
-                            .tooltip(if any_visible {
+                            },
+                            if any_visible {
                                 copy::HIDE_ALL
                             } else {
                                 copy::SHOW_ALL
-                            })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            },
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _, cx| {
                                 this.change(cx, |b| b.set_source_visible(sid, !any_visible));
-                            })),
+                            },
+                        )),
                     )
                     .child(Self::move_button(
                         id("source-up", sid),
@@ -391,19 +396,9 @@ impl SourcesPanel {
                         Direction::Down,
                         cx,
                         move |b| b.move_source(sid, Direction::Down),
-                    ))
-                    .child(
-                        Button::new(id("delete-source", sid))
-                            .ghost()
-                            .xsmall()
-                            .label(copy::DELETE_SOURCE)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.confirm_delete(sid, window, cx);
-                            })),
-                    ),
+                    )),
             )
-            .child(Self::render_status(sid, &status, cx))
-            .child(self.render_link(source, cx))
+            .child(self.render_status(source, &status, cx))
             .when(!source.held_layers.is_empty(), |el| {
                 el.child(self.render_held(Some(sid), HeldKind::Layer, &source.held_layers, cx))
             })
@@ -412,14 +407,28 @@ impl SourcesPanel {
             })
             .children(source.layers.iter().map(|l| self.render_layer(sid, l, cx)))
             .child(
-                Button::new(id("add-map", sid))
-                    .ghost()
-                    .small()
-                    .icon(IconName::Plus)
-                    .label(copy::ADD_MAP)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.open_add_dialog(sid, window, cx);
-                    })),
+                h_flex()
+                    .justify_between()
+                    .child(
+                        style::button(id("add-map", sid), ButtonRole::Ghost, copy::ADD_MAP, cx)
+                            .icon(IconName::Plus)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.open_add_dialog(sid, window, cx);
+                            })),
+                    )
+                    .child(
+                        style::button(
+                            id("delete-source", sid),
+                            ButtonRole::Destructive,
+                            copy::DELETE_SOURCE,
+                            cx,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, window, cx| {
+                                this.confirm_delete(sid, window, cx);
+                            },
+                        )),
+                    ),
             )
     }
 
@@ -433,71 +442,61 @@ impl SourcesPanel {
             Direction::Up => (IconName::ArrowUp, copy::MOVE_UP),
             Direction::Down => (IconName::ArrowDown, copy::MOVE_DOWN),
         };
-        Button::new(element_id)
-            .ghost()
-            .xsmall()
-            .icon(icon)
-            .tooltip(tooltip)
+        style::icon_button(element_id, icon, tooltip)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.change(cx, &change)))
     }
 
+    /// What NIMBY Rails did with the source's link, and the button that
+    /// copies it. The link itself shows only in the button's tooltip: it's for
+    /// pasting into NIMBY Rails, not for reading.
     fn render_status(
-        sid: u32,
+        &self,
+        source: &SourceInfo,
         status: &model::NimbyStatus,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        div()
-            .id(id("source-status", sid))
-            .flex()
-            .items_center()
-            .gap_2()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child(status_dot(status.dot, cx))
-            .child(labelled(
-                id("source-status-text", sid),
-                status.text.clone(),
-                cx.theme().muted_foreground,
-            ))
-    }
-
-    fn render_link(&self, source: &SourceInfo, cx: &Context<Self>) -> impl IntoElement {
         let sid = source.id;
-        let label = if self.copied == Some(sid) {
-            copy::COPIED
-        } else {
-            copy::COPY_LINK
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
+        let copied = self.copied == Some(sid);
+        h_flex()
+            .id(id("source-status", sid))
+            .gap(px(style::SPACE_MD))
+            .child(status_dot(status.dot, cx))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(copy::LINK_PREFIX)
-                    .child(
-                        Button::new(id("copy-link", sid))
-                            .outline()
-                            .xsmall()
-                            .icon(IconName::Copy)
-                            .label(label)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.copy_link(sid, cx);
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .id(id("source-link", sid))
+                    .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .child(source.tilejson_url.clone()),
+                    .text_size(px(style::TEXT_SECONDARY))
+                    .child(labelled(
+                        id("source-status-text", sid),
+                        status.text.clone(),
+                        cx.theme().muted_foreground,
+                    )),
+            )
+            .child(
+                style::button(
+                    id("copy-link", sid),
+                    ButtonRole::Secondary,
+                    if copied {
+                        copy::COPIED
+                    } else {
+                        copy::COPY_LINK
+                    },
+                    cx,
+                )
+                .icon(if copied {
+                    IconName::Check
+                } else {
+                    IconName::Copy
+                })
+                .tooltip(SharedString::from(format!(
+                    "{} {}",
+                    copy::LINK_PREFIX,
+                    source.tilejson_url
+                )))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.copy_link(sid, cx);
+                })),
             )
     }
 
@@ -505,180 +504,78 @@ impl SourcesPanel {
         let lid = layer.id;
         let visible = layer.visible;
         let selected = self.selected == Some((sid, lid));
+        let tone = layer.problem.as_ref().map(problem_tone);
+        let row = h_flex()
+            .h(px(style::ROW_HEIGHT))
+            .gap(px(style::SPACE_XS))
+            .rounded(px(style::RADIUS_CONTROL))
+            .when(selected, |el| el.bg(style::selected_fill(cx)))
+            .child(
+                style::icon_button(
+                    layer_id("layer-visible", sid, lid),
+                    if visible {
+                        IconName::Eye
+                    } else {
+                        IconName::EyeOff
+                    },
+                    if visible {
+                        copy::HIDE_LAYER
+                    } else {
+                        copy::SHOW_LAYER
+                    },
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.change(cx, |b| b.set_layer_visible(sid, lid, !visible));
+                })),
+            )
+            .child(
+                div()
+                    .id(layer_id("layer-name", sid, lid))
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(style::TEXT_BODY))
+                    .cursor_pointer()
+                    .when(selected, |el| el.font_weight(gpui_kit::FontWeight::MEDIUM))
+                    .when(!visible, |el| el.text_color(cx.theme().muted_foreground))
+                    .child(layer.name.clone())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.select_layer(sid, lid, window, cx);
+                    })),
+            )
+            .children(tone.map(|tone| style::tone_icon(tone, style::ICON_SMALL, cx)))
+            .child(
+                div().w(px(TAG_WIDTH)).flex().justify_end().child(
+                    Tag::secondary()
+                        .small()
+                        .child(model::kind_label(layer.kind)),
+                ),
+            );
         div()
             .id(layer_id("layer", sid, lid))
             .flex()
             .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new(layer_id("layer-visible", sid, lid))
-                            .ghost()
-                            .xsmall()
-                            .icon(if visible {
-                                IconName::Eye
-                            } else {
-                                IconName::EyeOff
-                            })
-                            .tooltip(if visible {
-                                copy::HIDE_LAYER
-                            } else {
-                                copy::SHOW_LAYER
-                            })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.change(cx, |b| b.set_layer_visible(sid, lid, !visible));
-                            })),
+            .gap(px(style::SPACE_XS))
+            .child(row)
+            .when_some(layer.problem.as_ref().zip(tone), |el, (problem, tone)| {
+                let note = model::problem_note(problem, layer.kind);
+                el.child(
+                    alert::inline(
+                        layer_id("layer-problem-text", sid, lid),
+                        tone,
+                        note.text,
+                        cx,
                     )
-                    .child(
-                        div()
-                            .id(layer_id("layer-name", sid, lid))
-                            .test_support()
-                            .flex_1()
-                            .text_sm()
-                            .cursor_pointer()
-                            .when(selected, |el| el.font_weight(gpui_kit::FontWeight::MEDIUM))
-                            .when(!visible, |el| el.text_color(cx.theme().muted_foreground))
-                            .child(layer.name.clone())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.select_layer(sid, lid, window, cx);
-                            })),
-                    )
-                    .child(
-                        Tag::secondary()
-                            .small()
-                            .child(model::kind_label(layer.kind)),
-                    )
-                    .when(layer.problem.is_some(), |el| {
-                        el.child(status_dot(StatusDot::Amber, cx))
-                    }),
-            )
-            .when_some(layer.problem.clone(), |el, problem| {
-                el.child(Self::render_problem(sid, layer, &problem, cx))
-            })
-            .when(selected, |el| {
-                el.child(self.render_layer_details(sid, layer, cx))
-            })
-    }
-
-    fn render_problem(
-        sid: u32,
-        layer: &LayerInfo,
-        problem: &super::backend::LayerProblem,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let lid = layer.id;
-        let bbox = layer.bbox;
-        let note = model::problem_note(problem, layer.kind);
-        let action = note.action.map(|action| {
-            let (label, element) = match action {
-                ProblemAction::Remove => (copy::REMOVE_LAYER, "problem-remove"),
-                ProblemAction::ZoomTo => (copy::ZOOM_TO, "problem-zoom"),
-                ProblemAction::OpenSettings => (copy::OPEN_SETTINGS, "problem-settings"),
-            };
-            Button::new(layer_id(element, sid, lid))
-                .outline()
-                .xsmall()
-                .label(label)
-                .on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| match action {
-                        ProblemAction::Remove => this.change(cx, |b| b.remove_layer(sid, lid)),
-                        ProblemAction::ZoomTo => cx.emit(SourcesEvent::ZoomTo(bbox)),
-                        ProblemAction::OpenSettings => cx.emit(SourcesEvent::OpenSettings),
-                    }),
+                    .pl(px(LAYER_INDENT))
+                    .cursor_pointer()
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            this.select_layer(sid, lid, window, cx);
+                        },
+                    )),
                 )
-        });
-        div()
-            .id(layer_id("layer-problem", sid, lid))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .pl(px(CARD_PADDING * 2.))
-            .text_xs()
-            .child(labelled(
-                layer_id("layer-problem-text", sid, lid),
-                note.text,
-                cx.theme().warning,
-            ))
-            .child(labelled(
-                layer_id("layer-problem-step", sid, lid),
-                note.next_step.to_owned(),
-                cx.theme().muted_foreground,
-            ))
-            .when_some(action, |el, action| el.child(div().child(action)))
-    }
-
-    fn render_layer_details(
-        &self,
-        sid: u32,
-        layer: &LayerInfo,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let lid = layer.id;
-        let bbox = layer.bbox;
-        let shown = self.dragged_opacity.unwrap_or(layer.opacity);
-        div()
-            .id(layer_id("layer-details", sid, lid))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .pl(px(CARD_PADDING * 2.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .child(copy::OPACITY)
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Slider::new(&self.opacity).accessibility_label(copy::OPACITY)),
-                    )
-                    .child(
-                        div()
-                            .id(layer_id("layer-opacity", sid, lid))
-                            .child(model::percent(shown)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(Self::move_button(
-                        layer_id("layer-up", sid, lid),
-                        Direction::Up,
-                        cx,
-                        move |b| b.move_layer(sid, lid, Direction::Up),
-                    ))
-                    .child(Self::move_button(
-                        layer_id("layer-down", sid, lid),
-                        Direction::Down,
-                        cx,
-                        move |b| b.move_layer(sid, lid, Direction::Down),
-                    ))
-                    .child(
-                        Button::new(layer_id("layer-zoom", sid, lid))
-                            .ghost()
-                            .xsmall()
-                            .label(copy::ZOOM_TO)
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                cx.emit(SourcesEvent::ZoomTo(bbox));
-                            })),
-                    )
-                    .child(
-                        Button::new(layer_id("layer-remove", sid, lid))
-                            .ghost()
-                            .xsmall()
-                            .label(copy::REMOVE_LAYER)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.change(cx, |b| b.remove_layer(sid, lid));
-                            })),
-                    ),
-            )
+            })
     }
 
     /// The note about stored entries the backend kept but couldn't load.
@@ -695,55 +592,63 @@ impl SourcesPanel {
             |sid| id("held-layers", sid),
         );
         let open = self.open_details.contains(&key);
-        div()
-            .id(element.clone())
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p(px(CARD_PADDING / 2.))
-            .rounded(cx.theme().radius)
-            .border_1()
-            .border_color(cx.theme().warning)
-            .text_xs()
-            .child(labelled(
-                format!("{element}-message").into(),
-                model::held_message(kind, held.len()),
-                cx.theme().foreground,
-            ))
-            .when(open, |el| {
-                el.children(held.iter().map(|h| {
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(h.summary.clone())
-                }))
-            })
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        Button::new(SharedString::from(format!("{element}-details")))
-                            .ghost()
-                            .xsmall()
-                            .label(if open {
-                                copy::HIDE_DETAILS
-                            } else {
-                                copy::DETAILS
-                            })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.toggle_details(key, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("{element}-report")))
-                            .ghost()
-                            .xsmall()
-                            .label(copy::REPORT_PROBLEM)
-                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                cx.emit(SourcesEvent::ReportProblem);
-                            })),
-                    ),
+        let message = model::held_message(kind, held.len());
+        let notes: Vec<SharedString> = if open {
+            held.iter()
+                .map(|h| SharedString::from(h.summary.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        notes
+            .into_iter()
+            .fold(
+                Alert::warning(
+                    SharedString::from(format!("{element}-message")),
+                    message.clone(),
+                )
+                .accessible_label(message),
+                Alert::note,
             )
+            .action(
+                style::button(
+                    SharedString::from(format!("{element}-details")),
+                    ButtonRole::Ghost,
+                    if open {
+                        copy::HIDE_DETAILS
+                    } else {
+                        copy::DETAILS
+                    },
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toggle_details(key, cx);
+                })),
+            )
+            .action(
+                style::button(
+                    SharedString::from(format!("{element}-report")),
+                    ButtonRole::Ghost,
+                    copy::REPORT_PROBLEM,
+                    cx,
+                )
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                    cx.emit(SourcesEvent::ReportProblem);
+                })),
+            )
+    }
+}
+
+/// How serious a layer problem is: errors keep the map from drawing until
+/// the user acts, warnings may clear up on their own.
+fn problem_tone(problem: &LayerProblem) -> Tone {
+    match problem {
+        LayerProblem::Network { .. } | LayerProblem::Throttled => Tone::Warning,
+        LayerProblem::Forbidden
+        | LayerProblem::ServerMessage(_)
+        | LayerProblem::NoTilesHere
+        | LayerProblem::FileMissing(_)
+        | LayerProblem::FileUnreadable(_) => Tone::Error,
     }
 }
 
@@ -764,18 +669,10 @@ fn render_empty_source(cx: &App) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
-        .gap_1()
-        .text_xs()
-        .child(
-            div()
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .child(copy::EMPTY_SOURCE_TITLE),
-        )
-        .child(
-            div()
-                .text_color(cx.theme().muted_foreground)
-                .child(copy::EMPTY_SOURCE_DESCRIPTION),
-        )
+        .gap(px(style::SPACE_XS))
+        .py(px(style::SPACE_SM))
+        .child(style::label(copy::EMPTY_SOURCE_TITLE))
+        .child(style::secondary(copy::EMPTY_SOURCE_DESCRIPTION, cx))
 }
 
 /// A small round status dot: filled, half, hollow, or a warning colour.
@@ -792,7 +689,7 @@ fn status_dot(dot: StatusDot, cx: &App) -> impl IntoElement {
         StatusDot::Amber => (Some(theme.warning), theme.warning),
     };
     div()
-        .size(px(DOT_SIZE))
+        .size(px(style::STATUS_DOT))
         .flex_none()
         .rounded_full()
         .border(px(DOT_BORDER))

@@ -129,7 +129,7 @@ fn settings_round_trip_through_every_control(cx: &mut TestAppContext) {
     fixture.click(("map-theme", 2_usize), cx);
     assert_eq!(fixture.last_save(), original);
 
-    fixture.show(SettingsCategory::AppleMaps, cx);
+    fixture.show(SettingsCategory::MapData, cx);
     fixture.click("apple-auto-refresh", cx);
     assert!(fixture.last_save().apple.auto_refresh);
     assert!(
@@ -152,7 +152,7 @@ fn settings_round_trip_through_every_control(cx: &mut TestAppContext) {
 fn a_typed_setting_is_saved_after_a_pause(cx: &mut TestAppContext) {
     let original = sample_settings();
     let fixture = open(cx, original.clone());
-    fixture.show(SettingsCategory::AppleMaps, cx);
+    fixture.show(SettingsCategory::MapData, cx);
     fixture.retype("apple-map-version", "10600", cx);
     cx.run_until_parked();
     assert!(
@@ -173,7 +173,7 @@ fn a_typed_setting_is_saved_after_a_pause(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_server_address_is_checked_after_typing(cx: &mut TestAppContext) {
     let fixture = open(cx, sample_settings());
-    fixture.show(SettingsCategory::RailOverlayServer, cx);
+    fixture.show(SettingsCategory::MapData, cx);
     assert!(
         fixture.has("orm-base-works", cx),
         "the saved server is checked on open"
@@ -228,7 +228,7 @@ fn a_new_graphics_card_asks_for_a_restart(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn fetching_an_apple_key_shows_the_new_values(cx: &mut TestAppContext) {
     let fixture = open(cx, sample_settings());
-    fixture.show(SettingsCategory::AppleMaps, cx);
+    fixture.show(SettingsCategory::MapData, cx);
     fixture.click("apple-refresh-now", cx);
     assert!(fixture.has("apple-refreshed", cx));
     let shown = cx
@@ -262,17 +262,16 @@ fn the_launch_options_copy_exactly(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn help_switches_to_start_with_nimby_in_place(cx: &mut TestAppContext) {
+fn map_data_holds_the_server_and_apple_maps_groups(cx: &mut TestAppContext) {
     let fixture = open(cx, sample_settings());
-    fixture.show(SettingsCategory::Help, cx);
-    fixture.click("help-start-with-nimby", cx);
-    assert_eq!(
-        fixture.pages.read_with(cx, |pages, _| pages.category()),
-        SettingsCategory::StartWithNimby
-    );
+    fixture.show(SettingsCategory::MapData, cx);
+    assert!(fixture.has(super::pages::SERVER_ID, cx));
+    assert!(fixture.has(super::pages::APPLE_ID, cx));
+    assert!(fixture.has("orm-base-url", cx));
+    assert!(fixture.has("apple-auto-refresh", cx));
 }
 
-/// Stands in for the updater's section of the Updates page.
+/// Stands in for the updater's section of the General page's Updates group.
 struct UpdatesProbe;
 
 impl Render for UpdatesProbe {
@@ -282,9 +281,10 @@ impl Render for UpdatesProbe {
 }
 
 #[gpui_kit::test]
-fn the_updates_page_shows_the_updaters_section(cx: &mut TestAppContext) {
+fn the_general_page_shows_the_updaters_section(cx: &mut TestAppContext) {
     let fixture = open(cx, sample_settings());
-    fixture.show(SettingsCategory::Updates, cx);
+    fixture.show(SettingsCategory::General, cx);
+    assert!(fixture.has(super::pages::UPDATES_ID, cx));
     assert!(!fixture.has("updates-probe", cx));
     let probe = cx.new(|_| UpdatesProbe);
     fixture

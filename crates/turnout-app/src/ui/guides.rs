@@ -219,14 +219,23 @@ mod tests {
 
     use super::*;
     use crate::ui::get_started::ShowGetStarted;
-    use crate::ui::help::HelpPage;
+    use crate::ui::help::{self, HelpItem};
 
     struct Page;
 
     impl Render for Page {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().child(HelpPage::new())
+            div().size_full()
         }
+    }
+
+    fn pick(window: WindowHandle<Root>, item: HelpItem, cx: &mut TestAppContext) {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            help::run(item, window, cx);
+        })
+        .expect("the window is open");
+        cx.run_until_parked();
     }
 
     fn open(cx: &mut TestAppContext) -> WindowHandle<Root> {
@@ -271,7 +280,7 @@ mod tests {
     #[gpui_kit::test]
     fn troubleshooting_covers_transport_errors_and_other_computers(cx: &mut TestAppContext) {
         let window = open(cx);
-        click(window, "help-troubleshooting", cx);
+        pick(window, HelpItem::Guide(Guide::Troubleshooting), cx);
         let sections = section_labels(window, cx);
         assert_eq!(sections.len(), TROUBLESHOOTING.len());
         assert!(sections[0].starts_with("NIMBY Rails shows TransportError."));
@@ -285,7 +294,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_levels_guide_names_the_mod_and_the_data_format(cx: &mut TestAppContext) {
         let window = open(cx);
-        click(window, "help-levels", cx);
+        pick(window, HelpItem::Guide(Guide::Levels), cx);
         let text = section_labels(window, cx).join(" ");
         assert!(text.contains("ORM Vertical Layers"));
         assert!(text.contains("https://orm.sorlie.io/levels.json"));
@@ -296,7 +305,7 @@ mod tests {
     fn help_reopens_get_started(cx: &mut TestAppContext) {
         let window = open(cx);
         let reopened = counter::<ShowGetStarted>(cx);
-        click(window, "help-get-started", cx);
+        pick(window, HelpItem::GetStarted, cx);
         assert_eq!(reopened.get(), 1);
     }
 }

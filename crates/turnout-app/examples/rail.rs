@@ -16,11 +16,12 @@ use gpui_kit::{
 };
 use turnout_app::ui::rail::seam::fake::FakeRailBackend;
 use turnout_app::ui::rail::{self, OrmActivity, OrmLink, RailSection};
+use turnout_app::ui::style;
 
 const WINDOW_WIDTH: f32 = 1100.0;
 const SIDEBAR_WIDTH: f32 = 320.0;
 const WINDOW_HEIGHT: f32 = 900.0;
-const SIDEBAR_PADDING: f32 = 16.0;
+const SIDEBAR_PADDING: f32 = style::SPACE_XL;
 const SPEED_QUERY: &str = "tracks=speed&nimbyScale=140&signals=speed&speedUnit=kmh";
 const SIGNALS_QUERY: &str = "tracks=train_protection&boxes=plain&pois=train_protection&signals=main%2Cdistant%2Ctrain_protection%2Cstation%2Cradio%2Cshunting%2Cother&theme=dark";
 
@@ -46,7 +47,8 @@ impl Render for Layout {
         h_flex()
             .size_full()
             .font_family(theme.font_family.clone())
-            .bg(theme.muted)
+            .text_size(px(style::TEXT_BODY))
+            .bg(theme.background)
             .child(sidebar)
     }
 }
@@ -57,6 +59,7 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
+            turnout_app::theme::init(cx);
             rail::init(fake_backend(), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

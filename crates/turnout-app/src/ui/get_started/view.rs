@@ -22,6 +22,7 @@ use serde_json::Value;
 use super::copy;
 use super::model::{self, GetStartedStep, LinkCheck};
 use super::state::GetStartedState;
+use crate::ui::alert::Alert;
 use crate::ui::help::ReportProblem;
 use crate::ui::rail::model::{
     COLOURS_ROW, NIMBY_SCALE_KEY, NIMBY_SCALE_MAX, NIMBY_SCALE_MIN, NIMBY_SCALE_STEP, PRESET_CARDS,
@@ -29,6 +30,7 @@ use crate::ui::rail::model::{
 use crate::ui::rail::{RailState, indexed_id, model as rail_model};
 use crate::ui::settings::launch::LaunchOptionsCard;
 use crate::ui::settings::model::LaunchOs;
+use crate::ui::style;
 
 /// Element ids, used by the tests and the driver.
 pub const GUIDE_ID: &str = "get-started";
@@ -72,13 +74,13 @@ pub const FINISH_CARD_ID: &str = "get-started-finish-card";
 pub const CONTINUE_ID: &str = "get-started-continue";
 pub const CARD_DISMISS_ID: &str = "get-started-card-dismiss";
 
-const GUIDE_GAP: f32 = 16.0;
-const STEP_GAP: f32 = 10.0;
-const ROW_GAP: f32 = 6.0;
+const GUIDE_GAP: f32 = style::SPACE_XL;
+const STEP_GAP: f32 = style::SPACE_LG;
+const ROW_GAP: f32 = style::SPACE_SM;
 const BODY_INDENT: f32 = 28.0;
 const MARKER_SIZE: f32 = 20.0;
-const CARD_PADDING: f32 = 10.0;
-const SLIDER_INSET: f32 = 6.0;
+const CARD_PADDING: f32 = style::SPACE_LG;
+const SLIDER_INSET: f32 = style::SPACE_SM;
 const NUMBER_WIDTH: f32 = 16.0;
 const BULLET: &str = "•";
 /// Step 3's numbered lines start after the introduction (line 0).
@@ -437,7 +439,7 @@ impl GetStartedView {
                 .small(),
         )
         .children(
-            unavailable.map(|reason| problem(UNAVAILABLE_ID, copy::UNAVAILABLE_TITLE, &reason, cx)),
+            unavailable.map(|reason| problem(UNAVAILABLE_ID, copy::UNAVAILABLE_TITLE, &reason)),
         )
         .child(h_flex().child(copy_button))
         .children(copied.then(|| {
@@ -454,7 +456,7 @@ impl GetStartedView {
                 )
                 .child(div().text_xs().child(copy::COPIED_NOTE))
         }))
-        .children(error.map(|error| problem(ERROR_ID, copy::SAVE_FAILED, &error, cx)))
+        .children(error.map(|error| problem(ERROR_ID, copy::SAVE_FAILED, &error)))
         .child(self.next_button(copy::NEXT_LABEL))
     }
 
@@ -585,7 +587,7 @@ impl GetStartedView {
                         crash.update(cx, |state, cx| state.set_crash_reporting(checked, cx));
                     }),
             )
-            .children(error.map(|error| problem(ERROR_ID, copy::SAVE_FAILED, &error, cx)))
+            .children(error.map(|error| problem(ERROR_ID, copy::SAVE_FAILED, &error)))
             .child(
                 h_flex().child(
                     Button::new(FINISH_ID)
@@ -908,12 +910,8 @@ fn live_check(check: LinkCheck, unavailable: Option<String>, cx: &App) -> Div {
         ),
         LinkCheck::Waiting => None,
     };
-    v_flex()
-        .p(px(CARD_PADDING))
+    style::card(cx)
         .gap(px(ROW_GAP))
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(theme.border)
         .child(status)
         .children(detail)
 }
@@ -947,40 +945,15 @@ fn label(text: &'static str) -> Div {
 }
 
 fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
-    div()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(text.into())
+    style::secondary(text, cx)
 }
 
 fn card(id: &'static str, cx: &App) -> Stateful<Div> {
-    let theme = cx.theme();
-    v_flex()
-        .id(id)
-        .p(px(CARD_PADDING))
-        .gap(px(ROW_GAP))
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(theme.border)
-        .bg(theme.background)
+    style::card(cx).id(id)
 }
 
-fn problem(id: &'static str, title: &str, body: &str, cx: &App) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    v_flex()
-        .id(id)
-        .test_support()
-        .aria_label(format!("{title}: {body}"))
-        .p(px(CARD_PADDING))
-        .gap(px(ROW_GAP))
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(theme.danger)
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title.to_owned()),
-        )
-        .child(muted(body.to_owned(), cx))
+fn problem(id: &'static str, title: &str, body: &str) -> impl IntoElement + use<> {
+    Alert::error(id, title.to_owned())
+        .body(body.to_owned())
+        .accessible_label(format!("{title}: {body}"))
 }

@@ -69,10 +69,17 @@ impl GetStartedState {
         state
     }
 
-    /// Whether the guide shows in place of the sidebar.
+    /// Whether the guide is open: on its page in the main window.
     #[must_use]
     pub fn is_open(&self) -> bool {
         self.shown == Shown::Guide
+    }
+
+    /// Whether the guide was finished, or its "Finish setting up" card
+    /// dismissed for good.
+    #[must_use]
+    pub fn finished(&self) -> bool {
+        self.progress.done
     }
 
     /// The step showing.

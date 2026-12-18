@@ -180,6 +180,7 @@ impl ReportProblem {
                 h_flex().justify_end().child(
                     Button::new("report-close")
                         .label(CLOSE)
+                        .outline()
                         .on_click(|_, window, _| window.remove_window()),
                 ),
             )

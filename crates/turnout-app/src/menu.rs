@@ -6,18 +6,19 @@ use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::{App, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, Window, actions};
 
 use crate::ui::get_started::ShowGetStarted;
-use crate::ui::help::{self, ShowStartWithNimby};
+use crate::ui::get_started::copy::ISSUES_URL;
+use crate::ui::help::{self, ShowAbout, ShowAddInNimby, ShowStartWithNimby, WIKI_URL};
 use crate::ui::notices::{ChooseGraphicsCard, OpenRailOverlayServer};
 use crate::ui::settings::{RestartTurnout, SettingsCategory};
+use crate::ui::workspace::{ShowMapSources, ShowRailOverlay, TogglePanel};
 use crate::{backend, lifecycle, updater, window};
 
 actions!(
     turnout,
     [
-        About,
         CheckForUpdates,
         OpenSettings,
-        OpenHelp,
+        OpenWiki,
         ReportProblem,
         Quit,
         Hide,
@@ -44,6 +45,9 @@ pub fn init(cx: &mut App) {
 fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-1", ShowRailOverlay, None),
+        KeyBinding::new("cmd-2", ShowMapSources, None),
+        KeyBinding::new("cmd-3", ShowGetStarted, None),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-m", Minimize, None),
@@ -56,6 +60,9 @@ fn key_bindings() -> Vec<KeyBinding> {
 fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-1", ShowRailOverlay, None),
+        KeyBinding::new("ctrl-2", ShowMapSources, None),
+        KeyBinding::new("ctrl-3", ShowGetStarted, None),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("ctrl-w", CloseWindow, None),
         KeyBinding::new("ctrl-m", Minimize, None),
@@ -65,16 +72,15 @@ fn key_bindings() -> Vec<KeyBinding> {
 fn register_actions(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| lifecycle::request_quit(cx));
     cx.on_action(|_: &OpenSettings, cx| window::settings::show(SettingsCategory::General, cx));
-    // About is the last section of the Help page.
-    cx.on_action(|_: &About, cx| window::settings::show(SettingsCategory::Help, cx));
-    cx.on_action(|_: &OpenHelp, cx| window::settings::show(SettingsCategory::Help, cx));
+    cx.on_action(|_: &ShowAbout, cx| window::about::show(cx));
+    cx.on_action(|_: &OpenWiki, cx| cx.open_url(WIKI_URL));
     cx.on_action(|_: &ShowStartWithNimby, cx| {
         window::settings::show(SettingsCategory::StartWithNimby, cx);
     });
     cx.on_action(|_: &ReportProblem, cx| report_problem(cx));
-    // The Updates page shows the check's progress and result.
+    // The General page's Updates group shows the check's progress and result.
     cx.on_action(|_: &CheckForUpdates, cx| {
-        window::settings::show(SettingsCategory::Updates, cx);
+        window::settings::show(SettingsCategory::General, cx);
         cx.dispatch_action(&updater::CheckForUpdates);
     });
     cx.on_action(|_: &RestartTurnout, cx| restart(cx));
@@ -82,7 +88,7 @@ fn register_actions(cx: &mut App) {
         window::settings::show(SettingsCategory::GraphicsCard, cx);
     });
     cx.on_action(|_: &OpenRailOverlayServer, cx| {
-        window::settings::show(SettingsCategory::RailOverlayServer, cx);
+        window::settings::show(SettingsCategory::MapData, cx);
     });
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
@@ -91,13 +97,13 @@ fn register_actions(cx: &mut App) {
     cx.on_action(|_: &CloseWindow, cx| with_active_window(cx, Window::remove_window));
 }
 
-/// Opens the problem report form, or the Help page when the tile servers
-/// aren't running (the form is registered with them).
+/// Opens the problem report form, or Turnout's issue tracker when the tile
+/// servers aren't running (the form is registered with them).
 fn report_problem(cx: &mut App) {
     if backend::settings_backend(cx).is_some() {
         cx.dispatch_action(&help::ReportProblem);
     } else {
-        window::settings::show(SettingsCategory::Help, cx);
+        cx.open_url(ISSUES_URL);
     }
 }
 
@@ -130,13 +136,22 @@ pub fn app_menus() -> Vec<Menu> {
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
         ]),
+        Menu::new("View").items([
+            MenuItem::action("Rail Overlay", ShowRailOverlay),
+            MenuItem::action("Map Sources", ShowMapSources),
+            MenuItem::action("Get Started", ShowGetStarted),
+            MenuItem::separator(),
+            MenuItem::action("Hide or Show the Panel", TogglePanel),
+        ]),
         Menu::new("Window").items([
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Close Window", CloseWindow),
         ]),
         Menu::new("Help").items([
             MenuItem::action("Get Started", ShowGetStarted),
-            MenuItem::action("Turnout Help", OpenHelp),
+            MenuItem::action("How to Add Turnout to NIMBY Rails", ShowAddInNimby),
+            MenuItem::action("Turnout Wiki", OpenWiki),
+            MenuItem::separator(),
             MenuItem::action("Report a Problem...", ReportProblem),
         ]),
     ]
@@ -144,7 +159,7 @@ pub fn app_menus() -> Vec<Menu> {
 
 fn app_menu_items() -> Vec<MenuItem> {
     let mut items = vec![
-        MenuItem::action("About Turnout", About),
+        MenuItem::action("About Turnout", ShowAbout),
         MenuItem::action("Check for Updates...", CheckForUpdates),
         MenuItem::separator(),
         MenuItem::action("Settings...", OpenSettings),

@@ -200,6 +200,26 @@ pub fn held_message(kind: HeldKind, count: usize) -> String {
     }
 }
 
+/// How many things on the Map sources page need the user: maps that can't
+/// draw, and saved maps or sources Turnout couldn't load. The page's tab shows
+/// the count.
+#[must_use]
+pub fn problem_count(snapshot: &SourcesSnapshot) -> usize {
+    let per_source: usize = snapshot
+        .sources
+        .iter()
+        .map(|source| {
+            source.held_layers.len()
+                + source
+                    .layers
+                    .iter()
+                    .filter(|layer| layer.problem.is_some())
+                    .count()
+        })
+        .sum();
+    per_source + snapshot.held_sources.len()
+}
+
 /// "Map source N" with the smallest N no source uses.
 #[must_use]
 pub fn next_source_name(snapshot: &SourcesSnapshot) -> String {
@@ -437,7 +457,19 @@ fn file_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::sources::backend::SourceInfo;
+    use crate::ui::sources::backend::{HeldEntry, LayerInfo, SourceInfo};
+
+    fn layer(id: u32, problem: Option<LayerProblem>) -> LayerInfo {
+        LayerInfo {
+            id,
+            name: format!("Map {id}"),
+            kind: LayerKind::GeoJson,
+            visible: true,
+            opacity: 1.0,
+            bbox: [10.6, 59.8, 10.9, 60.0],
+            problem,
+        }
+    }
 
     fn source(name: &str) -> SourceInfo {
         SourceInfo {
@@ -589,6 +621,32 @@ mod tests {
         };
         assert!(AddChoice::AppleSatellite.enabled(both));
         assert!(ADD_CHOICES.iter().all(|c| !c.title().is_empty()));
+    }
+
+    #[test]
+    fn problem_count_adds_broken_maps_and_held_entries() {
+        let held = || HeldEntry {
+            summary: "unreadable entry".to_owned(),
+        };
+        let mut tracing = source("Tracing");
+        tracing.layers = vec![
+            layer(1, None),
+            layer(
+                2,
+                Some(LayerProblem::FileMissing(PathBuf::from(
+                    "/maps/plan.geojson",
+                ))),
+            ),
+            layer(3, Some(LayerProblem::Forbidden)),
+        ];
+        tracing.held_layers = vec![held()];
+        let snapshot = SourcesSnapshot {
+            sources: vec![source("Norgeskart"), tracing],
+            held_sources: vec![held()],
+            ..SourcesSnapshot::default()
+        };
+        assert_eq!(problem_count(&snapshot), 4);
+        assert_eq!(problem_count(&SourcesSnapshot::default()), 0);
     }
 
     #[test]

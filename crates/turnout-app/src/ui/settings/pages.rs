@@ -1,21 +1,20 @@
 //! How each settings page draws. State and saving live in `view.rs`.
 
-use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable, IconName, h_flex, v_flex};
+use gpui_kit::component::{Disableable, IconName, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, ElementId, InteractiveElement, IntoElement, ParentElement, Render,
-    Styled, Window, div, px,
+    AnyElement, AnyView, App, Context, ElementId, InteractiveElement, IntoElement, ParentElement,
+    Render, Styled, Window, div, px,
 };
 
 use super::layout;
 use super::model::{MapTheme, ServerCheck, automatic_gpu_label, missing_gpu};
 use super::view::{AppleRefresh, SaveState, SettingsPages};
 use super::{RestartTurnout, SettingsCategory};
-use crate::ui::help::HelpPage;
+use crate::ui::alert::Alert;
+use crate::ui::style::{self, ButtonRole};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -55,7 +54,24 @@ const CRASH_DESCRIPTION: &str = "Send crash reports to the Turnout developer. Th
 
 const VERSION_TITLE: &str = "Version";
 
-const ROWS_GAP: f32 = 0.0;
+const GROUPS_GAP: f32 = 20.0;
+
+const APPEARANCE_GROUP: &str = "Appearance";
+const UPDATES_GROUP: &str = "Updates";
+const LAUNCH_GROUP: &str = "Steam launch options";
+const SERVER_GROUP: &str = "Rail overlay server";
+const APPLE_GROUP: &str = "Apple Maps";
+const GPU_GROUP: &str = "Rail overlay drawing";
+const PRIVACY_GROUP: &str = "Crash reports";
+
+/// Element ids of the groups, used by the tests and the driver.
+pub const APPEARANCE_ID: &str = "settings-group-appearance";
+pub const UPDATES_ID: &str = "settings-group-updates";
+pub const LAUNCH_ID: &str = "settings-group-launch";
+pub const SERVER_ID: &str = "settings-group-server";
+pub const APPLE_ID: &str = "settings-group-apple";
+pub const GPU_ID: &str = "settings-group-gpu";
+pub const PRIVACY_ID: &str = "settings-group-privacy";
 const INPUT_WIDTH: f32 = 420.0;
 
 impl Render for SettingsPages {
@@ -63,25 +79,46 @@ impl Render for SettingsPages {
         let category = self.category;
         let status = self.render_save_state(cx);
         let page = layout::page(category.title(), category.description(), status, cx);
-        let body = match category {
-            SettingsCategory::General => self.render_general(cx),
-            SettingsCategory::StartWithNimby => self.launch.clone().into_any_element(),
-            SettingsCategory::RailOverlayServer => self.render_server(cx),
-            SettingsCategory::GraphicsCard => self.render_gpu(cx),
-            SettingsCategory::AppleMaps => self.render_apple(cx),
-            SettingsCategory::Privacy => self.render_privacy(cx),
-            SettingsCategory::Updates => self.render_updates(cx),
-            SettingsCategory::Help => HelpPage::new()
-                .on_start_with_nimby(cx.listener(|this, _, _, cx| {
-                    this.set_category(SettingsCategory::StartWithNimby, cx);
-                }))
-                .into_any_element(),
+        let groups = match category {
+            SettingsCategory::General => vec![
+                layout::group(
+                    APPEARANCE_ID,
+                    APPEARANCE_GROUP,
+                    vec![self.render_general(cx)],
+                    cx,
+                ),
+                layout::group(UPDATES_ID, UPDATES_GROUP, self.render_updates(cx), cx),
+            ],
+            SettingsCategory::StartWithNimby => vec![layout::group(
+                LAUNCH_ID,
+                LAUNCH_GROUP,
+                vec![self.launch.clone().into_any_element()],
+                cx,
+            )],
+            SettingsCategory::MapData => vec![
+                layout::group(SERVER_ID, SERVER_GROUP, vec![self.render_server(cx)], cx),
+                layout::group(APPLE_ID, APPLE_GROUP, self.render_apple(cx), cx),
+            ],
+            SettingsCategory::GraphicsCard => {
+                vec![layout::group(
+                    GPU_ID,
+                    GPU_GROUP,
+                    vec![self.render_gpu(cx)],
+                    cx,
+                )]
+            }
+            SettingsCategory::Privacy => vec![layout::group(
+                PRIVACY_ID,
+                PRIVACY_GROUP,
+                vec![self.render_privacy(cx)],
+                cx,
+            )],
         };
         div()
             .id("settings-pages")
             .size_full()
             .min_w_0()
-            .child(page.child(v_flex().w_full().gap(px(ROWS_GAP)).child(body)))
+            .child(page.child(v_flex().w_full().gap(px(GROUPS_GAP)).children(groups)))
     }
 }
 
@@ -181,23 +218,19 @@ impl SettingsPages {
                 }
             }));
         let restart = self.gpu_needs_restart().then(|| {
-            h_flex()
-                .gap_2()
-                .child(Alert::warning("gpu-restart", GPU_RESTART))
-                .child(
-                    Button::new("gpu-restart-now")
-                        .label(RESTART_NOW)
-                        .primary()
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(RestartTurnout), cx);
-                        }),
-                )
+            Alert::info("gpu-restart", GPU_RESTART).action(
+                style::button("gpu-restart-now", ButtonRole::Primary, RESTART_NOW, cx).on_click(
+                    |_, window, cx| {
+                        window.dispatch_action(Box::new(RestartTurnout), cx);
+                    },
+                ),
+            )
         });
         let body = v_flex().gap_3().child(group).children(restart);
         layout::stacked_row(GPU_TITLE, GPU_DESCRIPTION, body, cx).into_any_element()
     }
 
-    fn render_apple(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_apple(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let auto = self.settings.apple.auto_refresh;
         let switch = Switch::new("apple-auto-refresh")
             .checked(auto)
@@ -220,53 +253,46 @@ impl SettingsPages {
             .items_end()
             .gap_1()
             .child(
-                Button::new("apple-refresh-now")
-                    .icon(IconName::RefreshCw)
-                    .label(APPLE_REFRESH_LABEL)
-                    .outline()
-                    .loading(refreshing)
-                    .disabled(refreshing)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.refresh_apple_key(window, cx)),
-                    ),
+                style::button(
+                    "apple-refresh-now",
+                    ButtonRole::Secondary,
+                    APPLE_REFRESH_LABEL,
+                    cx,
+                )
+                .icon(IconName::RefreshCw)
+                .loading(refreshing)
+                .disabled(refreshing)
+                .on_click(cx.listener(|this, _, window, cx| this.refresh_apple_key(window, cx))),
             )
             .children(refresh_status);
-        let mut rows = v_flex()
-            .w_full()
-            .child(layout::row(
-                APPLE_AUTO_TITLE,
-                APPLE_AUTO_DESCRIPTION,
-                switch,
-                cx,
-            ))
-            .child(layout::row(
-                APPLE_REFRESH_TITLE,
-                APPLE_REFRESH_DESCRIPTION,
-                refresh,
-                cx,
-            ));
+        let mut rows = vec![
+            layout::row(APPLE_AUTO_TITLE, APPLE_AUTO_DESCRIPTION, switch, cx).into_any_element(),
+            layout::row(APPLE_REFRESH_TITLE, APPLE_REFRESH_DESCRIPTION, refresh, cx)
+                .into_any_element(),
+        ];
         if !auto {
-            rows = rows
-                .child(text_row(
+            rows.extend([
+                text_row(
                     APPLE_KEY_TITLE,
                     APPLE_KEY_DESCRIPTION,
                     Input::new(&self.apple_key).id("apple-access-key"),
                     cx,
-                ))
-                .child(text_row(
+                ),
+                text_row(
                     APPLE_MAP_VERSION_TITLE,
                     APPLE_MAP_VERSION_DESCRIPTION,
                     Input::new(&self.apple_map_version).id("apple-map-version"),
                     cx,
-                ))
-                .child(text_row(
+                ),
+                text_row(
                     APPLE_SATELLITE_VERSION_TITLE,
                     APPLE_SATELLITE_VERSION_DESCRIPTION,
                     Input::new(&self.apple_satellite_version).id("apple-satellite-version"),
                     cx,
-                ));
+                ),
+            ]);
         }
-        rows.into_any_element()
+        rows
     }
 
     fn render_privacy(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -277,17 +303,16 @@ impl SettingsPages {
         layout::row(CRASH_TITLE, CRASH_DESCRIPTION, switch, cx).into_any_element()
     }
 
-    fn render_updates(&self, cx: &mut Context<Self>) -> AnyElement {
-        v_flex()
-            .w_full()
-            .child(layout::row(
-                VERSION_TITLE,
-                format!("This is Turnout {VERSION}."),
-                div(),
-                cx,
-            ))
-            .children(self.updates.clone())
-            .into_any_element()
+    fn render_updates(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let version = layout::row(
+            VERSION_TITLE,
+            format!("This is Turnout {VERSION}."),
+            div(),
+            cx,
+        );
+        std::iter::once(version.into_any_element())
+            .chain(self.updates.clone().map(AnyView::into_any_element))
+            .collect()
     }
 }
 

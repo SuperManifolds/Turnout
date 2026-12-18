@@ -1,8 +1,9 @@
-//! The help page in a window, with "Report a problem" wired to fake sources
-//! and a Sentry client that keeps reports in memory, for driver screenshots:
+//! The Help menu and About in a window, with "Report a problem" wired to fake
+//! sources and a Sentry client that keeps reports in memory, for driver
+//! screenshots:
 //!
 //! ```sh
-//! printf 'click label:Report a problem...\nwindows\nquit\n' \
+//! printf 'click id:open-help\nclick label:Report a problem...\nwindows\nquit\n' \
 //!   | GPUI_KIT_DRIVER=stdin cargo run -p turnout-app --example help --features test-support,driver
 //! ```
 //!
@@ -17,7 +18,9 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use turnout_app::ui::help::report::fake::FakeSources;
-use turnout_app::ui::help::{self, HelpPage, ReportProblem, ShowAddInNimby, ShowStartWithNimby};
+use turnout_app::ui::help::{
+    self, About, HelpMenu, ReportProblem, ShowAbout, ShowAddInNimby, ShowStartWithNimby,
+};
 
 const WIDTH: f32 = 720.0;
 const HEIGHT: f32 = 640.0;
@@ -36,7 +39,8 @@ impl Render for HelpWindow {
             .overflow_y_scroll()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(HelpPage::new())
+            .child(HelpMenu)
+            .child(About)
     }
 }
 
@@ -54,12 +58,14 @@ fn main() {
     let _transport = bind_offline_sentry();
     let open_report = std::env::args().nth(1).as_deref() == Some(REPORT_ARG);
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(turnout_app::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            turnout_app::theme::init(cx);
             help::init(Rc::new(FakeSources), cx);
             cx.on_action(|_: &ShowAddInNimby, _| println!("Get started: Add it in NIMBY Rails"));
             cx.on_action(|_: &ShowStartWithNimby, _| println!("Settings: Start with NIMBY Rails"));
+            cx.on_action(|_: &ShowAbout, _| println!("About Turnout"));
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,

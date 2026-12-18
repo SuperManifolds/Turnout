@@ -1,8 +1,8 @@
 //! The settings window: a list of pages on the left, the selected page on the
 //! right. Pages come from `ui::settings`.
 
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Selectable, TitleBar, h_flex, v_flex};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext, Context, Entity, FontWeight, Global,
     InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
@@ -10,15 +10,15 @@ use gpui_kit::{
 };
 
 use super::Kind;
-use crate::ui::settings::{SettingsCategory, SettingsPage, SettingsPages};
+use crate::ui::settings::{self, SettingsCategory, SettingsPage, SettingsPages};
+use crate::ui::style;
 use crate::{backend, theme, updater};
 
 const WIDTH: f32 = 720.0;
 const HEIGHT: f32 = 560.0;
 const MIN_WIDTH: f32 = 560.0;
 const MIN_HEIGHT: f32 = 420.0;
-const NAV_WIDTH: f32 = 230.0;
-const PADDING: f32 = 16.0;
+const PADDING: f32 = style::SPACE_2XL;
 const TITLE: &str = "Settings";
 
 /// The page the settings window shows. App-wide, so the menu can pick a page
@@ -64,9 +64,11 @@ fn opened(result: gpui_kit::Result<()>, _: &mut App) {
 /// The settings window's root view.
 pub struct SettingsWindow {
     /// The pages, when the tile servers run. Without them the window shows
-    /// each page's title and the help page.
+    /// each page's title.
     pages: Option<Entity<SettingsPages>>,
-    _subscriptions: [Subscription; 2],
+    /// The navigation's search field.
+    search: Entity<InputState>,
+    _subscriptions: [Subscription; 3],
 }
 
 impl SettingsWindow {
@@ -82,9 +84,17 @@ impl SettingsWindow {
             }
             cx.notify();
         });
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(settings::SEARCH_PLACEHOLDER));
+        let searching = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         Self {
             pages,
-            _subscriptions: [appearance, selection],
+            search,
+            _subscriptions: [appearance, selection, searching],
         }
     }
 
@@ -120,6 +130,7 @@ fn open_pages(
 
 impl Render for SettingsWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.search.read(cx).value().to_string();
         let theme = cx.theme();
         let selected = selected(cx);
         let content = v_flex()
@@ -128,10 +139,11 @@ impl Render for SettingsWindow {
             .bg(theme.background)
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
+            .text_size(px(style::TEXT_BODY))
             .child(
                 TitleBar::new().child(
                     div()
-                        .text_sm()
+                        .text_size(px(style::TEXT_BODY))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(TITLE),
                 ),
@@ -141,7 +153,16 @@ impl Render for SettingsWindow {
                     .flex_1()
                     .min_h_0()
                     .items_start()
-                    .child(navigation(selected, cx))
+                    .child(settings::navigation(
+                        selected,
+                        Input::new(&self.search)
+                            .id(settings::SEARCH_ID)
+                            .prefix(Icon::new(IconName::Search).text_color(style::muted_text(cx)))
+                            .small(),
+                        &query,
+                        |category, _, cx| select(category, cx),
+                        cx,
+                    ))
                     .child(
                         div()
                             .id("settings-page")
@@ -154,34 +175,6 @@ impl Render for SettingsWindow {
             );
         super::frame(content)
     }
-}
-
-fn navigation(selected: SettingsCategory, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    v_flex()
-        .id("settings-navigation")
-        .w(px(NAV_WIDTH))
-        .h_full()
-        .flex_shrink_0()
-        .p(px(PADDING / 2.0))
-        .gap_1()
-        .bg(theme.sidebar)
-        .border_r_1()
-        .border_color(theme.sidebar_border)
-        .children(
-            SettingsCategory::ALL
-                .iter()
-                .enumerate()
-                .map(|(index, &category)| {
-                    Button::new(("settings-category", index))
-                        .icon(category.icon())
-                        .label(category.title())
-                        .ghost()
-                        .w_full()
-                        .selected(category == selected)
-                        .on_click(move |_, _, cx| select(category, cx))
-                }),
-        )
 }
 
 #[cfg(all(test, feature = "test-support"))]
@@ -201,11 +194,11 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             for index in 0..SettingsCategory::ALL.len() {
-                assert!(window.try_find(("settings-category", index)).is_some());
+                assert!(window.try_find((settings::CATEGORY_ID, index)).is_some());
             }
-            window.click(("settings-category", SettingsCategory::ALL.len() - 1), cx);
+            window.click((settings::CATEGORY_ID, SettingsCategory::ALL.len() - 1), cx);
         })
         .expect("the settings window is open");
-        assert_eq!(cx.update(|cx| selected(cx)), SettingsCategory::Help);
+        assert_eq!(cx.update(|cx| selected(cx)), SettingsCategory::Privacy);
     }
 }

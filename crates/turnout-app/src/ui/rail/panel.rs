@@ -1,41 +1,61 @@
-//! The rail overlay section of the sidebar: preset cards, Customize, "Copy
-//! link for NIMBY Rails" and the links copied so far.
+//! The Rail overlay page: preset cards, the way into Customize, "Copy link
+//! for NIMBY Rails" and the links copied so far.
 
 use std::time::SystemTime;
 
-use gpui_kit::component::button::{Button, ButtonVariants, Toggle, ToggleVariants};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    TestSupportExt, Window, div, px,
+    App, AppContext, Context, Div, Entity, Hsla, InteractiveElement, IntoElement, ParentElement,
+    Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription, TestSupportExt,
+    Window, div, px,
 };
 
-use super::customize::Customize;
 use super::model::{self, LinkRow, LinkStatus, PRESET_CARDS, StatusKind};
 use super::state::RailState;
+use crate::assets::Lucide;
+use crate::ui::alert::Alert;
+use crate::ui::style::{self, ButtonRole};
+use crate::ui::workspace;
 
 pub const TITLE: &str = "Rail overlay";
 pub const SUBTITLE: &str = "OpenRailwayMap, drawn on your computer";
-const CUSTOMIZE_LABEL: &str = "Customize...";
 const CUSTOM_LABEL: &str = "Custom";
+const CUSTOM_HINT: &str = "Your own mix, set in Customize";
+const CUSTOMIZE_LABEL: &str = "Customize";
 const COPY_LABEL: &str = "Copy link for NIMBY Rails";
 const COPY_NOTE: &str = "Each link keeps the settings it was copied with.";
 const COPIED_NOTE: &str = "Copied. This link keeps these settings: if you change them in Turnout later, this source in NIMBY Rails stays the same. Copy a new link for other settings.";
 const COPIED_LINK_LABEL: &str = "Link for NIMBY Rails";
 const LINKS_TITLE: &str = "Links you've copied";
-const LINKS_EMPTY: &str = "Copy a link to put this overlay in NIMBY Rails.";
 const COPY_AGAIN_LABEL: &str = "Copy again";
 const UNAVAILABLE_TITLE: &str = "The rail overlay can't draw on this computer";
-const SHEET_TITLE: &str = "Customize the rail overlay";
-const SHEET_WIDTH: f32 = 400.0;
+const ERROR_TITLE: &str = "Something went wrong";
+/// Link rows line their text up after the status dot.
+const LINK_TEXT_INDENT: f32 = style::STATUS_DOT + style::SPACE_MD;
+const UNAVAILABLE_ID: &str = "rail-unavailable";
+const ERROR_ID: &str = "rail-error";
+const RADIO_SIZE: f32 = 14.0;
+const RADIO_DOT: f32 = 6.0;
+const SWATCH_WIDTH: f32 = 28.0;
+const SWATCH_HEIGHT: f32 = 18.0;
+const SWATCH_RADIUS: f32 = 4.0;
 
-const SECTION_GAP: f32 = 12.0;
-const ROW_GAP: f32 = 4.0;
-const STATUS_DOT: f32 = 8.0;
-const LINK_PADDING: f32 = 8.0;
+/// Three colours from each preset's legend, in [`PRESET_CARDS`] order, so the
+/// list hints at what each preset draws.
+const PRESET_SWATCHES: [[u32; 3]; 7] = [
+    [0x00ff_8100, 0x00c4_b600, 0x0087_8787],
+    [0x0000_c800, 0x00ff_d000, 0x00e0_0000],
+    [0x001d_6ff2, 0x00ff_c800, 0x00d8_1c1c],
+    [0x00ff_cc00, 0x0000_b0f0, 0x00a0_00a0],
+    [0x0000_9688, 0x007c_4dff, 0x00ff_7043],
+    [0x003f_51b5, 0x00e9_1e63, 0x008b_c34a],
+    [0x0000_77ff, 0x00ff_5500, 0x0022_aa44],
+];
+/// Greys for a mix of options no preset makes.
+const CUSTOM_SWATCH: [u32; 3] = [0x009a_9ba3, 0x006a_6a73, 0x00c8_c8cc];
 
 /// Element ids, used by the tests and the driver.
 pub const SECTION_ID: &str = "rail-overlay";
@@ -88,56 +108,65 @@ impl RailPanel {
             .update(cx, |field, cx| field.set_value(url, window, cx));
     }
 
-    fn open_customize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let customize = cx.new(|cx| Customize::new(self.state.clone(), window, cx));
-        window.open_sheet(cx, move |sheet, _, _| {
-            sheet
-                .title(SHEET_TITLE)
-                .size(px(SHEET_WIDTH))
-                .child(customize.clone())
-        });
-    }
-
     fn header(cx: &App) -> Div {
-        v_flex()
-            .gap(px(ROW_GAP))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(TITLE),
-            )
-            .child(muted(SUBTITLE, cx))
+        style::heading(TITLE, SUBTITLE, cx)
     }
 
     fn presets(&self, cx: &App) -> Div {
         let options = self.state.read(cx).options();
         let active = model::active_preset(options).map(|card| card.preset);
-        let cards = PRESET_CARDS.iter().enumerate().map(|(index, card)| {
+        let rows = PRESET_CARDS.iter().enumerate().map(|(index, card)| {
             let state = self.state.clone();
             let preset = card.preset;
-            Toggle::new(indexed_id(PRESET_ID, index))
-                .label(card.label)
-                .small()
-                .outline()
-                .checked(active == Some(preset))
-                .tooltip(card.hint)
-                .on_click(move |_, _, cx| {
-                    state.update(cx, |state, cx| state.apply_preset(preset, cx));
-                })
+            preset_row(
+                indexed_id(PRESET_ID, index),
+                card.label,
+                card.hint,
+                PRESET_SWATCHES.get(index).copied(),
+                active == Some(preset),
+                cx,
+            )
+            .on_click(move |_, _, cx| {
+                state.update(cx, |state, cx| state.apply_preset(preset, cx));
+            })
+            .test_support()
         });
         let custom = active.is_none().then(|| {
-            Toggle::new(CUSTOM_ID)
-                .label(CUSTOM_LABEL)
-                .small()
-                .outline()
-                .checked(true)
+            preset_row(CUSTOM_ID.into(), CUSTOM_LABEL, CUSTOM_HINT, None, true, cx).test_support()
         });
-        h_flex()
-            .flex_wrap()
-            .gap(px(ROW_GAP))
-            .children(cards)
+        v_flex()
+            .gap(px(style::SPACE_XS))
+            .children(rows)
             .children(custom)
+    }
+
+    /// The way into Customize: what the options are now, and a chevron.
+    fn customize_row(&self, cx: &App) -> impl IntoElement {
+        let summary = model::options_summary(self.state.read(cx).options());
+        let theme = cx.theme();
+        let hover = theme.secondary_hover;
+        h_flex()
+            .id(CUSTOMIZE_ID)
+            .test_support()
+            .aria_label(CUSTOMIZE_LABEL)
+            .w_full()
+            .gap(px(style::SPACE_MD))
+            .p(px(style::SPACE_MD))
+            .rounded(px(style::RADIUS_CARD))
+            .border_1()
+            .border_color(style::hairline(cx))
+            .cursor_pointer()
+            .hover(move |row| row.bg(hover))
+            .child(Icon::new(Lucide::SlidersHorizontal).text_color(style::muted_text(cx)))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(style::label(CUSTOMIZE_LABEL))
+                    .child(style::secondary(summary, cx).truncate()),
+            )
+            .child(Icon::new(IconName::ChevronRight).text_color(style::muted_text(cx)))
+            .on_click(|_, _, cx| workspace::customize(true, cx))
     }
 
     fn copy_area(&self, cx: &mut Context<Self>) -> Div {
@@ -145,21 +174,28 @@ impl RailPanel {
         let unavailable = state.unavailable().map(str::to_owned);
         let copied = state.copied().is_some();
         let error = state.error().map(str::to_owned);
-        let copy = Button::new(COPY_ID)
-            .primary()
-            .label(COPY_LABEL)
+        let copy = style::button(COPY_ID, ButtonRole::Primary, COPY_LABEL, cx)
+            .icon(if copied {
+                IconName::Check
+            } else {
+                IconName::Copy
+            })
+            .w_full()
             .disabled(unavailable.is_some())
             .when_some(unavailable.clone(), Button::tooltip)
             .on_click(cx.listener(|this, _, window, cx| this.copy_link(window, cx)));
         v_flex()
-            .gap(px(ROW_GAP))
-            .children(unavailable.map(|reason| problem(UNAVAILABLE_TITLE, &reason, cx)))
+            .gap(px(style::SPACE_SM))
+            .children(
+                unavailable
+                    .map(|reason| Alert::error(UNAVAILABLE_ID, UNAVAILABLE_TITLE).body(reason)),
+            )
             .child(copy)
-            .child(muted(COPY_NOTE, cx))
+            .child(style::secondary(COPY_NOTE, cx))
             .children(copied.then(|| {
                 v_flex()
-                    .gap(px(ROW_GAP))
-                    .child(div().text_xs().child(COPIED_NOTE))
+                    .gap(px(style::SPACE_SM))
+                    .child(style::secondary(COPIED_NOTE, cx))
                     .child(
                         Input::new(&self.link_field)
                             .id(COPIED_LINK_ID)
@@ -168,70 +204,75 @@ impl RailPanel {
                             .small(),
                     )
             }))
-            .children(error.map(|error| problem("Something went wrong", &error, cx)))
+            .children(error.map(|error| Alert::error(ERROR_ID, ERROR_TITLE).body(error)))
     }
 
-    fn links(&self, cx: &App) -> Div {
+    /// The links copied so far, one compact row each. Hidden until the first
+    /// copy: the note under the button already says what a link is for.
+    fn links(&self, cx: &App) -> Option<Div> {
         let rows = self.state.read(cx).rows();
+        if rows.is_empty() {
+            return None;
+        }
         let now = SystemTime::now();
-        let title = div()
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(format!("{LINKS_TITLE} ({})", rows.len()));
-        let list = v_flex().id(LINKS_ID).gap(px(ROW_GAP));
-        let list = if rows.is_empty() {
-            list.child(muted(LINKS_EMPTY, cx))
-        } else {
-            list.children(
-                rows.into_iter()
-                    .enumerate()
-                    .map(|(index, row)| self.link_row(index, row, now, cx)),
-            )
-        };
-        v_flex().gap(px(ROW_GAP)).child(title).child(list)
+        let title = style::overline(format!("{LINKS_TITLE} ({})", rows.len()), cx);
+        let list = v_flex().id(LINKS_ID).children(
+            rows.into_iter()
+                .enumerate()
+                .map(|(index, row)| self.link_row(index, row, now, cx)),
+        );
+        Some(v_flex().gap(px(style::SPACE_XS)).child(title).child(list))
     }
 
     fn link_row(&self, index: usize, row: LinkRow, now: SystemTime, cx: &App) -> impl IntoElement {
         let status = model::link_status(row.activity.as_ref(), now);
         let copy_again = row.url.map(|url| {
             let state = self.state.clone();
-            Button::new(indexed_id(LINK_COPY_ID, index))
-                .label(COPY_AGAIN_LABEL)
-                .xsmall()
-                .ghost()
-                .on_click(move |_, _, cx| {
-                    state.update(cx, |state, cx| state.copy_again(&url, cx));
-                })
+            style::icon_button(
+                indexed_id(LINK_COPY_ID, index),
+                IconName::Copy,
+                COPY_AGAIN_LABEL,
+            )
+            .on_click(move |_, _, cx| {
+                state.update(cx, |state, cx| state.copy_again(&url, cx));
+            })
         });
-        let theme = cx.theme();
         v_flex()
             .id(indexed_id(LINK_ID, index))
-            .p(px(LINK_PADDING))
-            .gap(px(ROW_GAP))
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(theme.border)
+            .py(px(style::SPACE_XS))
             .child(
                 h_flex()
-                    .justify_between()
-                    .gap(px(ROW_GAP))
+                    .h(px(style::ROW_HEIGHT))
+                    .gap(px(style::SPACE_MD))
+                    .child(status_dot(status.kind, cx))
                     .child(
-                        div()
+                        style::label(row.name.clone())
                             .id(indexed_id(LINK_NAME_ID, index))
                             .test_support()
-                            .aria_label(row.name.clone())
-                            .text_sm()
-                            .child(row.name),
+                            .aria_label(row.name)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
                     )
                     .children(copy_again),
             )
             .child(
-                muted(&row.detail, cx)
-                    .id(indexed_id(LINK_DETAIL_ID, index))
-                    .test_support()
-                    .aria_label(row.detail.clone()),
+                h_flex()
+                    .pl(px(LINK_TEXT_INDENT))
+                    .gap(px(style::SPACE_XS))
+                    .min_w_0()
+                    .child(
+                        style::secondary(row.detail.clone(), cx)
+                            .id(indexed_id(LINK_DETAIL_ID, index))
+                            .test_support()
+                            .aria_label(row.detail)
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(style::secondary("·", cx).flex_none())
+                    .child(status_words(index, &status, cx)),
             )
-            .child(status_line(index, &status, cx))
     }
 }
 
@@ -239,42 +280,94 @@ impl Render for RailPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .id(SECTION_ID)
-            .gap(px(SECTION_GAP))
+            .gap(px(style::SPACE_LG))
             .child(Self::header(cx))
             .child(self.presets(cx))
-            .child(
-                Button::new(CUSTOMIZE_ID)
-                    .label(CUSTOMIZE_LABEL)
-                    .small()
-                    .ghost()
-                    .on_click(cx.listener(|this, _, window, cx| this.open_customize(window, cx))),
-            )
+            .child(self.customize_row(cx))
             .child(self.copy_area(cx))
-            .child(self.links(cx))
+            .children(self.links(cx))
     }
 }
 
-/// The dot and words of a link's NIMBY Rails status. The words are the
-/// element's accessible label, which screen readers announce as a status.
-fn status_line(index: usize, status: &LinkStatus, cx: &App) -> impl IntoElement {
+/// One preset in the list: a radio dot, a swatch of its colours, its name
+/// and one line on what it shows. The one in use has an accent fill.
+fn preset_row(
+    id: SharedString,
+    label: &'static str,
+    hint: &'static str,
+    swatch: Option<[u32; 3]>,
+    checked: bool,
+    cx: &App,
+) -> gpui_kit::Stateful<Div> {
+    let theme = cx.theme();
+    let dot = div()
+        .size(px(RADIO_SIZE))
+        .flex_none()
+        .rounded_full()
+        .border_1()
+        .border_color(if checked { theme.primary } else { theme.border })
+        .flex()
+        .items_center()
+        .justify_center()
+        .children(checked.then(|| div().size(px(RADIO_DOT)).rounded_full().bg(theme.primary)));
+    let swatch = h_flex()
+        .w(px(SWATCH_WIDTH))
+        .h(px(SWATCH_HEIGHT))
+        .flex_none()
+        .rounded(px(SWATCH_RADIUS))
+        .overflow_hidden()
+        .border_1()
+        .border_color(style::hairline(cx))
+        .children(
+            swatch
+                .unwrap_or(CUSTOM_SWATCH)
+                .map(|colour| div().flex_1().h_full().bg(gpui_kit::rgb(colour))),
+        );
     h_flex()
-        .gap(px(ROW_GAP))
-        .child(status_dot(status.kind, cx))
+        .id(id)
+        .aria_label(label)
+        .w_full()
+        .gap(px(style::SPACE_MD))
+        .px(px(style::SPACE_MD))
+        .py(px(style::SPACE_SM))
+        .rounded(px(style::RADIUS_CARD))
+        .border_1()
+        .cursor_pointer()
+        .map(|row| {
+            if checked {
+                row.bg(style::selected_fill(cx))
+                    .border_color(style::selected_border(cx))
+            } else {
+                let hover = theme.secondary_hover;
+                row.border_color(gpui_kit::transparent_black())
+                    .hover(move |row| row.bg(hover))
+            }
+        })
+        .child(dot)
+        .child(swatch)
         .child(
-            div()
-                .id(indexed_id(LINK_STATUS_ID, index))
-                .role(Role::Status)
-                .test_support()
-                .aria_label(status.text.clone())
-                .text_xs()
-                .child(status.text.clone()),
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(style::label(label))
+                .child(style::secondary(hint, cx).truncate()),
         )
 }
 
+/// The words of a link's NIMBY Rails status. They are the element's
+/// accessible label, which screen readers announce as a status.
+fn status_words(index: usize, status: &LinkStatus, cx: &App) -> impl IntoElement {
+    style::secondary(status.text.clone(), cx)
+        .id(indexed_id(LINK_STATUS_ID, index))
+        .role(Role::Status)
+        .test_support()
+        .aria_label(status.text.clone())
+        .flex_none()
+}
+
 /// A filled dot for tiles NIMBY Rails loaded, a hollow one for nothing seen.
-fn status_dot(kind: StatusKind, cx: &App) -> Div {
+pub(super) fn status_dot(kind: StatusKind, cx: &App) -> Div {
     let theme = cx.theme();
-    let dot = div().size(px(STATUS_DOT)).rounded_full();
     let colour: Option<Hsla> = match kind {
         StatusKind::NotSeen => None,
         StatusKind::Opened => Some(theme.info),
@@ -282,32 +375,5 @@ fn status_dot(kind: StatusKind, cx: &App) -> Div {
         StatusKind::Earlier => Some(theme.muted_foreground),
         StatusKind::Failing => Some(theme.warning),
     };
-    match colour {
-        Some(colour) => dot.bg(colour),
-        None => dot.border_1().border_color(theme.muted_foreground),
-    }
-}
-
-fn muted(text: &str, cx: &App) -> Div {
-    div()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(text.to_owned())
-}
-
-fn problem(title: &str, body: &str, cx: &App) -> Div {
-    let theme = cx.theme();
-    v_flex()
-        .p(px(LINK_PADDING))
-        .gap(px(ROW_GAP))
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(theme.danger)
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title.to_owned()),
-        )
-        .child(muted(body, cx))
+    style::status_dot(colour, cx)
 }

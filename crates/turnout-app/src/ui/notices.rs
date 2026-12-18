@@ -1,10 +1,13 @@
 //! Notices about things that keep NIMBY Rails from getting Turnout's maps
-//! (ux-onboarding 5.2, 5.3 and 9), above the sidebar's sections:
-//! - a fixed port another program holds (F2), for the rail overlay and
-//!   `CartoMetro` (map sources show their own in their card);
-//! - slow drawing (F5) and an unreachable railway data server (F7);
-//! - an old link to the first map source that now reaches the rail overlay (F3);
-//! - Get started's banner and "Finish setting up" card.
+//! (ux-onboarding 5.2, 5.3 and 9), each on the main window's page it concerns:
+//! - [`AppBanner`], above every page: a fixed port another program holds
+//!   (F2), for the rail overlay and `CartoMetro` (map sources show their own
+//!   in their card);
+//! - [`RailNotices`], on the Rail overlay page: slow drawing (F5), an
+//!   unreachable railway data server (F7), and Get started's banner and
+//!   "Finish setting up" card;
+//! - [`SourcesNotices`], on the Map sources page: an old link to the first map
+//!   source that now reaches the rail overlay (F3).
 //!
 //! Two native prompts the shell asks for: [`install_close_notice`] on the main
 //! window, which explains the tray the first time the window closes (F1), and
@@ -21,28 +24,28 @@ mod tests;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, FontWeight, Global, Hsla, InteractiveElement,
-    IntoElement, ParentElement, PromptLevel, RenderOnce, SharedString, StatefulInteractiveElement,
-    Styled, Task, TestSupportExt, Window, div, px,
+    AnyElement, App, AppContext, Context, Entity, Global, InteractiveElement, IntoElement,
+    ParentElement, PromptLevel, RenderOnce, Styled, Task, Window, px,
 };
 
 pub use seam::{FixedServer, NoticesBackend, OrmWarnings, PortProblem};
 
+use crate::ui::alert::Alert;
 use crate::ui::get_started::{self, model as guide_model};
 use crate::ui::rail::{self, indexed_id, model::ORM_VIEW};
 use crate::ui::settings::RestartTurnout;
+use crate::ui::style::{self, ButtonRole};
 
 /// How often the notices re-read the servers' state when no event asks.
 const REFRESH_EVERY: Duration = Duration::from_secs(30);
-const GAP: f32 = 8.0;
-const PADDING: f32 = 10.0;
 
 /// Element ids, used by the tests and the driver.
 pub const NOTICES_ID: &str = "notices";
+pub const BANNER_ID: &str = "notices-banner";
+pub const SOURCES_NOTICES_ID: &str = "notices-sources";
 /// A port notice, indexed in the order the backend reports them.
 pub const PORT_ID: &str = "notice-port";
 pub const RESTART_ID: &str = "notice-restart";
@@ -150,36 +153,69 @@ pub fn refresh(cx: &mut App) {
     }
 }
 
-/// The notices above the sidebar's sections. Empty when nothing is wrong.
+/// The app-wide notices, one banner above every page of the main window's
+/// panel: a fixed port another program holds. Empty when nothing is wrong.
 #[derive(IntoElement)]
-pub struct SidebarNotices;
+pub struct AppBanner;
 
-impl RenderOnce for SidebarNotices {
+impl RenderOnce for AppBanner {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let notices = state(cx).map_or_else(Vec::new, |state| {
+            state
+                .read(cx)
+                .ports
+                .iter()
+                .enumerate()
+                .map(|(index, problem)| port_notice(index, problem, cx))
+                .collect()
+        });
+        column(BANNER_ID, notices).p(px(style::SPACE_LG))
+    }
+}
+
+/// The notices on the Rail overlay page: Get started's banner or "Finish
+/// setting up", slow drawing and an unreachable railway data server.
+#[derive(IntoElement)]
+pub struct RailNotices;
+
+impl RenderOnce for RailNotices {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let mut notices = get_started::cards(cx);
         if let Some(state) = state(cx) {
-            let read = state.read(cx);
-            notices.extend(
-                read.ports
-                    .iter()
-                    .enumerate()
-                    .map(|(index, problem)| port_notice(index, problem, cx)),
-            );
-            if read.warnings.slow {
+            let warnings = state.read(cx).warnings;
+            if warnings.slow {
                 notices.push(slow_notice(cx));
             }
-            if read.warnings.upstream_failing {
+            if warnings.upstream_failing {
                 notices.push(upstream_notice(&state, cx));
             }
-            notices.extend(old_link_notice(&read.backend, cx));
         }
-        // Hidden when empty, so the sidebar adds no gap for it.
-        v_flex()
-            .id(NOTICES_ID)
-            .gap(px(GAP))
-            .when(notices.is_empty(), Styled::hidden)
-            .children(notices)
+        column(NOTICES_ID, notices)
     }
+}
+
+/// The notices on the Map sources page: an old link to the first map source
+/// that now reaches the rail overlay.
+#[derive(IntoElement)]
+pub struct SourcesNotices;
+
+impl RenderOnce for SourcesNotices {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let notices = state(cx)
+            .and_then(|state| old_link_notice(&state.read(cx).backend, cx))
+            .into_iter()
+            .collect();
+        column(SOURCES_NOTICES_ID, notices)
+    }
+}
+
+/// A column of notices, hidden when empty so the page adds no gap for it.
+fn column(id: &'static str, notices: Vec<AnyElement>) -> gpui_kit::Stateful<gpui_kit::Div> {
+    v_flex()
+        .id(id)
+        .gap(px(style::SPACE_MD))
+        .when(notices.is_empty(), Styled::hidden)
+        .children(notices)
 }
 
 fn port_notice(index: usize, problem: &PortProblem, cx: &App) -> AnyElement {
@@ -187,75 +223,57 @@ fn port_notice(index: usize, problem: &PortProblem, cx: &App) -> AnyElement {
         FixedServer::RailOverlay => PORT_RAIL_BODY,
         FixedServer::CartoMetro => PORT_CARTOMETRO_BODY,
     };
-    notice(
+    Alert::error(
         indexed_id(PORT_ID, index),
-        &format!("{PORT_TITLE} {}", problem.port),
-        body,
-        cx.theme().danger,
-        cx,
+        format!("{PORT_TITLE} {}", problem.port),
     )
-    .child(muted(&problem.reason, cx))
-    .child(
-        h_flex().child(
-            Button::new(indexed_id(RESTART_ID, index))
-                .label(RESTART_LABEL)
-                .small()
-                .outline()
-                .on_click(|_, window, cx| window.dispatch_action(Box::new(RestartTurnout), cx)),
-        ),
+    .body(body)
+    .note(problem.reason.clone())
+    .action(
+        style::button(
+            indexed_id(RESTART_ID, index),
+            ButtonRole::Secondary,
+            RESTART_LABEL,
+            cx,
+        )
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(RestartTurnout), cx)),
     )
-    .test_support()
     .into_any_element()
 }
 
 fn slow_notice(cx: &App) -> AnyElement {
-    notice(SLOW_ID, SLOW_TITLE, SLOW_BODY, cx.theme().warning, cx)
-        .child(
-            h_flex().child(
-                Button::new(GRAPHICS_ID)
-                    .label(GRAPHICS_LABEL)
-                    .small()
-                    .outline()
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(ChooseGraphicsCard), cx);
-                    }),
+    Alert::warning(SLOW_ID, SLOW_TITLE)
+        .body(SLOW_BODY)
+        .action(
+            style::button(GRAPHICS_ID, ButtonRole::Secondary, GRAPHICS_LABEL, cx).on_click(
+                |_, window, cx| {
+                    window.dispatch_action(Box::new(ChooseGraphicsCard), cx);
+                },
             ),
         )
-        .test_support()
         .into_any_element()
 }
 
 fn upstream_notice(state: &Entity<NoticesState>, cx: &App) -> AnyElement {
     let retry = state.clone();
-    notice(
-        UPSTREAM_ID,
-        UPSTREAM_TITLE,
-        UPSTREAM_BODY,
-        cx.theme().warning,
-        cx,
-    )
-    .child(
-        h_flex()
-            .gap(px(GAP))
-            .child(
-                Button::new(SERVER_SETTINGS_ID)
-                    .label(SERVER_SETTINGS_LABEL)
-                    .small()
-                    .outline()
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(OpenRailOverlayServer), cx);
-                    }),
+    Alert::warning(UPSTREAM_ID, UPSTREAM_TITLE)
+        .body(UPSTREAM_BODY)
+        .action(
+            style::button(
+                SERVER_SETTINGS_ID,
+                ButtonRole::Secondary,
+                SERVER_SETTINGS_LABEL,
+                cx,
             )
-            .child(
-                Button::new(RETRY_ID)
-                    .label(RETRY_LABEL)
-                    .small()
-                    .ghost()
-                    .on_click(move |_, _, cx| retry.update(cx, NoticesState::refresh)),
-            ),
-    )
-    .test_support()
-    .into_any_element()
+            .on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(OpenRailOverlayServer), cx);
+            }),
+        )
+        .action(
+            style::button(RETRY_ID, ButtonRole::Ghost, RETRY_LABEL, cx)
+                .on_click(move |_, _, cx| retry.update(cx, NoticesState::refresh)),
+        )
+        .into_any_element()
 }
 
 /// F3: NIMBY Rails reads `TileJSON` from the ORM port without options while
@@ -273,48 +291,10 @@ fn old_link_notice(backend: &Rc<dyn NoticesBackend>, cx: &App) -> Option<AnyElem
         let body = format!(
             "A NIMBY Rails source uses an old link that now shows the rail overlay. If it was meant for “{name}”, copy that source's link again."
         );
-        notice(OLD_LINK_ID, OLD_LINK_TITLE, &body, cx.theme().info, cx)
-            .test_support()
+        Alert::info(OLD_LINK_ID, OLD_LINK_TITLE)
+            .body(body)
             .into_any_element()
     })
-}
-
-/// A bordered notice with its title and body. Its accessible label is both.
-fn notice(
-    id: impl Into<gpui_kit::ElementId>,
-    title: &str,
-    body: &str,
-    colour: Hsla,
-    cx: &App,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let theme = cx.theme();
-    v_flex()
-        .id(id)
-        .p(px(PADDING))
-        .gap(px(GAP))
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(colour)
-        .child(
-            div()
-                .id("notice-text")
-                .test_support()
-                .aria_label(SharedString::from(format!("{title}. {body}")))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title.to_owned()),
-                )
-                .child(muted(body, cx)),
-        )
-}
-
-fn muted(text: &str, cx: &App) -> gpui_kit::Div {
-    div()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(text.to_owned())
 }
 
 /// Explains the tray the first time `window` closes: the window stays open

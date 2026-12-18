@@ -24,6 +24,7 @@ pub const DELETE_SOURCE: &str = "Delete source...";
 pub const REMOVE_LAYER: &str = "Remove";
 pub const OPACITY: &str = "Opacity";
 pub const ZOOM_TO: &str = "Zoom to";
+pub const CLOSE_INSPECTOR: &str = "Close";
 pub const OPEN_SETTINGS: &str = "Open Settings";
 pub const REPORT_PROBLEM: &str = "Report a problem";
 pub const DETAILS: &str = "Details";

@@ -19,7 +19,12 @@ struct Host;
 
 impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().p(px(16.0)).child(SidebarNotices)
+        div()
+            .size_full()
+            .p(px(16.0))
+            .child(AppBanner)
+            .child(RailNotices)
+            .child(SourcesNotices)
     }
 }
 
@@ -50,12 +55,7 @@ fn notice_text(
     let id = id.into();
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.try_find(id.clone())?;
-        window
-            .within(id)
-            .find("notice-text")
-            .label()
-            .map(str::to_owned)
+        window.try_find(id)?.label().map(str::to_owned)
     })
     .expect("the window is open")
 }

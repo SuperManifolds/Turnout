@@ -1,24 +1,32 @@
-//! The main window: title bar, sidebar, map and status bar.
+//! The main window: the title bar with the page tabs, the workspace panel
+//! beside the map, and the status bar.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::empty::{
+    Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
+};
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Task, Window,
-    WindowAppearance, div, px, size,
+    ParentElement, Render, Styled, Subscription, Task, Window, WindowAppearance, div, px, size,
 };
 
 use turnout_app::map::TileMap;
 use turnout_app::map::basemap::BaseMap;
-use turnout_app::ui::help::ReportProblem;
+use turnout_app::ui::help::{HelpMenu, ReportProblem};
+use turnout_app::ui::rail::model::ORM_PORT;
+use turnout_app::ui::rail::{self, NimbyChip};
+use turnout_app::ui::settings::RestartTurnout;
 use turnout_app::ui::sources::panel::SourcesEvent;
+use turnout_app::ui::style::{self, ButtonRole};
+use turnout_app::ui::workspace;
 use turnout_core::web_mercator::LngLatBounds;
 
 use super::Kind;
 use crate::backend::Preview;
 use crate::ui::settings::SettingsCategory;
-use crate::ui::{get_started, notices, rail, sources};
+use crate::ui::{get_started, notices, sources};
 use crate::updater::{self, UpdateChip, UpdatePrompt};
 use crate::{backend, theme, tray};
 
@@ -26,17 +34,20 @@ const WIDTH: f32 = 1200.0;
 const HEIGHT: f32 = 800.0;
 const MIN_WIDTH: f32 = 640.0;
 const MIN_HEIGHT: f32 = 480.0;
-const SIDEBAR_WIDTH: f32 = 320.0;
-const SIDEBAR_PADDING: f32 = 16.0;
-const SIDEBAR_GAP: f32 = 24.0;
+const TITLE_GAP: f32 = style::SPACE_MD;
+const STATUS_DOT: f32 = style::STATUS_DOT;
+const STATUS_DOT_GAP: f32 = style::SPACE_SM;
+/// Where NIMBY Rails reaches the rail overlay, shown in the status bar.
+const ORM_HOST: &str = "127.0.0.1";
 const STATUS_BAR_HEIGHT: f32 = 26.0;
-const BAR_PADDING: f32 = 12.0;
+const BAR_PADDING: f32 = style::SPACE_LG;
 /// Where the update prompt sits over the map, from the window's top right.
 const PROMPT_TOP: f32 = 48.0;
 const PROMPT_RIGHT: f32 = 16.0;
-const MAP_ICON_SIZE: f32 = 48.0;
 const APP_NAME: &str = "Turnout";
-const MAP_PLACEHOLDER: &str = "The map preview appears here.";
+const MAP_UNAVAILABLE_TITLE: &str = "The map preview isn't running";
+const RESTART_LABEL: &str = "Restart Turnout";
+const REPORT_LABEL: &str = "Report a problem";
 
 /// Brings the main window forward, or opens it. Idempotent.
 pub fn show(cx: &mut App) {
@@ -110,12 +121,14 @@ impl MainWindow {
         // macOS shows the menus in the system menu bar.
         let menu_bar = (!cfg!(target_os = "macos")).then(|| AppMenuBar::new(cx));
         notices::install_close_notice(window, cx);
+        workspace::init(show, cx);
         let map = open_map(window, cx);
         backend::set_map_focused(window.is_window_active(), cx);
         if map.is_some() {
             subscriptions.extend(follow_preview(window, cx));
         }
         subscriptions.extend(follow_sources(cx));
+        subscriptions.extend(follow_workspace(cx));
         let updater = updater::global(cx);
         let mut this = Self {
             menu_bar,
@@ -161,7 +174,7 @@ impl MainWindow {
                 }
             }
             SourcesEvent::OpenSettings => {
-                super::settings::show(SettingsCategory::AppleMaps, cx);
+                super::settings::show(SettingsCategory::MapData, cx);
             }
             SourcesEvent::ReportProblem => cx.dispatch_action(&ReportProblem),
             SourcesEvent::Changed => {}
@@ -172,27 +185,24 @@ impl MainWindow {
         let leading = match &self.menu_bar {
             Some(menu_bar) => div().child(menu_bar.clone()),
             None => div()
-                .text_sm()
+                .text_size(px(style::TEXT_BODY))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(APP_NAME),
         };
-        TitleBar::new().child(leading).child(
+        let pages = h_flex()
+            .gap(px(TITLE_GAP))
+            .items_center()
+            .child(leading)
+            .child(workspace::page_controls());
+        TitleBar::new().child(pages).child(
             h_flex()
                 .px(px(BAR_PADDING))
                 .gap_1()
                 .items_center()
+                .child(NimbyChip)
                 .children(self.update_chip.clone())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    Button::new("open-help")
-                        .icon(IconName::BookOpen)
-                        .small()
-                        .ghost()
-                        .tooltip("Help")
-                        .on_click(|_, _, cx| {
-                            super::settings::show(SettingsCategory::Help, cx);
-                        }),
-                )
+                .child(HelpMenu)
                 .child(
                     Button::new("open-settings")
                         .icon(IconName::Settings)
@@ -218,13 +228,13 @@ impl Render for MainWindow {
             .bg(theme.background)
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
+            .text_size(px(style::TEXT_BODY))
             .child(self.title_bar(cx))
             .child(
-                h_flex()
+                div()
                     .flex_1()
                     .min_h_0()
-                    .child(sidebar(cx))
-                    .child(map_area(self.map.as_ref(), cx)),
+                    .child(workspace::body(map_area(self.map.as_ref(), cx), cx)),
             )
             .child(status_bar(cx))
             .children(self.update_prompt.clone().map(|prompt| {
@@ -236,30 +246,6 @@ impl Render for MainWindow {
             }));
         super::frame(content)
     }
-}
-
-/// The sidebar: the first-run guide, or the rail overlay and map sources.
-fn sidebar(cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    let sections = v_flex()
-        .id("sidebar")
-        .w(px(SIDEBAR_WIDTH))
-        .h_full()
-        .flex_shrink_0()
-        .p(px(SIDEBAR_PADDING))
-        .gap(px(SIDEBAR_GAP))
-        .overflow_y_scroll()
-        .bg(theme.sidebar)
-        .text_color(theme.sidebar_foreground)
-        .border_r_1()
-        .border_color(theme.sidebar_border);
-    if get_started::is_active(cx) {
-        return sections.child(get_started::GetStarted);
-    }
-    sections
-        .child(notices::SidebarNotices)
-        .child(rail::RailSection)
-        .child(sources::SourcesSection)
 }
 
 /// Opens the map at the saved view, when the tile servers run.
@@ -277,12 +263,27 @@ fn follow_preview(window: &mut Window, cx: &mut Context<MainWindow>) -> Option<S
 }
 
 /// Acts on the map sources panel's requests: zoom the map, open Settings,
-/// report a problem.
-fn follow_sources(cx: &mut Context<MainWindow>) -> Option<Subscription> {
-    let panel = sources::panel(cx)?;
-    Some(cx.subscribe(&panel, |this, _, event, cx| {
-        this.on_sources_event(event, cx);
-    }))
+/// report a problem. Its changes also redraw the Map sources tab's count.
+fn follow_sources(cx: &mut Context<MainWindow>) -> Vec<Subscription> {
+    let Some(panel) = sources::panel(cx) else {
+        return Vec::new();
+    };
+    vec![
+        cx.subscribe(&panel, |this, _, event, cx| {
+            this.on_sources_event(event, cx);
+        }),
+        cx.observe(&panel, |_, _, cx| cx.notify()),
+    ]
+}
+
+/// Redraws the tabs, the panel and the NIMBY Rails chip when the page, the
+/// guide's progress or the rail overlay's links change.
+fn follow_workspace(cx: &mut Context<MainWindow>) -> Vec<Subscription> {
+    let workspace =
+        workspace::state(cx).map(|workspace| cx.observe(&workspace, |_, _, cx| cx.notify()));
+    let guide = get_started::state(cx).map(|guide| cx.observe(&guide, |_, _, cx| cx.notify()));
+    let rail = crate::ui::rail::state(cx).map(|rail| cx.observe(&rail, |_, _, cx| cx.notify()));
+    workspace.into_iter().chain(guide).chain(rail).collect()
 }
 
 fn system_dark(window: &Window) -> bool {
@@ -292,7 +293,7 @@ fn system_dark(window: &Window) -> bool {
     )
 }
 
-/// The map area: the map, or a placeholder while the servers aren't running.
+/// The map area: the map, or why there's none and what to do about it.
 fn map_area(map: Option<&Entity<TileMap>>, cx: &App) -> impl IntoElement {
     if let Some(map) = map {
         return div()
@@ -303,18 +304,58 @@ fn map_area(map: Option<&Entity<TileMap>>, cx: &App) -> impl IntoElement {
             .child(map.clone())
             .into_any_element();
     }
-    let theme = cx.theme();
-    v_flex()
+    let reason = backend::status_line(cx);
+    div()
         .id("map-area")
         .flex_1()
         .h_full()
-        .items_center()
-        .justify_center()
-        .gap_2()
-        .bg(theme.muted)
-        .text_color(theme.muted_foreground)
-        .child(Icon::new(IconName::Map).size(px(MAP_ICON_SIZE)))
-        .child(div().text_sm().child(MAP_PLACEHOLDER))
+        .min_w_0()
+        .flex()
+        .bg(style::background(cx))
+        .child(
+            Empty::new()
+                .border_0()
+                .header(
+                    EmptyHeader::new()
+                        .media(
+                            EmptyMedia::new().child(
+                                Icon::new(IconName::Map)
+                                    .size(px(style::ICON_EMPTY))
+                                    .text_color(style::muted_text(cx)),
+                            ),
+                        )
+                        .title(EmptyTitle::new().child(MAP_UNAVAILABLE_TITLE))
+                        .description(EmptyDescription::new().child(reason)),
+                )
+                .content(
+                    EmptyContent::new().child(
+                        h_flex()
+                            .gap(px(style::SPACE_MD))
+                            .child(
+                                style::button(
+                                    "map-restart",
+                                    ButtonRole::Primary,
+                                    RESTART_LABEL,
+                                    cx,
+                                )
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(RestartTurnout), cx);
+                                }),
+                            )
+                            .child(
+                                style::button(
+                                    "map-report",
+                                    ButtonRole::Secondary,
+                                    REPORT_LABEL,
+                                    cx,
+                                )
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(ReportProblem), cx);
+                                }),
+                            ),
+                    ),
+                ),
+        )
         .into_any_element()
 }
 
@@ -326,13 +367,28 @@ fn status_bar(cx: &App) -> impl IntoElement {
         .flex_shrink_0()
         .px(px(BAR_PADDING))
         .justify_between()
-        .text_xs()
+        .text_size(px(style::TEXT_SECONDARY))
         .bg(theme.status_bar)
         .text_color(theme.muted_foreground)
         .border_t_1()
         .border_color(theme.status_bar_border)
-        .child(backend::status_line(cx))
-        .child(format!("Turnout {}", crate::VERSION))
+        .child(
+            h_flex()
+                .gap(px(STATUS_DOT_GAP))
+                .child(overlay_dot(cx))
+                .child(backend::status_line(cx)),
+        )
+        .child(format!("{ORM_HOST}:{ORM_PORT}"))
+}
+
+/// Green while the rail overlay draws, amber when it can't.
+fn overlay_dot(cx: &App) -> impl IntoElement {
+    let ready = rail::state(cx).is_some_and(|rail| rail.read(cx).unavailable().is_none());
+    let theme = cx.theme();
+    div()
+        .size(px(STATUS_DOT))
+        .rounded_full()
+        .bg(if ready { theme.success } else { theme.warning })
 }
 
 #[cfg(all(test, feature = "test-support"))]

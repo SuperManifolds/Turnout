@@ -1,5 +1,6 @@
-//! The map sources section of the sidebar: one card per NIMBY Rails map source,
-//! with its link, layers, visibility, opacity, order and NIMBY Rails status.
+//! The Map sources page: one card per NIMBY Rails map source, with its link,
+//! layers, visibility, opacity, order and NIMBY Rails status, and the
+//! [`Inspector`] for the selected map under the list.
 //!
 //! The panel reaches the backend only through
 //! [`SourcesBackend`](backend::SourcesBackend), which the app implements on
@@ -12,8 +13,8 @@
 mod add_dialog;
 pub mod backend;
 mod copy;
-#[cfg(any(feature = "driver", all(test, feature = "test-support")))]
-mod fake;
+#[cfg(any(feature = "driver", feature = "test-support"))]
+pub mod fake;
 mod model;
 pub mod panel;
 #[cfg(all(test, feature = "test-support"))]
@@ -25,6 +26,8 @@ use gpui_kit::{App, AppContext as _, Entity, Global, IntoElement, RenderOnce, Wi
 
 use backend::SourcesBackend;
 use panel::SourcesPanel;
+
+pub use panel::Inspector;
 
 const TITLE: &str = "Your map sources";
 const SUBTITLE: &str = "Each one shows up as one map source in NIMBY Rails. \
@@ -69,8 +72,14 @@ pub fn refresh(cx: &mut App) {
     }
 }
 
-/// The sidebar section under the rail overlay: the installed panel, or the
-/// section header when none is.
+/// How many maps and saved entries need the user, for the page's tab.
+#[must_use]
+pub fn problem_count(cx: &App) -> usize {
+    panel(cx).map_or(0, |panel| model::problem_count(&panel.read(cx).snapshot))
+}
+
+/// The Map sources page's list: the installed panel, or the section header
+/// when none is.
 #[derive(IntoElement)]
 pub struct SourcesSection;
 

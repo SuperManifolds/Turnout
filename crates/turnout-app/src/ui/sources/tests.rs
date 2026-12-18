@@ -277,20 +277,17 @@ fn a_broken_layer_shows_its_reason(cx: &mut TestAppContext) {
             Some("File not found: /maps/survey.kmz.")
         );
         assert_eq!(
-            window.find("layer-problem-step-1-0").label(),
-            Some(
-                "It was moved or deleted. Put it back, or remove this map and add the file again."
-            )
-        );
-        assert_eq!(
             window.find("layer-problem-text-1-1").label(),
             Some("Can't reach tiles.example.com.")
         );
-        window.click("problem-remove-1-0", cx);
+        assert!(
+            window.try_find("problem-remove-1-0").is_none(),
+            "the row keeps its height: the fix is in the inspector"
+        );
     })
     .expect("the window is open");
 
-    assert_eq!(fake.calls(), vec![Call::RemoveLayer(1, 0)]);
+    assert_eq!(fake.calls(), Vec::new());
 }
 
 #[gpui_kit::test]

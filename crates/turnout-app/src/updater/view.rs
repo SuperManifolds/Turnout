@@ -8,6 +8,7 @@ use gpui::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use turnout_app::ui::style;
 use turnout_updater::{Error, RELEASES_PAGE};
 
 use super::{AutoUpdater, CheckType, FailedStep, UpdateEvent, UpdateStatus};
@@ -169,17 +170,17 @@ impl Render for UpdatePrompt {
         let UpdateStatus::Available { update } = self.updater.read(cx).status() else {
             return div();
         };
-        let theme = cx.theme();
         div()
             .w(px(PROMPT_WIDTH))
             .p(px(PROMPT_PADDING))
             .flex()
             .flex_col()
             .gap(px(PROMPT_GAP))
-            .bg(theme.background)
+            .bg(style::raised(cx))
             .border_1()
-            .border_color(theme.border)
-            .rounded(theme.radius)
+            .border_color(style::hairline(cx))
+            .rounded(px(style::RADIUS_CARD))
+            .shadow_lg()
             .child(
                 div()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -194,6 +195,7 @@ impl Render for UpdatePrompt {
                     .child(
                         Button::new(LATER_ID)
                             .label(LATER_LABEL)
+                            .outline()
                             .on_click(on_updater(&self.updater, AutoUpdater::dismiss)),
                     )
                     .child(
@@ -242,6 +244,7 @@ impl Render for UpdateSettings {
                         Button::new(CHECK_NOW_ID)
                             .label(CHECK_NOW_LABEL)
                             .small()
+                            .outline()
                             .loading(checking)
                             .on_click(on_updater(&self.updater, |updater, cx| {
                                 updater.poll(CheckType::Manual, cx);
@@ -252,6 +255,7 @@ impl Render for UpdateSettings {
                             Button::new(DOWNLOAD_PAGE_ID)
                                 .label(DOWNLOAD_PAGE_LABEL)
                                 .small()
+                                .outline()
                                 .on_click(|_, _, cx| cx.open_url(RELEASES_PAGE)),
                         )
                     }),
