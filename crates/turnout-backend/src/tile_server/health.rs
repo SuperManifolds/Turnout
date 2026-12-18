@@ -2,17 +2,25 @@
 
 use std::path::{Path, PathBuf};
 
-use quick_xml::Reader;
-use quick_xml::events::Event;
 use serde::Serialize;
 
 use crate::server_core::FetchError;
 
-/// Longest server error message kept, in characters. Enough for a sentence,
-/// short enough for a line under a layer row.
-const SERVER_MESSAGE_MAX_CHARS: usize = 200;
-/// Shown when a server's error response has no text at all.
-const EMPTY_SERVER_MESSAGE: &str = "no message";
+mod report;
+
+/// A one-line explanation for the list, plus the server's words for the inspector.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct ServerMessage {
+    pub cause: String,
+    pub detail: String,
+}
+
+// A server can echo request credentials in the response body.
+impl std::fmt::Debug for ServerMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.cause.fmt(f)
+    }
+}
 
 /// Why a layer's tiles aren't drawing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -25,7 +33,7 @@ pub enum LayerProblem {
     /// The server kept limiting requests (429) past the retry budget.
     Throttled,
     /// The server answered with an error message instead of an image.
-    ServerMessage(String),
+    ServerMessage(ServerMessage),
     /// Every tile asked for so far was missing (404), so the layer has drawn nothing.
     NoTilesHere,
     /// The layer's file isn't where it was saved.
@@ -46,14 +54,11 @@ impl LayerProblem {
         }
     }
 
-    /// The problem for a server error `body`: its first line of text, with XML
-    /// or HTML markup stripped.
-    #[must_use]
-    pub fn server_message(body: &str) -> Self {
-        let text = markup_text(body).unwrap_or_else(|| body.to_owned());
-        let line = text.lines().map(str::trim).find(|l| !l.is_empty());
-        let message = line.unwrap_or(EMPTY_SERVER_MESSAGE);
-        LayerProblem::ServerMessage(message.chars().take(SERVER_MESSAGE_MAX_CHARS).collect())
+    pub(super) fn server(cause: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::ServerMessage(ServerMessage {
+            cause: cause.into(),
+            detail: detail.into(),
+        })
     }
 }
 
@@ -64,26 +69,6 @@ impl From<FetchError> for LayerProblem {
             FetchError::Forbidden => LayerProblem::Forbidden,
             FetchError::Throttled => LayerProblem::Throttled,
             FetchError::Failed => LayerProblem::Network,
-        }
-    }
-}
-
-/// The first non-empty text inside a markup `body`, or `None` when the body
-/// isn't markup or has no text.
-fn markup_text(body: &str) -> Option<String> {
-    if !body.trim_start().starts_with('<') {
-        return None;
-    }
-    let mut reader = Reader::from_str(body);
-    loop {
-        let text = match reader.read_event() {
-            Ok(Event::Text(e)) => e.unescape().map_or_default(std::borrow::Cow::into_owned),
-            Ok(Event::CData(e)) => String::from_utf8_lossy(&e.into_inner()).into_owned(),
-            Ok(Event::Eof) | Err(_) => return None,
-            Ok(_) => continue,
-        };
-        if !text.trim().is_empty() {
-            return Some(text);
         }
     }
 }
@@ -176,48 +161,6 @@ mod tests {
         assert_eq!(
             LayerProblem::from(FetchError::Failed),
             LayerProblem::Network
-        );
-    }
-
-    #[test]
-    fn a_wms_service_exception_gives_its_message() {
-        let body = r#"<?xml version="1.0" encoding="UTF-8"?>
-<ServiceExceptionReport version="1.1.1">
-  <ServiceException code="LayerNotDefined">
-    Layer &quot;raudtee&quot; is not defined
-  </ServiceException>
-</ServiceExceptionReport>"#;
-        assert_eq!(
-            LayerProblem::server_message(body),
-            LayerProblem::ServerMessage("Layer \"raudtee\" is not defined".into())
-        );
-    }
-
-    #[test]
-    fn a_cdata_message_and_an_html_page_give_their_text() {
-        let cdata = "<ServiceExceptionReport><ServiceException><![CDATA[msWMSLoadGetMapParams(): missing BBOX]]></ServiceException></ServiceExceptionReport>";
-        assert_eq!(
-            LayerProblem::server_message(cdata),
-            LayerProblem::ServerMessage("msWMSLoadGetMapParams(): missing BBOX".into())
-        );
-        let html = "<html><head><title>502 Bad Gateway</title></head><body></body></html>";
-        assert_eq!(
-            LayerProblem::server_message(html),
-            LayerProblem::ServerMessage("502 Bad Gateway".into())
-        );
-    }
-
-    #[test]
-    fn a_plain_text_message_gives_its_first_line_capped() {
-        let body = format!("\n  Service unavailable: {}\nsecond line", "x".repeat(400));
-        let LayerProblem::ServerMessage(message) = LayerProblem::server_message(&body) else {
-            panic!("a server message");
-        };
-        assert!(message.starts_with("Service unavailable: x"));
-        assert_eq!(message.chars().count(), SERVER_MESSAGE_MAX_CHARS);
-        assert_eq!(
-            LayerProblem::server_message("   "),
-            LayerProblem::ServerMessage(EMPTY_SERVER_MESSAGE.into())
         );
     }
 

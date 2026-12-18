@@ -715,7 +715,7 @@ fn problem_tone(problem: &LayerProblem) -> Tone {
     match problem {
         LayerProblem::Network { .. } | LayerProblem::Throttled => Tone::Warning,
         LayerProblem::Forbidden
-        | LayerProblem::ServerMessage(_)
+        | LayerProblem::ServerMessage { .. }
         | LayerProblem::NoTilesHere
         | LayerProblem::FileMissing(_)
         | LayerProblem::FileUnreadable(_) => Tone::Error,

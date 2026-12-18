@@ -142,7 +142,7 @@ pub enum LayerProblem {
     /// The server answered 429.
     Throttled,
     /// The server answered with an error message instead of a tile.
-    ServerMessage(String),
+    ServerMessage { cause: String, detail: String },
     /// Every request answered 404, so the link or the area is wrong.
     NoTilesHere,
     /// The layer's file is gone.

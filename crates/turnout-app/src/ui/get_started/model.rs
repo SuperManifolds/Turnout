@@ -3,6 +3,7 @@
 
 use std::time::{Duration, SystemTime};
 
+use super::copy;
 use super::seam::Progress;
 use crate::ui::rail::OrmActivity;
 use crate::ui::rail::model::{LinkRow, RECENT};
@@ -65,6 +66,31 @@ impl GetStartedStep {
     /// The numbered steps after the welcome.
     pub fn numbered() -> impl Iterator<Item = Self> {
         Self::ALL.into_iter().skip(1)
+    }
+}
+
+/// A folded step's marker and summary come from the same evidence. Advancing
+/// past the copy or live check alone doesn't complete it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StepOutcome {
+    Done(String),
+    Skipped(&'static str),
+}
+
+impl StepOutcome {
+    pub(super) fn copied(name: Option<&str>) -> Self {
+        match name {
+            Some(name) => Self::Done(format!("“{name}”")),
+            None => Self::Skipped(copy::SKIPPED),
+        }
+    }
+
+    pub(super) fn checked(check: LinkCheck) -> Self {
+        if check.tiles_requested() {
+            Self::Done(copy::ADD_DONE.into())
+        } else {
+            Self::Skipped(copy::ADD_NOT_SEEN)
+        }
     }
 }
 
@@ -246,6 +272,18 @@ mod tests {
         assert_eq!(link_check(Some(&failing), false), LinkCheck::Failing);
         assert!(LinkCheck::Failing.tiles_requested());
         assert!(!LinkCheck::Opened.tiles_requested());
+    }
+
+    #[test]
+    fn opening_a_link_without_requesting_tiles_does_not_complete_the_check() {
+        assert_eq!(
+            StepOutcome::checked(LinkCheck::Opened),
+            StepOutcome::Skipped(copy::ADD_NOT_SEEN)
+        );
+        assert_eq!(
+            StepOutcome::checked(LinkCheck::Loading),
+            StepOutcome::Done(copy::ADD_DONE.into())
+        );
     }
 
     #[test]

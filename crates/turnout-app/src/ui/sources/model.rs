@@ -87,8 +87,8 @@ pub fn problem_note(problem: &LayerProblem, kind: LayerKind) -> ProblemNote {
             "Tiles will fill in more slowly. There's nothing to change.",
             None,
         ),
-        LayerProblem::ServerMessage(message) => note(
-            format!("The map server sent an error: {}.", first_line(message)),
+        LayerProblem::ServerMessage { cause, .. } => note(
+            cause.clone(),
             "Check the link, or pick another map from the same server.",
             None,
         ),
@@ -123,7 +123,7 @@ pub fn path_hint(path: &Path) -> String {
     }
 }
 
-/// The first line of a server or parser message, without a trailing full stop.
+/// The first line of a parser message, without a trailing full stop.
 fn first_line(message: &str) -> &str {
     message
         .lines()
@@ -495,7 +495,10 @@ mod tests {
             },
             LayerProblem::Forbidden,
             LayerProblem::Throttled,
-            LayerProblem::ServerMessage("LayerNotDefined\nmore".into()),
+            LayerProblem::ServerMessage {
+                cause: "Unknown map layer".into(),
+                detail: "LayerNotDefined\nUnknown layer raudtee".into(),
+            },
             LayerProblem::NoTilesHere,
             LayerProblem::FileMissing(PathBuf::from("/maps/survey.kmz")),
             LayerProblem::FileUnreadable("bad zip".into()),
@@ -510,10 +513,7 @@ mod tests {
         let network = problem_note(&problems[0], LayerKind::Xyz);
         assert_eq!(network.text, "Can't reach tiles.example.com.");
         let server = problem_note(&problems[3], LayerKind::Wms);
-        assert_eq!(
-            server.text,
-            "The map server sent an error: LayerNotDefined."
-        );
+        assert_eq!(server.text, "Unknown map layer");
         let missing = problem_note(&problems[5], LayerKind::Kmz);
         assert_eq!(missing.text, "File not found");
         assert_eq!(missing.action, Some(ProblemAction::Locate));

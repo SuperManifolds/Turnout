@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
+use reqwest::StatusCode;
 use tiny_skia::Pixmap;
 use turnout_core::geo::{latlon_to_mercator, tile_bounds};
 
@@ -145,7 +146,7 @@ pub(super) async fn fetch_wms_tile(
     }
     let Some(projection) = TileProjection::for_crs(crs) else {
         tracing::warn!("WMS layer={layer_name}: no definition for {crs}");
-        return Err(LayerProblem::ServerMessage(format!("Turnout can't draw the projection {crs}")));
+        return Err(LayerProblem::server("Unsupported map projection", crs));
     };
     // A tile partly outside the projection's area is outside the layer's coverage.
     let plan = projection.plan(z, x, y).ok_or(LayerProblem::NoTilesHere)?;
@@ -153,13 +154,13 @@ pub(super) async fn fetch_wms_tile(
     let source = decode_image(&bytes)
         .map_err(|e| {
             tracing::warn!("WMS layer={layer_name}: undecodable image: {e}");
-            LayerProblem::ServerMessage(format!("an image Turnout can't read ({e})"))
+            LayerProblem::server_message(&bytes, StatusCode::OK, Some(layer_name))
         })?
         .to_rgba8();
     let mut png = Vec::new();
     plan.warp(&source)
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .map_err(|e| LayerProblem::ServerMessage(format!("an image Turnout can't read ({e})")))?;
+        .map_err(|e| LayerProblem::server("Couldn't draw the tile", e.to_string()))?;
     Ok(png)
 }
 
@@ -176,7 +177,7 @@ async fn get_map(
     let bbox_str = format!("{minx},{miny},{maxx},{maxy}");
     let (width, height) = (width.to_string(), height.to_string());
 
-    let resp = server_core::send_with_retry(|| {
+    let resp = server_core::response_with_retry(|| {
         client.get(base_url).query(&[
             ("service", "WMS"),
             ("version", "1.1.1"),
@@ -204,19 +205,22 @@ async fn get_map(
         .unwrap_or("");
 
     if content_type.contains("xml") || content_type.contains("text") {
-        let bytes = read_body(resp).await?;
-        let problem = LayerProblem::server_message(&String::from_utf8_lossy(&bytes));
+        let bytes = read_body(resp, Some(layer_name)).await?;
+        let problem = LayerProblem::server_message(&bytes, StatusCode::OK, Some(layer_name));
         tracing::warn!("WMS error for layer={layer_name}: {problem:?}");
         return Err(problem);
     }
 
-    read_body(resp).await
+    read_body(resp, Some(layer_name)).await
 }
 
-/// The body of a successful tile response; a connection that drops mid-body is
-/// a network problem.
-async fn read_body(mut resp: reqwest::Response) -> Result<Vec<u8>, LayerProblem> {
-    let oversized = || LayerProblem::ServerMessage("Tile exceeds the size limit".into());
+/// Read a bounded body, including service exceptions sent with an HTTP error.
+async fn read_body(
+    mut resp: reqwest::Response,
+    layer: Option<&str>,
+) -> Result<Vec<u8>, LayerProblem> {
+    let status = resp.status();
+    let oversized = || LayerProblem::server("Tile exceeds the size limit", "");
     let length = resp.content_length().unwrap_or_default();
     if length > MAX_TILE_BYTES as u64 {
         return Err(oversized());
@@ -230,6 +234,9 @@ async fn read_body(mut resp: reqwest::Response) -> Result<Vec<u8>, LayerProblem>
             return Err(oversized());
         }
         body.extend_from_slice(&chunk);
+    }
+    if !status.is_success() || status == StatusCode::NO_CONTENT {
+        return Err(LayerProblem::server_message(&body, status, layer));
     }
     Ok(body)
 }
@@ -257,7 +264,7 @@ pub(super) async fn fetch_xyz_tile(
         .replace("{y}", &y.to_string())
         .replace("{q}", &xyz_to_quadkey(z, x, y));
 
-    let resp = match server_core::send_with_retry(|| {
+    let resp = match server_core::response_with_retry(|| {
         client.get(&url).header("User-Agent", "Mozilla/5.0")
     })
     .await
@@ -277,7 +284,7 @@ pub(super) async fn fetch_xyz_tile(
         }
     };
 
-    read_body(resp).await
+    read_body(resp, None).await
 }
 
 pub(super) async fn fetch_arcgis_tile(
@@ -288,12 +295,12 @@ pub(super) async fn fetch_arcgis_tile(
 ) -> Result<Vec<u8>, LayerProblem> {
     let url = format!("{base_url}/{service_name}/MapServer/tile/{z}/{y}/{x}");
 
-    let resp = server_core::send_with_retry(|| client.get(&url))
+    let resp = server_core::response_with_retry(|| client.get(&url))
         .await
         .map_err(|e| {
             tracing::warn!("ArcGIS fetch for {url} gave up: {e:?}");
             LayerProblem::from(e)
         })?;
 
-    read_body(resp).await
+    read_body(resp, None).await
 }

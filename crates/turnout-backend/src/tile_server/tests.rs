@@ -147,8 +147,63 @@ fn a_wms_error_gives_the_servers_message() {
         get_tile(&group, IMAGE_X).await;
         assert_eq!(
             group.layer_health(id).problem,
-            Some(LayerProblem::ServerMessage(
-                "Layer \"raudtee\" is not defined".into()
+            Some(LayerProblem::server(
+                "The map server doesn't know layer raudtee",
+                "Layer \"raudtee\" is not defined"
+            ))
+        );
+    });
+}
+
+#[test]
+fn remote_tiles_report_exceptions_even_with_success_status() {
+    runtime().block_on(async {
+        const ARC: &str = r#"{"error":{"code":499,"message":"Token required"}}"#;
+        const WMTS: &str = r#"<ExceptionReport><Exception exceptionCode="TileOutOfRange">
+            <ExceptionText>Tile column exceeds limit</ExceptionText>
+            </Exception></ExceptionReport>"#;
+        let app = Router::new()
+            .route(
+                "/RailNetwork/MapServer/tile/{z}/{y}/{x}",
+                get(|| async { ARC }),
+            )
+            .route(
+                "/wmts",
+                get(|| async { ([("content-type", "image/png")], WMTS) }),
+            )
+            .route("/empty", get(|| async { StatusCode::NO_CONTENT }));
+        let (port, _running) = serve(app).await;
+        let base = format!("http://127.0.0.1:{port}");
+        let group = group_server().await;
+        let arc =
+            group.add_arcgis_layer(base.clone(), "RailNetwork".into(), "Railway network".into());
+        let wmts =
+            group.add_xyz_layer_with_kind(format!("{base}/wmts"), "Topo".into(), LayerKind::Wmts);
+        let empty = group.add_xyz_layer_with_kind(
+            format!("{base}/empty"),
+            "CartoMetro London".into(),
+            LayerKind::Xyz,
+        );
+        get_tile(&group, IMAGE_X).await;
+        assert_eq!(
+            group.layer_health(arc).problem,
+            Some(LayerProblem::server(
+                "Access key required",
+                "Token required"
+            ))
+        );
+        assert_eq!(
+            group.layer_health(wmts).problem,
+            Some(LayerProblem::server(
+                "Tile outside the map's coverage",
+                "Tile column exceeds limit"
+            ))
+        );
+        assert_eq!(
+            group.layer_health(empty).problem,
+            Some(LayerProblem::server(
+                "No tile returned",
+                "HTTP 204 No Content"
             ))
         );
     });

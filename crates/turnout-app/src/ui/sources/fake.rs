@@ -363,7 +363,10 @@ pub fn demo() -> FakeSources {
                 "Land use",
                 LayerKind::ArcGis,
                 0.7,
-                Some(LayerProblem::ServerMessage("Service unavailable".into())),
+                Some(LayerProblem::ServerMessage {
+                    cause: "Map service unavailable".into(),
+                    detail: "HTTP 503 Service Unavailable".into(),
+                }),
             ),
             demo_layer(
                 2,

@@ -28,6 +28,7 @@ pub const COPIED: &str = "Copied";
 pub const COPIED_NOTE: &str = "This link keeps the settings you picked. If you change them in Turnout later, this source in the game stays the same. Copy a new link and add it as another source instead.";
 pub const LINK_LABEL: &str = "Link for NIMBY Rails";
 pub const UNAVAILABLE_TITLE: &str = "The rail overlay can't draw on this computer";
+pub const COMPLETED: &str = "Completed";
 pub const SKIPPED: &str = "Skipped";
 
 pub const ADD_TITLE: &str = "Add it in NIMBY Rails";

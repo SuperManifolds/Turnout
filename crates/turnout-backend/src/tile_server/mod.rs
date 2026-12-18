@@ -30,7 +30,7 @@ mod tests;
 
 pub use activity::NimbyActivity;
 pub(crate) use file::FileLayer;
-pub use health::{LayerHealth, LayerProblem};
+pub use health::{LayerHealth, LayerProblem, ServerMessage};
 
 use activity::ServedClock;
 use cache::{RemoteCache, layer_key};
@@ -790,7 +790,11 @@ async fn remote_layer_tile(
 ) -> Result<Pixmap, LayerProblem> {
     let decode = |bytes: &[u8]| {
         fetch::decode_remote_bytes(bytes).ok_or_else(|| {
-            LayerProblem::ServerMessage("The server did not return a readable image".into())
+            let layer = match req {
+                RemoteReq::Wms(_, name, _) => Some(name.as_str()),
+                _ => None,
+            };
+            LayerProblem::server_message(bytes, StatusCode::OK, layer)
         })
     };
     if let Some(cached) = get_remote_cached(state, id, z, x, y) {

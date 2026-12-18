@@ -256,6 +256,35 @@ fn customize_is_a_sub_page_with_a_way_back(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_row_shows_the_cause_and_the_inspector_keeps_the_server_message(cx: &mut TestAppContext) {
+    let mut snapshot = tracing_source().snapshot();
+    let cause = "The map server doesn't know layer raudtee";
+    let detail = "msWMSLoadGetMapParams(): WMS server error.\nInvalid layer(s) given in the LAYERS parameter";
+    let map = &mut snapshot.sources[0].layers[0];
+    map.kind = LayerKind::Wms;
+    map.name = "Raudtee".into();
+    map.problem = Some(LayerProblem::ServerMessage {
+        cause: cause.into(),
+        detail: detail.into(),
+    });
+    let window = open(
+        cx,
+        finished_guide(),
+        Rc::new(FakeSources::new(snapshot)),
+        FakeRailBackend::new(),
+    );
+    click_tab(cx, window, Page::MapSources);
+    assert_eq!(
+        label(cx, window, "layer-problem-text-1-1").as_deref(),
+        Some(cause)
+    );
+    click(cx, window, "layer-problem-text-1-1");
+    let alert = label(cx, window, INSPECTOR_PROBLEM_ID).expect("inspector shows a problem");
+    assert!(alert.starts_with(cause));
+    assert!(alert.contains(detail));
+}
+
+#[gpui_kit::test]
 fn the_sources_tab_counts_problems_and_the_inspector_fixes_the_selected_map(
     cx: &mut TestAppContext,
 ) {

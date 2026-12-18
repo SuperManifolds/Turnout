@@ -303,6 +303,21 @@ pub async fn send_with_retry<F>(build: F) -> Result<reqwest::Response, FetchErro
 where
     F: Fn() -> reqwest::RequestBuilder,
 {
+    let response = response_with_retry(build).await?;
+    if response.status().is_success() {
+        Ok(response)
+    } else {
+        Err(FetchError::Failed)
+    }
+}
+
+/// Like [`send_with_retry`], but retains the last HTTP error response for
+/// callers that can read a service exception. The special 403, 404 and 429
+/// outcomes still carry their own retry and recovery semantics.
+pub(crate) async fn response_with_retry<F>(build: F) -> Result<reqwest::Response, FetchError>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
     let mut delay = INITIAL_RETRY_DELAY;
     for attempt in 0..=MAX_RETRIES {
         match build().send().await {
@@ -326,7 +341,8 @@ where
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(MAX_RETRY_DELAY);
             }
-            _ => return Err(FetchError::Failed),
+            Ok(resp) => return Ok(resp),
+            Err(_) => return Err(FetchError::Failed),
         }
     }
     Err(FetchError::Failed)

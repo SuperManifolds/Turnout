@@ -1,5 +1,5 @@
 //! The guide's view: a pinned header, then the welcome or the five steps, the
-//! current one open and the ones passed folded to a tick and one line. Also
+//! current one open and the ones passed folded to a marker and one line. Also
 //! the two cards the sidebar shows when the guide is closed: the
 //! existing-user banner and "Finish setting up".
 
@@ -13,13 +13,13 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_f
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, HighlightStyle,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString, Stateful,
+    InteractiveElement, IntoElement, ParentElement, Render, Role, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledText, Subscription, TestSupportExt, Window, div, px,
 };
 use serde_json::Value;
 
 use super::copy;
-use super::model::{self, GetStartedStep, LinkCheck};
+use super::model::{self, GetStartedStep, LinkCheck, StepOutcome};
 use super::state::GetStartedState;
 use crate::ui::alert::Alert;
 use crate::ui::help::ReportProblem;
@@ -241,29 +241,46 @@ impl GetStartedView {
             .items_center()
             .justify_center()
             .text_xs();
-        let marker = if passed {
-            marker
-                .bg(theme.success)
-                .text_color(theme.success_foreground)
-                .child(Icon::new(IconName::Check).xsmall())
-        } else if open {
-            marker
-                .bg(theme.primary)
-                .text_color(theme.primary_foreground)
-                .child(index.to_string())
-        } else {
-            marker
-                .border_1()
-                .border_color(theme.border)
-                .text_color(theme.muted_foreground)
-                .child(index.to_string())
+        let outcome = passed.then(|| self.outcome(step, cx)).flatten();
+        let mut label = SharedString::from(title(step));
+        let (marker, summary) = match outcome {
+            Some(StepOutcome::Done(summary)) => {
+                label = format!("{}. {}", title(step), copy::COMPLETED).into();
+                let tick = marker
+                    .bg(theme.success)
+                    .text_color(theme.success_foreground)
+                    .child(Icon::new(IconName::Check).xsmall());
+                (tick, Some(summary))
+            }
+            Some(StepOutcome::Skipped(summary)) => {
+                label = format!("{}. {}", title(step), copy::SKIPPED).into();
+                let dash = marker
+                    .bg(theme.muted)
+                    .text_color(style::muted_text(cx))
+                    .child(Icon::new(IconName::Minus).xsmall());
+                (dash, Some(summary.to_owned()))
+            }
+            None if open => (
+                marker
+                    .bg(theme.primary)
+                    .text_color(theme.primary_foreground)
+                    .child(index.to_string()),
+                None,
+            ),
+            None => (
+                marker
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_color(theme.muted_foreground)
+                    .child(index.to_string()),
+                None,
+            ),
         };
-        let summary = passed.then(|| self.summary(step, cx)).flatten();
         let state = self.state.clone();
         let header = h_flex()
             .id(indexed_id(STEP_ID, index))
             .test_support()
-            .aria_label(title(step))
+            .aria_label(label)
             .gap(px(ROW_GAP))
             .items_start()
             .child(marker)
@@ -280,6 +297,7 @@ impl GetStartedView {
             )
             .when(passed, |header| {
                 header
+                    .role(Role::Button)
                     .cursor_pointer()
                     .on_click(move |_, _, cx| state.update(cx, |state, cx| state.revisit(step, cx)))
             });
@@ -298,37 +316,31 @@ impl GetStartedView {
             .into_any_element()
     }
 
-    /// The one line a passed step folds to.
-    fn summary(&self, step: GetStartedStep, cx: &App) -> Option<String> {
+    fn outcome(&self, step: GetStartedStep, cx: &App) -> Option<StepOutcome> {
         let rail = self.rail.as_ref().map(|rail| rail.read(cx));
         match step {
             GetStartedStep::PickView => rail.map(|rail| {
-                rail_model::active_preset(rail.options())
-                    .map_or(copy::CUSTOM_VIEW, |card| card.label)
-                    .to_owned()
+                let preset = rail_model::active_preset(rail.options())
+                    .map_or(copy::CUSTOM_VIEW, |card| card.label);
+                StepOutcome::Done(preset.into())
             }),
-            GetStartedStep::CopyLink => Some(rail.and_then(RailState::copied).map_or_else(
-                || copy::SKIPPED.to_owned(),
-                |link| format!("“{}”", link.name),
+            GetStartedStep::CopyLink => Some(StepOutcome::copied(
+                rail.and_then(RailState::copied)
+                    .map(|link| link.name.as_str()),
             )),
-            GetStartedStep::AddInNimby => Some(
-                if rail.is_some_and(|rail| link_check(rail, false).tiles_requested()) {
-                    copy::ADD_DONE
-                } else {
-                    copy::ADD_NOT_SEEN
-                }
-                .to_owned(),
-            ),
-            GetStartedStep::KeepRunning => Some(
-                if !crate::ui::notices::keep_running(cx) {
+            GetStartedStep::AddInNimby => Some(StepOutcome::checked(
+                rail.map_or(LinkCheck::Waiting, |rail| link_check(rail, false)),
+            )),
+            GetStartedStep::KeepRunning => {
+                let summary = if !crate::ui::notices::keep_running(cx) {
                     copy::KEEP_DONE_QUIT
                 } else if self.os(cx) == LaunchOs::MacOs {
                     copy::KEEP_DONE_MAC
                 } else {
                     copy::KEEP_DONE
-                }
-                .to_owned(),
-            ),
+                };
+                Some(StepOutcome::Done(summary.into()))
+            }
             GetStartedStep::Welcome | GetStartedStep::Report => None,
         }
     }

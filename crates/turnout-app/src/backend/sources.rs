@@ -307,7 +307,10 @@ fn problem(problem: tile_server::LayerProblem, source_url: Option<&str>) -> Laye
         },
         tile_server::LayerProblem::Forbidden => LayerProblem::Forbidden,
         tile_server::LayerProblem::Throttled => LayerProblem::Throttled,
-        tile_server::LayerProblem::ServerMessage(message) => LayerProblem::ServerMessage(message),
+        tile_server::LayerProblem::ServerMessage(message) => LayerProblem::ServerMessage {
+            cause: message.cause,
+            detail: message.detail,
+        },
         tile_server::LayerProblem::NoTilesHere => LayerProblem::NoTilesHere,
         tile_server::LayerProblem::FileMissing(path) => LayerProblem::FileMissing(path),
         tile_server::LayerProblem::FileUnreadable(reason) => LayerProblem::FileUnreadable(reason),

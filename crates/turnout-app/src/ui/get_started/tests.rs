@@ -245,6 +245,35 @@ fn a_first_run_shows_each_step(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn skipped_steps_can_be_revisited_and_completed(cx: &mut TestAppContext) {
+    let rail = FakeRailBackend::new();
+    let window = open(cx, FakeGetStarted::first_run(), Rc::clone(&rail));
+    click(cx, window, START_ID);
+    click(cx, window, NEXT_ID);
+    click(cx, window, NEXT_ID);
+    click(cx, window, NEXT_ID);
+    let check = |cx: &mut TestAppContext, status: &str| {
+        for step in [GetStartedStep::CopyLink, GetStartedStep::AddInNimby] {
+            assert_eq!(
+                label(cx, window, indexed_id(STEP_ID, usize::from(step.index()))),
+                Some(format!("{}. {status}", title(step)))
+            );
+        }
+    };
+    check(cx, copy::SKIPPED);
+
+    click(cx, window, indexed_id(STEP_ID, 2));
+    click(cx, window, COPY_ID);
+    click(cx, window, NEXT_ID);
+    let query = &rail.orm_links()[0].query;
+    rail.set_activity(vec![activity(query, true, true, false)]);
+    cx.update(rail::refresh);
+    cx.run_until_parked();
+    click(cx, window, NEXT_ID);
+    check(cx, copy::COMPLETED);
+}
+
+#[gpui_kit::test]
 fn step_three_names_every_control_in_the_game(cx: &mut TestAppContext) {
     let rail = FakeRailBackend::new();
     let window = open(cx, FakeGetStarted::first_run(), Rc::clone(&rail));

@@ -175,12 +175,16 @@ fn problem(
         )
     });
     let label = format!("{}. {}", note.text.trim_end_matches('.'), note.next_step);
-    let alert = Alert::new(INSPECTOR_PROBLEM_ID, problem_tone(problem), note.text)
-        .body(note.next_step)
-        .accessible_label(label);
+    let alert =
+        Alert::new(INSPECTOR_PROBLEM_ID, problem_tone(problem), note.text).body(note.next_step);
     let alert = match problem {
-        LayerProblem::FileMissing(path) => alert.path(model::path_hint(path)),
-        _ => alert,
+        LayerProblem::FileMissing(path) => {
+            alert.path(model::path_hint(path)).accessible_label(label)
+        }
+        LayerProblem::ServerMessage { detail, .. } if !detail.is_empty() => alert
+            .note(detail.clone())
+            .accessible_label(format!("{label} {detail}")),
+        _ => alert.accessible_label(label),
     };
     let alert = match fix {
         Some(fix) => alert.action(fix),
