@@ -8,7 +8,7 @@ use crate::server_core::{self, UnpoisonExt};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use lru::LruCache;
@@ -17,8 +17,19 @@ use tokio::sync::watch;
 use tower_http::cors::CorsLayer;
 use turnout_core::kml::OverlayData;
 
+mod activity;
+mod cache;
 mod fetch;
+mod health;
 mod render;
+#[cfg(test)]
+mod tests;
+
+pub use activity::NimbyActivity;
+pub use health::{LayerHealth, LayerProblem};
+
+use activity::ServedClock;
+use cache::RemoteCache;
 
 use fetch::{
     RemoteReq, decode_remote_bytes, decoded_to_pixmap, fetch_arcgis_tile, fetch_wms_tile,
@@ -28,7 +39,9 @@ use render::render_tile;
 
 const TILE_SIZE: u32 = 256;
 const RENDER_CACHE_CAPACITY: usize = 512;
-const REMOTE_CACHE_CAPACITY: usize = 2048;
+/// Budget for one group server's decoded remote tiles, in pixel bytes: 64 tiles
+/// of 256x256 RGBA.
+const REMOTE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Max cached open `MBTiles` read connections; bounds file descriptors when many
 /// distinct `MBTiles` layers are added. Evicting closes the connection once unused.
 const MBTILES_CONN_CACHE: usize = 16;
@@ -38,6 +51,10 @@ const HTTP_TIMEOUT_SECS: u64 = 15;
 /// Substring unique to Apple's satellite tile host, used to tell a satellite Apple
 /// layer from a standard-map one when a layer is added.
 pub const APPLE_SAT_MARKER: &str = "sat-cdn";
+/// Request header the app's own map sends with [`PREVIEW_HEADER_VALUE`], so its
+/// requests aren't counted as NIMBY Rails loading tiles.
+pub const PREVIEW_HEADER: &str = "x-turnout-preview";
+pub const PREVIEW_HEADER_VALUE: &str = "1";
 
 const WEB_MERCATOR_EXTENT: (f64, f64, f64, f64) = (-180.0, -85.051_129, 180.0, 85.051_129);
 
@@ -166,7 +183,6 @@ impl Layer {
 }
 
 type DecodedTile = (Vec<u8>, u32, u32);
-type RemoteCache = LruCache<(u32, u8, u32, u32), DecodedTile>;
 
 pub struct TileState {
     pub(crate) layers: RwLock<Vec<Layer>>,
@@ -177,7 +193,12 @@ pub struct TileState {
     /// modest traffic); `Bytes` so a hit shares the buffer instead of copying.
     render_cache: server_core::TileCache<(u8, u32, u32)>,
     remote_cache: Mutex<RemoteCache>,
-    pub(crate) error_layers: Mutex<std::collections::HashSet<u32>>,
+    /// Each layer's health, keyed by layer id. A layer with no entry has fetched
+    /// nothing yet and has no problem.
+    pub(crate) health: Mutex<HashMap<u32, LayerHealth>>,
+    /// When NIMBY Rails last read the `TileJSON` and last loaded a tile.
+    nimby_tilejson: ServedClock,
+    nimby_tile: ServedClock,
     next_id: Mutex<u32>,
     port: u16,
     http: reqwest::Client,
@@ -272,11 +293,16 @@ impl ServerHandle {
     }
 
     /// Adds a saved layer whose source couldn't be restored (a missing file, an
-    /// `MBTiles` that won't open), marked as a problem. It draws nothing, keeps
-    /// its place, name and settings, and is saved back like any other layer, so
-    /// the user can fix or remove it instead of losing it.
+    /// `MBTiles` that won't open), with `problem` saying why. It draws nothing,
+    /// keeps its place, name and settings, and is saved back like any other layer,
+    /// so the user can fix or remove it instead of losing it.
     #[must_use]
-    pub fn add_unavailable_layer(&self, source: SourceDef, display_name: String) -> u32 {
+    pub fn add_unavailable_layer(
+        &self,
+        source: SourceDef,
+        display_name: String,
+        problem: LayerProblem,
+    ) -> u32 {
         let id = self.next_id();
         self.push_layer(Layer {
             id,
@@ -286,7 +312,11 @@ impl ServerHandle {
             opacity: 1.0,
             source,
         });
-        self.state.error_layers.lock().unpoison().insert(id);
+        self.state
+            .health
+            .lock()
+            .unpoison()
+            .insert(id, LayerHealth::unavailable(problem));
         id
     }
 
@@ -304,6 +334,7 @@ impl ServerHandle {
         drop(layers);
         if removed {
             self.state.runtime.write().unpoison().remove(&id);
+            self.state.health.lock().unpoison().remove(&id);
             self.evict_remote_cache(id);
             self.clear_cache();
         }
@@ -319,6 +350,7 @@ impl ServerHandle {
         let layer = layers.remove(idx);
         drop(layers);
         let runtime = self.state.runtime.write().unpoison().remove(&id);
+        self.state.health.lock().unpoison().remove(&id);
         self.clear_cache();
         Some((layer, runtime))
     }
@@ -349,6 +381,7 @@ impl ServerHandle {
             *next = layer.id + 1;
         }
         drop(next);
+        self.state.health.lock().unpoison().remove(&layer.id);
         if let Some(rt) = runtime {
             self.state.runtime.write().unpoison().insert(layer.id, rt);
         }
@@ -421,13 +454,31 @@ impl ServerHandle {
     }
 
     pub fn evict_remote_cache(&self, layer_id: u32) {
-        let mut cache = self.state.remote_cache.lock().unpoison();
-        let keys: Vec<_> = cache.iter()
-            .filter(|((lid, ..), _)| *lid == layer_id)
-            .map(|(k, _)| *k)
-            .collect();
-        for key in keys {
-            cache.pop(&key);
+        self.state
+            .remote_cache
+            .lock()
+            .unpoison()
+            .evict_layer(layer_id);
+    }
+
+    /// The health of layer `id`; a layer that has fetched nothing yet is healthy.
+    #[must_use]
+    pub fn layer_health(&self, id: u32) -> LayerHealth {
+        self.state
+            .health
+            .lock()
+            .unpoison()
+            .get(&id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// When NIMBY Rails last read this group's `TileJSON` and loaded its tiles.
+    #[must_use]
+    pub fn nimby_activity(&self) -> NimbyActivity {
+        NimbyActivity {
+            tilejson: self.state.nimby_tilejson.get(),
+            tile: self.state.nimby_tile.get(),
         }
     }
 }
@@ -438,20 +489,22 @@ impl ServerHandle {
 pub async fn start(port: u16) -> Result<ServerHandle, server_core::BindError> {
     let listener = server_core::bind_with_retry(port).await?;
     let state = new_state(port);
-
-    let app = Router::new()
-        .route("/tilejson.json", get(serve_tilejson))
-        .route("/{z}/{x}/{y}", get(serve_tile))
-        .layer(CorsLayer::permissive())
-        .with_state(Arc::clone(&state));
-
-    let shutdown_tx = server_core::spawn_with_shutdown(listener, app);
+    let shutdown_tx = server_core::spawn_with_shutdown(listener, router(Arc::clone(&state)));
 
     Ok(ServerHandle {
         port,
         state,
         shutdown_tx,
     })
+}
+
+/// A group server's routes over `state`.
+fn router(state: Arc<TileState>) -> Router {
+    Router::new()
+        .route("/tilejson.json", get(serve_tilejson))
+        .route("/{z}/{x}/{y}", get(serve_tile))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
 }
 
 /// A handle with layer state and no listener, for tests of the layer and
@@ -471,8 +524,10 @@ fn new_state(port: u16) -> Arc<TileState> {
         layers: RwLock::new(Vec::new()),
         runtime: RwLock::new(HashMap::new()),
         render_cache: server_core::TileCache::new(RENDER_CACHE_CAPACITY, 1),
-        remote_cache: server_core::lru_cache(REMOTE_CACHE_CAPACITY),
-        error_layers: Mutex::new(std::collections::HashSet::new()),
+        remote_cache: Mutex::new(RemoteCache::new(REMOTE_CACHE_BYTES)),
+        health: Mutex::new(HashMap::new()),
+        nimby_tilejson: ServedClock::default(),
+        nimby_tile: ServedClock::default(),
         next_id: Mutex::new(0),
         port,
         http: reqwest::Client::builder()
@@ -516,9 +571,20 @@ fn decode_images(data: &OverlayData) -> Vec<DecodedImage> {
 }
 
 
+/// True when the app's own map sent the request.
+fn is_preview(headers: &HeaderMap) -> bool {
+    headers
+        .get(PREVIEW_HEADER)
+        .is_some_and(|v| v == PREVIEW_HEADER_VALUE)
+}
+
 async fn serve_tilejson(
     State(state): State<Arc<TileState>>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    if !is_preview(&headers) {
+        state.nimby_tilejson.mark();
+    }
     let port = state.port;
     let tile_url = format!("http://127.0.0.1:{port}/{{z}}/{{x}}/{{y}}");
 
@@ -567,10 +633,14 @@ async fn serve_tilejson(
 async fn serve_tile(
     Path((z, x, y)): Path<(u8, u32, u32)>,
     State(state): State<Arc<TileState>>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     let max_coord = 1u32 << z.min(MAX_ZOOM);
     if z > MAX_ZOOM || x >= max_coord || y >= max_coord {
         return (StatusCode::BAD_REQUEST, [("content-type", "text/plain")], Bytes::from_static(b"invalid tile coordinates"));
+    }
+    if !is_preview(&headers) {
+        state.nimby_tile.mark();
     }
 
     if let Some(png) = state.render_cache.get(&(z, x, y)) {
@@ -619,34 +689,9 @@ async fn serve_tile(
         (reqs, local)
     };
 
-    let fetches = remote_requests.iter().map(|(id, req)| {
-        let client = &state.http;
-        let id = *id;
-        let state_ref = &state;
-        async move {
-            if let Some(cached) = get_remote_cached(state_ref, id, z, x, y) {
-                return (id, decoded_to_pixmap(&cached));
-            }
-            let bytes = match req {
-                RemoteReq::Wms(url, layer, crs) => fetch_wms_tile(client, url, layer, crs, z.into(), x, y).await,
-                RemoteReq::ArcGis(url, svc) => fetch_arcgis_tile(client, url, svc, z.into(), x, y).await,
-                RemoteReq::Xyz(tpl) => fetch_xyz_tile(client, tpl, z.into(), x, y).await,
-            };
-            if let Some(b) = bytes {
-                state_ref.error_layers.lock().unpoison().remove(&id);
-                if let Some(decoded) = decode_remote_bytes(&b) {
-                    let pixmap = decoded_to_pixmap(&decoded);
-                    put_remote_cached(state_ref, id, z, x, y, decoded);
-                    (id, pixmap)
-                } else {
-                    (id, None)
-                }
-            } else {
-                state_ref.error_layers.lock().unpoison().insert(id);
-                (id, None)
-            }
-        }
-    });
+    let fetches = remote_requests
+        .iter()
+        .map(|(id, req)| remote_layer_tile(&state, *id, req, z, x, y));
     let fetch_results: Vec<(u32, Option<Pixmap>)> = futures::future::join_all(fetches)
         .await
         .into_iter()
@@ -667,3 +712,38 @@ async fn serve_tile(
     (StatusCode::OK, [("content-type", "image/png")], png)
 }
 
+/// Layer `id`'s tile from the remote cache, else fetched, with the fetch's
+/// outcome recorded in the layer's health.
+async fn remote_layer_tile(
+    state: &TileState,
+    id: u32,
+    req: &RemoteReq,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> (u32, Option<Pixmap>) {
+    if let Some(cached) = get_remote_cached(state, id, z, x, y) {
+        return (id, decoded_to_pixmap(&cached));
+    }
+    let client = &state.http;
+    let fetched = match req {
+        RemoteReq::Wms(url, layer, crs) => {
+            fetch_wms_tile(client, url, layer, crs, z.into(), x, y).await
+        }
+        RemoteReq::ArcGis(url, svc) => fetch_arcgis_tile(client, url, svc, z.into(), x, y).await,
+        RemoteReq::Xyz(tpl) => fetch_xyz_tile(client, tpl, z.into(), x, y).await,
+    };
+    state
+        .health
+        .lock()
+        .unpoison()
+        .entry(id)
+        .or_default()
+        .record(fetched.as_ref().map(|_| ()));
+    let Some(decoded) = fetched.as_deref().ok().and_then(decode_remote_bytes) else {
+        return (id, None);
+    };
+    let pixmap = decoded_to_pixmap(&decoded);
+    put_remote_cached(state, id, z, x, y, decoded);
+    (id, pixmap)
+}

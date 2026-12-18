@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::server_core::UnpoisonExt;
 use crate::store::SettingsStore;
-use crate::tile_server::{self, LayerKind, SourceDef};
+use crate::tile_server::{self, LayerKind, LayerProblem, SourceDef};
 
 use super::{MAX_GROUP_ID, OverlayState, parse_overlay_file, port_for_id};
 
@@ -358,7 +358,8 @@ fn restore_layer(handle: &tile_server::ServerHandle, layer: &SavedLayer, apple: 
                         path: path.clone(),
                         max_zoom: tile_server::MAX_ZOOM,
                     };
-                    handle.add_unavailable_layer(source, layer.name.clone())
+                    let problem = LayerProblem::for_file(path, e.to_string());
+                    handle.add_unavailable_layer(source, layer.name.clone(), problem)
                 }
             }
         }
@@ -388,6 +389,7 @@ fn restore_file_layer(
         handle.add_unavailable_layer(
             SourceDef::file(kind, Some(path.to_owned())),
             layer.name.clone(),
+            LayerProblem::for_file(path, reason),
         )
     })
 }
@@ -553,6 +555,15 @@ pub(super) mod tests {
             .unwrap_or_else(|| panic!("no layer {name}"))
     }
 
+    /// Each layer's problem, in layer order.
+    fn problems(handle: &tile_server::ServerHandle) -> Vec<Option<LayerProblem>> {
+        let layers = handle.state.layers.read().unpoison();
+        layers
+            .iter()
+            .map(|l| handle.layer_health(l.id).problem)
+            .collect()
+    }
+
     fn ids(saved: &[Option<u32>]) -> Vec<Option<u32>> {
         allocate_group_ids(saved, &HashSet::new(), 0)
     }
@@ -659,19 +670,26 @@ pub(super) mod tests {
         let store = fixture();
         let state = restore_detached(stored(&store));
         let groups = state.groups.lock().unpoison();
-        let reference = &groups[0];
-        let problems = reference.handle.state.error_layers.lock().unpoison().len();
+        let missing = |path: &str| Some(LayerProblem::FileMissing(path.into()));
         assert_eq!(
-            problems, 3,
+            problems(&groups[0].handle),
+            vec![
+                missing("/Users/ingrid/Documents/NIMBY/bybanen-2030.kmz"),
+                missing("/Users/ingrid/Documents/NIMBY/kommuner/kommuner.shp"),
+                missing("/Users/ingrid/Documents/NIMBY/stations.geojson"),
+            ],
             "the missing KMZ, Shapefile and GeoJSON stay as problems"
         );
-        let mbtiles = &groups[3];
         assert_eq!(
-            mbtiles.handle.layer_count(),
-            4,
+            problems(&groups[3].handle),
+            vec![
+                None,
+                None,
+                None,
+                missing("/Volumes/Archive/tiles/bergen-2019.mbtiles"),
+            ],
             "the MBTiles on an unmounted drive is kept"
         );
-        assert_eq!(mbtiles.handle.state.error_layers.lock().unpoison().len(), 1);
         drop(groups);
 
         // The user edits something else: the next save still writes them back.

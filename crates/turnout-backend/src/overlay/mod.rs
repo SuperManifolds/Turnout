@@ -7,7 +7,7 @@ use crate::error::{CommandError, CommandResult};
 use crate::orm_tiles;
 use crate::server_core::UnpoisonExt;
 use crate::store::SettingsStore;
-use crate::tile_server::{self, LayerKind, SourceDef};
+use crate::tile_server::{self, LayerKind, LayerProblem, SourceDef};
 use crate::wms;
 
 mod persist;
@@ -45,7 +45,8 @@ pub struct LayerInfo {
     pub visible: bool,
     pub opacity: f32,
     pub bbox: [f64; 4],
-    pub has_errors: bool,
+    /// Why the layer isn't drawing, or `None` while it is.
+    pub problem: Option<LayerProblem>,
     pub source_url: Option<String>,
 }
 
@@ -692,7 +693,7 @@ fn build_status(groups: &[TileGroup]) -> OverlayStatus {
     OverlayStatus {
         groups: groups.iter().map(|g| {
             let layers = g.handle.state.layers.read().unpoison();
-            let errors = g.handle.state.error_layers.lock().unpoison();
+            let health = g.handle.state.health.lock().unpoison();
             GroupInfo {
                 id: g.id,
                 name: g.name.clone(),
@@ -720,7 +721,7 @@ fn build_status(groups: &[TileGroup]) -> OverlayStatus {
                         visible: l.visible,
                         opacity: l.opacity,
                         bbox: [l.bbox.1, l.bbox.0, l.bbox.3, l.bbox.2],
-                        has_errors: errors.contains(&l.id),
+                        problem: health.get(&l.id).and_then(|h| h.problem.clone()),
                         source_url,
                     }
                 }).collect(),
