@@ -7,11 +7,13 @@ use gpui_kit::{
     Styled, TestSupportExt, div, px,
 };
 
-const PAGE_GAP: f32 = 20.0;
-const HEADER_GAP: f32 = 4.0;
-const ROW_GAP: f32 = 6.0;
-const ROW_CONTROL_GAP: f32 = 16.0;
-const ROW_PADDING_Y: f32 = 12.0;
+use crate::ui::style;
+
+const PAGE_GAP: f32 = style::SPACE_LG;
+const HEADER_GAP: f32 = style::SPACE_XS;
+const ROW_GAP: f32 = style::SPACE_SM;
+const ROW_CONTROL_GAP: f32 = style::SPACE_XL;
+const ROW_PADDING_Y: f32 = style::SPACE_LG;
 const TEXT_MAX_WIDTH: f32 = 460.0;
 
 /// The page: its title, its one-line purpose, an optional status on the right
@@ -31,7 +33,7 @@ pub fn page(
                 .gap(px(HEADER_GAP))
                 .child(
                     div()
-                        .text_lg()
+                        .text_size(px(style::TEXT_DIALOG_TITLE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(title.into()),
                 )
@@ -85,21 +87,13 @@ fn text_block(
         .min_w_0()
         .max_w(px(TEXT_MAX_WIDTH))
         .gap(px(HEADER_GAP))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .child(title.into()),
-        )
+        .child(style::label(title))
         .child(muted(description, cx))
 }
 
 /// Secondary text: explanations and hints.
 pub fn muted(text: impl Into<SharedString>, cx: &App) -> Div {
-    div()
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(text.into())
+    style::secondary(text, cx)
 }
 
 /// A line that tells the user something went wrong, findable by `id` in tests.
@@ -110,7 +104,7 @@ pub fn problem(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .text_xs()
+        .text_size(px(style::TEXT_SECONDARY))
         .text_color(cx.theme().danger)
         .child(text.into())
         .test_support()
@@ -124,7 +118,7 @@ pub fn confirmation(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .text_xs()
+        .text_size(px(style::TEXT_SECONDARY))
         .text_color(cx.theme().success)
         .child(text.into())
         .test_support()
@@ -138,7 +132,7 @@ pub fn status(
 ) -> impl IntoElement {
     div()
         .id(id)
-        .text_xs()
+        .text_size(px(style::TEXT_SECONDARY))
         .text_color(cx.theme().muted_foreground)
         .child(text.into())
         .test_support()

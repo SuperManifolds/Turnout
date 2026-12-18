@@ -57,6 +57,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            turnout_app::theme::init(cx);
             help::init(Rc::new(FakeSources), cx);
             cx.on_action(|_: &ShowAddInNimby, _| println!("Get started: Add it in NIMBY Rails"));
             cx.on_action(|_: &ShowStartWithNimby, _| println!("Settings: Start with NIMBY Rails"));

@@ -8,8 +8,8 @@ use gpui::{
     IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
     RenderImage, SharedString, Styled, Window, canvas, div, outline, px, rgba,
 };
-use gpui_kit::component::IconName;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
 use turnout_core::map_camera::Viewport;
 use turnout_core::tile_budget::Rung;
 use turnout_core::tile_cover::{LevelPolicy, cover};
@@ -19,25 +19,21 @@ use super::basemap::UNAVAILABLE_TEXT;
 use super::input::BUTTON_ZOOM;
 use super::layer::{RASTER_TILE_SIZE, attribution_line, grid};
 use super::{LayerPaint, TileMap, to_bounds};
+use crate::ui::style;
 
 const LIGHT_BACKGROUND: u32 = 0xf2ef_e9ff;
 const DARK_BACKGROUND: u32 = 0x1e1f_22ff;
 const LIGHT_GRID: u32 = 0x0000_0018;
 const DARK_GRID: u32 = 0xffff_ff18;
-const LIGHT_TEXT: u32 = 0x4040_40ff;
-const DARK_TEXT: u32 = 0xc0c0_c0ff;
-const ATTRIBUTION_BG: u32 = 0xffff_ffc0;
-const ATTRIBUTION_TEXT: u32 = 0x3030_30ff;
-const NOTICE_BG: u32 = 0xfff4_d6f0;
-const NOTICE_TEXT: u32 = 0x5a43_00ff;
+/// The map's controls and labels use the app theme's raised surface; the
+/// attribution lets a little of the map show through.
+const ATTRIBUTION_OPACITY: f32 = 0.85;
 const ATTRIBUTION_TEXT_SIZE: f32 = 10.0;
-const NOTICE_TEXT_SIZE: f32 = 12.0;
-const PLACEHOLDER_TEXT_SIZE: f32 = 14.0;
 const EDGE_GAP: f32 = 10.0;
 const ATTRIBUTION_PADDING: f32 = 4.0;
-const NOTICE_PADDING: f32 = 8.0;
-const RADIUS: f32 = 4.0;
-const BUTTON_GAP: f32 = 4.0;
+/// A pill's padding: the L4 hint and the base map notice.
+const PILL_PADDING_X: f32 = 12.0;
+const PILL_PADDING_Y: f32 = 6.0;
 /// Bottom offset of the zoom buttons, above the attribution line.
 const BUTTONS_BOTTOM: f32 = 28.0;
 const BASE_FAILED_TEXT: &str =
@@ -88,7 +84,7 @@ impl Render for TileMap {
         }
         root = root.children(paints.into_iter().map(layer_canvas));
         if placeholder {
-            root = root.child(centered_text(UNAVAILABLE_TEXT, dark));
+            root = root.child(centered_text(UNAVAILABLE_TEXT, cx));
         }
         root.child(
             div()
@@ -97,9 +93,9 @@ impl Render for TileMap {
                 .left(px(EDGE_GAP))
                 .child(self.search.clone()),
         )
-        .children(self.notice().map(notice))
+        .children(self.notice().map(|text| notice(text, cx)))
         .child(zoom_buttons(cx))
-        .children((!attribution.is_empty()).then(|| attribution_label(attribution)))
+        .children((!attribution.is_empty()).then(|| attribution_label(attribution, cx)))
     }
 }
 
@@ -195,32 +191,58 @@ fn placeholder_grid(map: &TileMap, dark: bool) -> impl IntoElement {
     .size_full()
 }
 
-fn centered_text(text: &'static str, dark: bool) -> impl IntoElement {
+/// A message in the middle of the map, on a pill so it reads over any
+/// tiles behind it.
+fn centered_text(text: &'static str, cx: &App) -> impl IntoElement {
     div()
         .absolute()
         .size_full()
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(PLACEHOLDER_TEXT_SIZE))
-        .text_color(rgba(if dark { DARK_TEXT } else { LIGHT_TEXT }))
-        .child(text)
+        .child(pill(cx).child(text))
 }
 
-fn notice(text: &'static str) -> impl IntoElement {
+/// The L4 hint or the base map notice, as a pill at the bottom centre.
+fn notice(text: &'static str, cx: &App) -> impl IntoElement {
     div()
         .absolute()
         .bottom(px(BUTTONS_BOTTOM))
-        .left(px(EDGE_GAP))
-        .occlude()
-        .p(px(NOTICE_PADDING))
-        .rounded(px(RADIUS))
-        .bg(rgba(NOTICE_BG))
-        .text_color(rgba(NOTICE_TEXT))
-        .text_size(px(NOTICE_TEXT_SIZE))
-        .child(text)
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            pill(cx)
+                .occlude()
+                .gap(px(style::SPACE_SM))
+                .child(
+                    Icon::new(IconName::Info)
+                        .size(px(style::ICON_SMALL))
+                        .text_color(style::muted_text(cx)),
+                )
+                .child(text),
+        )
 }
 
+/// A raised, rounded label in the app theme's popover colours.
+fn pill(cx: &App) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .px(px(PILL_PADDING_X))
+        .py(px(PILL_PADDING_Y))
+        .rounded(px(style::RADIUS_CARD))
+        .border_1()
+        .border_color(style::hairline(cx))
+        .bg(style::raised(cx))
+        .shadow_md()
+        .text_size(px(style::TEXT_SECONDARY))
+        .text_color(cx.theme().popover_foreground)
+}
+
+/// Zoom in and out as one raised group, the radius and border of the
+/// search box.
 fn zoom_buttons(cx: &mut Context<TileMap>) -> impl IntoElement {
     div()
         .absolute()
@@ -229,30 +251,40 @@ fn zoom_buttons(cx: &mut Context<TileMap>) -> impl IntoElement {
         .occlude()
         .flex()
         .flex_col()
-        .gap(px(BUTTON_GAP))
+        .p(px(style::SPACE_XS / 2.0))
+        .rounded(px(style::RADIUS_CONTROL))
+        .border_1()
+        .border_color(style::hairline(cx))
+        .bg(style::raised(cx))
+        .shadow_md()
         .child(
             Button::new("map-zoom-in")
+                .ghost()
+                .small()
                 .icon(IconName::Plus)
                 .tooltip("Zoom in")
                 .on_click(cx.listener(|map, _, _, cx| map.zoom_centre(BUTTON_ZOOM, cx))),
         )
         .child(
             Button::new("map-zoom-out")
+                .ghost()
+                .small()
                 .icon(IconName::Minus)
                 .tooltip("Zoom out")
                 .on_click(cx.listener(|map, _, _, cx| map.zoom_centre(-BUTTON_ZOOM, cx))),
         )
 }
 
-fn attribution_label(text: SharedString) -> impl IntoElement {
+fn attribution_label(text: SharedString, cx: &App) -> impl IntoElement {
     div()
         .absolute()
         .right(px(0.0))
         .bottom(px(0.0))
         .occlude()
         .px(px(ATTRIBUTION_PADDING))
-        .bg(rgba(ATTRIBUTION_BG))
+        .rounded_tl(px(style::RADIUS_CONTROL))
+        .bg(style::raised(cx).opacity(ATTRIBUTION_OPACITY))
         .text_size(px(ATTRIBUTION_TEXT_SIZE))
-        .text_color(rgba(ATTRIBUTION_TEXT))
+        .text_color(style::muted_text(cx))
         .child(text)
 }

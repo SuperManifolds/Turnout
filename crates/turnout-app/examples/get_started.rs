@@ -26,12 +26,13 @@ use turnout_app::ui::notices::{self, FixedServer, OrmWarnings, PortProblem, Side
 use turnout_app::ui::rail::seam::fake::FakeRailBackend;
 use turnout_app::ui::rail::{self, OrmActivity, RailSection};
 use turnout_app::ui::settings::model::{LaunchOs, LaunchSetup};
+use turnout_app::ui::style;
 
 const WINDOW_WIDTH: f32 = 1100.0;
 const SIDEBAR_WIDTH: f32 = 320.0;
 const WINDOW_HEIGHT: f32 = 900.0;
-const SIDEBAR_PADDING: f32 = 16.0;
-const SIDEBAR_GAP: f32 = 24.0;
+const SIDEBAR_PADDING: f32 = style::SPACE_XL;
+const SIDEBAR_GAP: f32 = style::SPACE_2XL;
 const LINUX_OPTIONS: &str = "\"/home/sam/.config/io.sorlie.turnout/launch-nimby.sh\" %command%";
 
 /// The main window's layout: the sidebar column and an empty map area.
@@ -60,7 +61,8 @@ impl Render for Layout {
         h_flex()
             .size_full()
             .font_family(theme.font_family.clone())
-            .bg(theme.muted)
+            .text_size(px(style::TEXT_BODY))
+            .bg(theme.background)
             .child(sidebar)
     }
 }
@@ -71,6 +73,7 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
+            turnout_app::theme::init(cx);
             rail::init(rail_backend(), cx);
             notices::init(notices_backend(), cx);
             get_started::init(guide_backend(), |_| {}, cx);

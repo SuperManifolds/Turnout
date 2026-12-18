@@ -1,11 +1,9 @@
 //! How each settings page draws. State and saving live in `view.rs`.
 
-use gpui_kit::component::alert::Alert;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable, IconName, h_flex, v_flex};
+use gpui_kit::component::{Disableable, IconName, v_flex};
 use gpui_kit::{
     AnyElement, App, Context, ElementId, InteractiveElement, IntoElement, ParentElement, Render,
     Styled, Window, div, px,
@@ -15,7 +13,9 @@ use super::layout;
 use super::model::{MapTheme, ServerCheck, automatic_gpu_label, missing_gpu};
 use super::view::{AppleRefresh, SaveState, SettingsPages};
 use super::{RestartTurnout, SettingsCategory};
+use crate::ui::alert::Alert;
 use crate::ui::help::HelpPage;
+use crate::ui::style::{self, ButtonRole};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -181,17 +181,13 @@ impl SettingsPages {
                 }
             }));
         let restart = self.gpu_needs_restart().then(|| {
-            h_flex()
-                .gap_2()
-                .child(Alert::warning("gpu-restart", GPU_RESTART))
-                .child(
-                    Button::new("gpu-restart-now")
-                        .label(RESTART_NOW)
-                        .primary()
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(RestartTurnout), cx);
-                        }),
-                )
+            Alert::info("gpu-restart", GPU_RESTART).action(
+                style::button("gpu-restart-now", ButtonRole::Primary, RESTART_NOW, cx).on_click(
+                    |_, window, cx| {
+                        window.dispatch_action(Box::new(RestartTurnout), cx);
+                    },
+                ),
+            )
         });
         let body = v_flex().gap_3().child(group).children(restart);
         layout::stacked_row(GPU_TITLE, GPU_DESCRIPTION, body, cx).into_any_element()
@@ -220,15 +216,16 @@ impl SettingsPages {
             .items_end()
             .gap_1()
             .child(
-                Button::new("apple-refresh-now")
-                    .icon(IconName::RefreshCw)
-                    .label(APPLE_REFRESH_LABEL)
-                    .outline()
-                    .loading(refreshing)
-                    .disabled(refreshing)
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.refresh_apple_key(window, cx)),
-                    ),
+                style::button(
+                    "apple-refresh-now",
+                    ButtonRole::Secondary,
+                    APPLE_REFRESH_LABEL,
+                    cx,
+                )
+                .icon(IconName::RefreshCw)
+                .loading(refreshing)
+                .disabled(refreshing)
+                .on_click(cx.listener(|this, _, window, cx| this.refresh_apple_key(window, cx))),
             )
             .children(refresh_status);
         let mut rows = v_flex()
