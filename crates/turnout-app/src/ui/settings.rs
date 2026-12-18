@@ -33,6 +33,7 @@ impl SettingsCategory {
     ];
 
     /// The page's name in the navigation.
+    #[must_use]
     pub fn title(self) -> &'static str {
         match self {
             Self::General => "General",
@@ -47,6 +48,7 @@ impl SettingsCategory {
     }
 
     /// One line under the page title saying what the page is for.
+    #[must_use]
     pub fn description(self) -> &'static str {
         match self {
             Self::General => "How Turnout looks.",
@@ -61,6 +63,7 @@ impl SettingsCategory {
     }
 
     /// The page's icon in the navigation.
+    #[must_use]
     pub fn icon(self) -> IconName {
         match self {
             Self::General => IconName::Palette,
