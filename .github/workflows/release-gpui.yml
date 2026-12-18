@@ -177,6 +177,17 @@ jobs:
           git config --system core.longpaths true
           if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
 
+      # With the MSVC environment set, rustc runs whatever `link.exe` comes first
+      # on PATH, and in the bash steps that is Git's coreutils `link`. Name
+      # MSVC's linker by its full path.
+      - name: Use MSVC's linker (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          if (-not (Test-Path $linker)) { throw "no MSVC linker at $linker" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" >> $env:GITHUB_ENV
+
       # Restores ci.yml's lane for this OS and never saves (see release.yml):
       # the cargo registry and git checkouts (maplibre's submodules, and on
       # Windows its vcpkg libs) carry over; the debug target/ is unused.
