@@ -27,13 +27,29 @@ both). The tag names it, or a candidate of it:
 3. Watch it: `gh run watch -R SuperManifolds/Turnout <run id>`. Publish nothing
    unless every bridge lane is green.
 
-The same workflow runs without a tag from the Actions tab
-(`gh workflow run release.yml -R SuperManifolds/Turnout --ref <branch> -f tag=v1.0.0-rc.3`),
-and on pull requests that touch the pipeline, which sign with a throwaway key and
-upload nothing.
+A manual run requires a tag input and creates a signed draft too:
+`gh workflow run release.yml -R SuperManifolds/Turnout --ref <branch> -f tag=v1.0.0-rc.3`.
+Pull requests that touch the pipeline use a throwaway updater key, skip Apple
+signing and create no release.
 
 A throwaway rehearsal is cleaned up with
 `gh release delete <tag> -R SuperManifolds/Turnout --yes --cleanup-tag`.
+
+## macOS runners
+
+`agent-mac` builds for Apple Silicon and cross-compiles for Intel. It runs
+the Apple Silicon probe and bridge. Fork pull requests use GitHub's
+`macos-latest` for those jobs. The Intel probe and bridge always run on
+`macos-15-intel`.
+
+The self-hosted runner keeps Cargo output under
+`$RUNNER_WORKSPACE/turnout-target/` in separate `ci` and `release` directories.
+It skips the GitHub Actions Cargo caches. The bridge installs into a temporary
+home directory.
+
+Each signed build imports the certificate into a private keychain under
+`$RUNNER_TEMP`. The bundle step passes that keychain to `codesign` without
+changing the user's search list. Cleanup runs even if bundling fails.
 
 ## Publish in stages
 

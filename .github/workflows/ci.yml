@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, gpui-1.0]
   pull_request:
@@ -52,7 +53,11 @@ env:
 jobs:
   test:
     name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Fork PRs stay on GitHub-hosted runners. Only trusted refs use agent-mac.
+    runs-on: >-
+      ${{ matrix.os == 'macos-latest' &&
+          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+          fromJSON('["self-hosted", "macOS", "ARM64", "turnout-mac"]') || matrix.os }}
     permissions:
       contents: read
       # Deleting superseded cache entries on main.
@@ -71,7 +76,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Use the runner's Rust toolchain and local build directory
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_DIR=$RUNNER_WORKSPACE/turnout-target/ci" >> "$GITHUB_ENV"
+
       - name: Install Rust
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Install system dependencies (Linux)
@@ -88,7 +100,10 @@ jobs:
       # maplibre-native's darwin cmake path builds with the Ninja generator.
       - name: Install build tools (macOS)
         if: runner.os == 'macOS'
-        run: brew install ninja webp jpeg-turbo libpng
+        run: |
+          for formula in ninja webp jpeg-turbo libpng; do
+            brew list --versions "$formula" || brew install "$formula"
+          done
 
       # maplibre-native's Windows cmake path needs an MSVC environment (its
       # vendored-vcpkg toolchain keys off VCINSTALLDIR), Ninja, and long paths
@@ -105,6 +120,7 @@ jobs:
           if (!(Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
 
       - name: Resolve cache key
+        if: runner.environment == 'github-hosted'
         shell: bash
         run: |
           rev=$(grep -oE 'maplibre-native-rs\?rev=[0-9a-f]+' Cargo.lock | head -1 | sed 's/.*rev=//')
@@ -114,6 +130,7 @@ jobs:
 
       - name: Restore cargo + target
         id: cache
+        if: runner.environment == 'github-hosted'
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.CACHE_PATHS }}
@@ -169,11 +186,11 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ui-snapshots-${{ runner.os }}
-          path: target/tmp/snapshots/
+          path: ${{ env.CARGO_TARGET_DIR || 'target' }}/tmp/snapshots/
           if-no-files-found: ignore
 
       - name: Delete superseded cache entries (main)
-        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -185,7 +202,7 @@ jobs:
           done
 
       - name: Save cargo + target (main)
-        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ env.CACHE_PATHS }}
