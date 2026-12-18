@@ -1,24 +1,27 @@
-//! The main window: title bar, sidebar, map and status bar.
+//! The main window: the title bar with the page tabs, the workspace panel
+//! beside the map, and the status bar.
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::AppMenuBar;
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme, Icon, IconName, Sizable, TitleBar, h_flex, h_resizable, resizable_panel, v_flex,
+};
 use gpui_kit::{
     App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
-    WindowAppearance, div, px, size,
+    ParentElement, Render, Styled, Subscription, Window, WindowAppearance, div, px, size,
 };
 
 use turnout_app::map::TileMap;
 use turnout_app::map::basemap::BaseMap;
-use turnout_app::ui::help::ReportProblem;
+use turnout_app::ui::help::{HelpMenu, ReportProblem};
 use turnout_app::ui::sources::panel::SourcesEvent;
+use turnout_app::ui::workspace::{self, PagePanel, PageTabs, PanelToggle};
 use turnout_core::web_mercator::LngLatBounds;
 
 use super::Kind;
 use crate::backend::Preview;
 use crate::ui::settings::SettingsCategory;
-use crate::ui::{get_started, notices, rail, sources};
+use crate::ui::{get_started, notices, sources};
 use crate::updater::{self, UpdateChip, UpdatePrompt};
 use crate::{backend, theme, tray};
 
@@ -26,9 +29,7 @@ const WIDTH: f32 = 1200.0;
 const HEIGHT: f32 = 800.0;
 const MIN_WIDTH: f32 = 640.0;
 const MIN_HEIGHT: f32 = 480.0;
-const SIDEBAR_WIDTH: f32 = 320.0;
-const SIDEBAR_PADDING: f32 = 16.0;
-const SIDEBAR_GAP: f32 = 24.0;
+const TITLE_GAP: f32 = 8.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
 const BAR_PADDING: f32 = 12.0;
 /// Where the update prompt sits over the map, from the window's top right.
@@ -98,11 +99,13 @@ impl MainWindow {
         // macOS shows the menus in the system menu bar.
         let menu_bar = (!cfg!(target_os = "macos")).then(|| AppMenuBar::new(cx));
         notices::install_close_notice(window, cx);
+        workspace::init(show, cx);
         let map = open_map(window, cx);
         if map.is_some() {
             subscriptions.extend(follow_preview(window, cx));
         }
         subscriptions.extend(follow_sources(cx));
+        subscriptions.extend(follow_workspace(cx));
         let updater = updater::global(cx);
         let mut this = Self {
             menu_bar,
@@ -144,7 +147,7 @@ impl MainWindow {
                 }
             }
             SourcesEvent::OpenSettings => {
-                super::settings::show(SettingsCategory::AppleMaps, cx);
+                super::settings::show(SettingsCategory::MapData, cx);
             }
             SourcesEvent::ReportProblem => cx.dispatch_action(&ReportProblem),
             SourcesEvent::Changed => {}
@@ -159,23 +162,20 @@ impl MainWindow {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(APP_NAME),
         };
-        TitleBar::new().child(leading).child(
+        let pages = h_flex()
+            .gap(px(TITLE_GAP))
+            .items_center()
+            .child(leading)
+            .child(PanelToggle)
+            .child(PageTabs);
+        TitleBar::new().child(pages).child(
             h_flex()
                 .px(px(BAR_PADDING))
                 .gap_1()
                 .items_center()
                 .children(self.update_chip.clone())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    Button::new("open-help")
-                        .icon(IconName::BookOpen)
-                        .small()
-                        .ghost()
-                        .tooltip("Help")
-                        .on_click(|_, _, cx| {
-                            super::settings::show(SettingsCategory::Help, cx);
-                        }),
-                )
+                .child(HelpMenu)
                 .child(
                     Button::new("open-settings")
                         .icon(IconName::Settings)
@@ -203,11 +203,10 @@ impl Render for MainWindow {
             .font_family(theme.font_family.clone())
             .child(self.title_bar(cx))
             .child(
-                h_flex()
+                div()
                     .flex_1()
                     .min_h_0()
-                    .child(sidebar(cx))
-                    .child(map_area(self.map.as_ref(), cx)),
+                    .child(workspace_area(self.map.as_ref(), cx)),
             )
             .child(status_bar(cx))
             .children(self.update_prompt.clone().map(|prompt| {
@@ -221,28 +220,17 @@ impl Render for MainWindow {
     }
 }
 
-/// The sidebar: the first-run guide, or the rail overlay and map sources.
-fn sidebar(cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    let sections = v_flex()
-        .id("sidebar")
-        .w(px(SIDEBAR_WIDTH))
-        .h_full()
-        .flex_shrink_0()
-        .p(px(SIDEBAR_PADDING))
-        .gap(px(SIDEBAR_GAP))
-        .overflow_y_scroll()
-        .bg(theme.sidebar)
-        .text_color(theme.sidebar_foreground)
-        .border_r_1()
-        .border_color(theme.sidebar_border);
-    if get_started::is_active(cx) {
-        return sections.child(get_started::GetStarted);
-    }
-    sections
-        .child(notices::SidebarNotices)
-        .child(rail::RailSection)
-        .child(sources::SourcesSection)
+/// The panel with the page on show, resizable and hideable, beside the map.
+fn workspace_area(map: Option<&Entity<TileMap>>, cx: &App) -> impl IntoElement {
+    h_resizable("workspace")
+        .child(
+            resizable_panel()
+                .size(px(workspace::PANEL_WIDTH))
+                .size_range(px(workspace::PANEL_MIN_WIDTH)..px(workspace::PANEL_MAX_WIDTH))
+                .visible(workspace::panel_open(cx))
+                .child(PagePanel),
+        )
+        .child(resizable_panel().child(map_area(map, cx)))
 }
 
 /// Opens the map at the saved view, when the tile servers run.
@@ -260,12 +248,26 @@ fn follow_preview(window: &mut Window, cx: &mut Context<MainWindow>) -> Option<S
 }
 
 /// Acts on the map sources panel's requests: zoom the map, open Settings,
-/// report a problem.
-fn follow_sources(cx: &mut Context<MainWindow>) -> Option<Subscription> {
-    let panel = sources::panel(cx)?;
-    Some(cx.subscribe(&panel, |this, _, event, cx| {
-        this.on_sources_event(event, cx);
-    }))
+/// report a problem. Its changes also redraw the Map sources tab's count.
+fn follow_sources(cx: &mut Context<MainWindow>) -> Vec<Subscription> {
+    let Some(panel) = sources::panel(cx) else {
+        return Vec::new();
+    };
+    vec![
+        cx.subscribe(&panel, |this, _, event, cx| {
+            this.on_sources_event(event, cx);
+        }),
+        cx.observe(&panel, |_, _, cx| cx.notify()),
+    ]
+}
+
+/// Redraws the tabs and the panel when the page or the guide's progress
+/// changes.
+fn follow_workspace(cx: &mut Context<MainWindow>) -> Vec<Subscription> {
+    let workspace =
+        workspace::state(cx).map(|workspace| cx.observe(&workspace, |_, _, cx| cx.notify()));
+    let guide = get_started::state(cx).map(|guide| cx.observe(&guide, |_, _, cx| cx.notify()));
+    workspace.into_iter().chain(guide).collect()
 }
 
 fn system_dark(window: &Window) -> bool {

@@ -1,0 +1,300 @@
+//! The workspace driven through its tabs and pages, over fake backends.
+
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt;
+use gpui_kit::{
+    App, AppContext, Context, IntoElement, ParentElement, Render, Styled, TestAppContext, Window,
+    WindowHandle, div, px, size,
+};
+
+use super::*;
+use crate::ui::get_started::seam::fake::FakeGetStarted;
+use crate::ui::get_started::{self, Progress};
+use crate::ui::notices::{self, seam::fake::FakeNotices};
+use crate::ui::rail::seam::fake::FakeRailBackend;
+use crate::ui::rail::{self, RailBackend};
+use crate::ui::sources::backend::{
+    LayerInfo, LayerKind, LayerProblem, NimbyActivity, SourceInfo, SourcesSnapshot,
+};
+use crate::ui::sources::fake::{Call, FakeSources};
+use crate::ui::sources::panel::{INSPECTOR_FIX_ID, INSPECTOR_ID, INSPECTOR_NAME_ID};
+
+const WINDOW: (f32, f32) = (420.0, 1000.0);
+const FINISHED: Progress = Progress {
+    done: true,
+    step: 5,
+};
+
+/// The title bar's tabs over the panel, as the main window lays them out.
+struct Host;
+
+impl Render for Host {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(PageTabs)
+            .child(div().h(px(WINDOW.1 - 40.0)).child(PagePanel))
+    }
+}
+
+fn no_window(_: &mut App) {}
+
+fn open(
+    cx: &mut TestAppContext,
+    guide: Rc<FakeGetStarted>,
+    sources: Rc<FakeSources>,
+    rail_backend: Rc<FakeRailBackend>,
+) -> WindowHandle<Root> {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        rail::init(rail_backend, cx);
+        crate::ui::sources::install(sources, cx);
+        notices::init(FakeNotices::new(), cx);
+        get_started::init(guide, no_window, cx);
+        init(no_window, cx);
+    });
+    let window = cx.open_window(size(px(WINDOW.0), px(WINDOW.1)), |window, cx| {
+        let host = cx.new(|_| Host);
+        Root::new(host, window, cx)
+    });
+    cx.run_until_parked();
+    window
+}
+
+fn finished_guide() -> Rc<FakeGetStarted> {
+    let guide = FakeGetStarted::first_run();
+    guide.set_progress(FINISHED);
+    guide
+}
+
+fn no_sources() -> Rc<FakeSources> {
+    Rc::new(FakeSources::new(SourcesSnapshot::default()))
+}
+
+fn layer(id: u32, name: &str, problem: Option<LayerProblem>) -> LayerInfo {
+    LayerInfo {
+        id,
+        name: name.to_owned(),
+        kind: LayerKind::GeoJson,
+        visible: true,
+        opacity: 0.8,
+        bbox: [10.6, 59.8, 10.9, 60.0],
+        problem,
+    }
+}
+
+/// One source with a working map and one whose file is gone.
+fn tracing_source() -> Rc<FakeSources> {
+    Rc::new(FakeSources::new(SourcesSnapshot {
+        sources: vec![SourceInfo {
+            id: 1,
+            name: "Tracing".to_owned(),
+            tilejson_url: "http://127.0.0.1:17855/tilejson.json".to_owned(),
+            nimby: NimbyActivity::NotSeen,
+            layers: vec![
+                layer(1, "Oslo 1938 survey", None),
+                layer(
+                    2,
+                    "Station plans",
+                    Some(LayerProblem::FileMissing(PathBuf::from(
+                        "/Users/kari/Maps/station-plans.geojson",
+                    ))),
+                ),
+            ],
+            held_layers: Vec::new(),
+        }],
+        ..SourcesSnapshot::default()
+    }))
+}
+
+fn has(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> bool {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(id).is_some()
+    })
+    .expect("the window is open")
+}
+
+fn label(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> Option<String> {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(id)?;
+        window.find(id).label().map(str::to_owned)
+    })
+    .expect("the window is open")
+}
+
+fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &str) {
+    let id = SharedString::from(id.to_owned());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
+}
+
+/// Clicks `page`'s tab in the segmented control.
+fn click_tab(cx: &mut TestAppContext, window: WindowHandle<Root>, page: Page) {
+    let guide_tab = cx.update(|cx| get_started::has_tab(cx));
+    let index = tab_pages(guide_tab)
+        .iter()
+        .position(|tab| *tab == page)
+        .expect("the page has a tab");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.within(TABS_ID).click(index, cx);
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
+}
+
+fn guide_tab(cx: &mut TestAppContext) -> bool {
+    cx.update(|cx| get_started::has_tab(cx))
+}
+
+fn dispatch(cx: &mut TestAppContext, window: WindowHandle<Root>, action: impl gpui_kit::Action) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(action), cx);
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
+}
+
+fn current(cx: &mut TestAppContext) -> Page {
+    cx.update(|cx| page(cx))
+}
+
+/// The name of the page the panel shows.
+fn shown(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<String> {
+    label(cx, window, PAGE_ID)
+}
+
+#[gpui_kit::test]
+fn a_first_run_opens_on_get_started_and_skipping_hands_back_to_the_rail_overlay(
+    cx: &mut TestAppContext,
+) {
+    let window = open(
+        cx,
+        FakeGetStarted::first_run(),
+        no_sources(),
+        FakeRailBackend::new(),
+    );
+    assert_eq!(current(cx), Page::GetStarted);
+    assert_eq!(shown(cx, window).as_deref(), Some("Get started"));
+    assert!(has(cx, window, get_started::GUIDE_ID));
+    assert!(guide_tab(cx));
+    assert_eq!(cx.update(|cx| get_started::progress_label(cx)), None);
+
+    click(cx, window, get_started::START_ID);
+    assert_eq!(
+        cx.update(|cx| get_started::progress_label(cx)).as_deref(),
+        Some("1/5")
+    );
+
+    click(cx, window, get_started::SKIP_ID);
+    assert_eq!(shown(cx, window).as_deref(), Some("Rail overlay"));
+    assert!(
+        has(cx, window, get_started::FINISH_CARD_ID),
+        "the rail overlay page offers to finish setting up"
+    );
+    assert!(guide_tab(cx), "the tab stays until the guide is finished");
+
+    click_tab(cx, window, Page::GetStarted);
+    assert_eq!(current(cx), Page::GetStarted);
+    assert!(
+        has(cx, window, get_started::GUIDE_ID),
+        "the tab reopens the guide"
+    );
+}
+
+#[gpui_kit::test]
+fn tabs_and_actions_switch_pages(cx: &mut TestAppContext) {
+    let window = open(cx, finished_guide(), no_sources(), FakeRailBackend::new());
+    assert_eq!(shown(cx, window).as_deref(), Some("Rail overlay"));
+    assert!(!guide_tab(cx), "a finished guide has no tab");
+
+    click_tab(cx, window, Page::MapSources);
+    assert_eq!(shown(cx, window).as_deref(), Some("Map sources"));
+
+    dispatch(cx, window, ShowRailOverlay);
+    assert_eq!(current(cx), Page::RailOverlay);
+
+    dispatch(cx, window, get_started::ShowGetStarted);
+    assert_eq!(
+        current(cx),
+        Page::GetStarted,
+        "Help > Get started brings the guide back"
+    );
+    assert!(guide_tab(cx));
+}
+
+#[gpui_kit::test]
+fn customize_is_a_sub_page_with_a_way_back(cx: &mut TestAppContext) {
+    let rail_backend = FakeRailBackend::new();
+    let window = open(cx, finished_guide(), no_sources(), Rc::clone(&rail_backend));
+
+    click(cx, window, rail::CUSTOMIZE_ID);
+    assert_eq!(shown(cx, window).as_deref(), Some("Customize"));
+    assert!(has(cx, window, rail::CUSTOMIZE_PAGE_ID));
+
+    click(cx, window, "rail-option-platforms-1");
+    assert_eq!(
+        rail_backend.orm_options().get("platforms"),
+        Some(&serde_json::json!("height")),
+        "the segmented control set the platforms"
+    );
+
+    click(cx, window, BACK_ID);
+    assert_eq!(shown(cx, window).as_deref(), Some("Rail overlay"));
+    assert!(!has(cx, window, rail::CUSTOMIZE_PAGE_ID));
+}
+
+#[gpui_kit::test]
+fn the_sources_tab_counts_problems_and_the_inspector_fixes_the_selected_map(
+    cx: &mut TestAppContext,
+) {
+    let sources = tracing_source();
+    let window = open(
+        cx,
+        finished_guide(),
+        Rc::clone(&sources),
+        FakeRailBackend::new(),
+    );
+    assert!(
+        has(cx, window, "workspace-badge-1"),
+        "one map has a problem"
+    );
+
+    click_tab(cx, window, Page::MapSources);
+    assert!(!has(cx, window, INSPECTOR_ID), "no map is selected yet");
+
+    click(cx, window, "layer-name-1-2");
+    assert_eq!(
+        label(cx, window, INSPECTOR_NAME_ID).as_deref(),
+        Some("Station plans")
+    );
+    click(cx, window, INSPECTOR_FIX_ID);
+    assert!(sources.calls().contains(&Call::RemoveLayer(1, 2)));
+    assert!(
+        !has(cx, window, INSPECTOR_ID),
+        "the removed map's inspector closes"
+    );
+    assert!(!has(cx, window, "workspace-badge-1"));
+}
+
+#[gpui_kit::test]
+fn the_panel_hides_and_comes_back_with_a_page(cx: &mut TestAppContext) {
+    let window = open(cx, finished_guide(), no_sources(), FakeRailBackend::new());
+    assert!(cx.update(|cx| panel_open(cx)));
+    dispatch(cx, window, TogglePanel);
+    assert!(!cx.update(|cx| panel_open(cx)));
+    dispatch(cx, window, ShowMapSources);
+    assert!(
+        cx.update(|cx| panel_open(cx)),
+        "picking a page shows the panel"
+    );
+}

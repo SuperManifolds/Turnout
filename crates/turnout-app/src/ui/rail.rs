@@ -1,12 +1,13 @@
-//! The rail overlay section of the sidebar: preset cards, a Customize sheet
-//! with every option, "Copy link for NIMBY Rails", and the links copied so
-//! far with what NIMBY Rails did with each.
+//! The Rail overlay page: preset cards, the Customize sub-page with every
+//! option, "Copy link for NIMBY Rails", and the links copied so far with what
+//! NIMBY Rails did with each.
 //!
 //! - [`seam`]: what the panel asks of the ORM server ([`RailBackend`]), and a
 //!   fake for tests and the example.
 //! - [`model`]: presets, the option table, link URLs and names, and the NIMBY
 //!   Rails status words. Plain Rust.
-//! - [`RailSection`]: the element the main window's sidebar shows.
+//! - [`RailSection`]: the page's element, and [`CustomizePage`] for its
+//!   Customize sub-page (`ui::workspace` routes between them).
 //!
 //! [`init`] installs the backend once at startup. The copied links' status is
 //! re-read every 30 seconds; [`refresh`] re-reads it at once, for a backend
@@ -28,7 +29,7 @@ use std::rc::Rc;
 
 use gpui_kit::{App, AppContext, Entity, Global, IntoElement, RenderOnce, Window};
 
-pub use customize::{OPTION_ID, RESET_ID, SHEET_ID, SIZE_ID};
+pub use customize::{CustomizePage, OPTION_ID, PAGE_ID as CUSTOMIZE_PAGE_ID, RESET_ID, SIZE_ID};
 pub use panel::{
     COPIED_LINK_ID, COPY_ID, CUSTOM_ID, CUSTOMIZE_ID, LINK_COPY_ID, LINK_DETAIL_ID, LINK_ID,
     LINK_NAME_ID, LINK_STATUS_ID, LINKS_ID, PRESET_ID, RailPanel, SECTION_ID, indexed_id,
@@ -36,7 +37,7 @@ pub use panel::{
 pub use seam::{OrmActivity, OrmLink, RailBackend};
 pub use state::RailState;
 
-/// The key the section keeps its panel under in each window.
+/// The key the page keeps its panel under in each window.
 const PANEL_KEY: &str = "rail-panel";
 
 /// The app-wide rail overlay state.
@@ -63,8 +64,8 @@ pub fn refresh(cx: &mut App) {
     }
 }
 
-/// The sidebar section the main window shows first. Each window keeps its
-/// own [`RailPanel`] over the shared [`RailState`].
+/// The Rail overlay page. Each window keeps its own [`RailPanel`] over the
+/// shared [`RailState`].
 #[derive(IntoElement)]
 pub struct RailSection;
 

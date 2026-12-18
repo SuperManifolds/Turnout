@@ -5,6 +5,7 @@
 //! Named `window`, not `windows`, so it never shadows the `windows` crate in
 //! `cfg(windows)` code.
 
+pub mod about;
 pub mod legacy;
 pub mod main;
 #[cfg(all(target_os = "macos", not(test)))]
@@ -25,6 +26,7 @@ const LINUX_APP_ID: &str = "Turnout";
 pub enum Kind {
     Main,
     Settings,
+    About,
 }
 
 /// Where one kind of window is in its life.
@@ -42,6 +44,7 @@ pub enum Slot {
 struct OpenWindows {
     main: Slot,
     settings: Slot,
+    about: Slot,
 }
 
 impl Global for OpenWindows {}
@@ -51,6 +54,7 @@ impl OpenWindows {
         match kind {
             Kind::Main => &mut self.main,
             Kind::Settings => &mut self.settings,
+            Kind::About => &mut self.about,
         }
     }
 }
@@ -60,7 +64,7 @@ pub fn init(cx: &mut App) {
     cx.set_global(OpenWindows::default());
     cx.on_window_closed(|cx, closed| {
         let windows = cx.global_mut::<OpenWindows>();
-        for slot in [&mut windows.main, &mut windows.settings] {
+        for slot in [&mut windows.main, &mut windows.settings, &mut windows.about] {
             if matches!(slot, Slot::Open(handle) if handle.window_id() == closed) {
                 *slot = Slot::Closed;
             }

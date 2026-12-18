@@ -1,10 +1,13 @@
 //! Notices about things that keep NIMBY Rails from getting Turnout's maps
-//! (ux-onboarding 5.2, 5.3 and 9), above the sidebar's sections:
-//! - a fixed port another program holds (F2), for the rail overlay and
-//!   `CartoMetro` (map sources show their own in their card);
-//! - slow drawing (F5) and an unreachable railway data server (F7);
-//! - an old link to the first map source that now reaches the rail overlay (F3);
-//! - Get started's banner and "Finish setting up" card.
+//! (ux-onboarding 5.2, 5.3 and 9), each on the main window's page it concerns:
+//! - [`AppBanner`], above every page: a fixed port another program holds
+//!   (F2), for the rail overlay and `CartoMetro` (map sources show their own
+//!   in their card);
+//! - [`RailNotices`], on the Rail overlay page: slow drawing (F5), an
+//!   unreachable railway data server (F7), and Get started's banner and
+//!   "Finish setting up" card;
+//! - [`SourcesNotices`], on the Map sources page: an old link to the first map
+//!   source that now reaches the rail overlay (F3).
 //!
 //! Two native prompts the shell asks for: [`install_close_notice`] on the main
 //! window, which explains the tray the first time the window closes (F1), and
@@ -40,9 +43,12 @@ use crate::ui::settings::RestartTurnout;
 const REFRESH_EVERY: Duration = Duration::from_secs(30);
 const GAP: f32 = 8.0;
 const PADDING: f32 = 10.0;
+const BANNER_PADDING: f32 = 12.0;
 
 /// Element ids, used by the tests and the driver.
 pub const NOTICES_ID: &str = "notices";
+pub const BANNER_ID: &str = "notices-banner";
+pub const SOURCES_NOTICES_ID: &str = "notices-sources";
 /// A port notice, indexed in the order the backend reports them.
 pub const PORT_ID: &str = "notice-port";
 pub const RESTART_ID: &str = "notice-restart";
@@ -150,36 +156,69 @@ pub fn refresh(cx: &mut App) {
     }
 }
 
-/// The notices above the sidebar's sections. Empty when nothing is wrong.
+/// The app-wide notices, one banner above every page of the main window's
+/// panel: a fixed port another program holds. Empty when nothing is wrong.
 #[derive(IntoElement)]
-pub struct SidebarNotices;
+pub struct AppBanner;
 
-impl RenderOnce for SidebarNotices {
+impl RenderOnce for AppBanner {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let notices = state(cx).map_or_else(Vec::new, |state| {
+            state
+                .read(cx)
+                .ports
+                .iter()
+                .enumerate()
+                .map(|(index, problem)| port_notice(index, problem, cx))
+                .collect()
+        });
+        column(BANNER_ID, notices).p(px(BANNER_PADDING))
+    }
+}
+
+/// The notices on the Rail overlay page: Get started's banner or "Finish
+/// setting up", slow drawing and an unreachable railway data server.
+#[derive(IntoElement)]
+pub struct RailNotices;
+
+impl RenderOnce for RailNotices {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let mut notices = get_started::cards(cx);
         if let Some(state) = state(cx) {
-            let read = state.read(cx);
-            notices.extend(
-                read.ports
-                    .iter()
-                    .enumerate()
-                    .map(|(index, problem)| port_notice(index, problem, cx)),
-            );
-            if read.warnings.slow {
+            let warnings = state.read(cx).warnings;
+            if warnings.slow {
                 notices.push(slow_notice(cx));
             }
-            if read.warnings.upstream_failing {
+            if warnings.upstream_failing {
                 notices.push(upstream_notice(&state, cx));
             }
-            notices.extend(old_link_notice(&read.backend, cx));
         }
-        // Hidden when empty, so the sidebar adds no gap for it.
-        v_flex()
-            .id(NOTICES_ID)
-            .gap(px(GAP))
-            .when(notices.is_empty(), Styled::hidden)
-            .children(notices)
+        column(NOTICES_ID, notices)
     }
+}
+
+/// The notices on the Map sources page: an old link to the first map source
+/// that now reaches the rail overlay.
+#[derive(IntoElement)]
+pub struct SourcesNotices;
+
+impl RenderOnce for SourcesNotices {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let notices = state(cx)
+            .and_then(|state| old_link_notice(&state.read(cx).backend, cx))
+            .into_iter()
+            .collect();
+        column(SOURCES_NOTICES_ID, notices)
+    }
+}
+
+/// A column of notices, hidden when empty so the page adds no gap for it.
+fn column(id: &'static str, notices: Vec<AnyElement>) -> gpui_kit::Stateful<gpui_kit::Div> {
+    v_flex()
+        .id(id)
+        .gap(px(GAP))
+        .when(notices.is_empty(), Styled::hidden)
+        .children(notices)
 }
 
 fn port_notice(index: usize, problem: &PortProblem, cx: &App) -> AnyElement {

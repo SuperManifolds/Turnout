@@ -15,7 +15,7 @@ use super::seam::fake::FakeGetStarted;
 use super::seam::{GetStartedBackend, Progress};
 use super::*;
 use crate::ui::help::ShowAddInNimby;
-use crate::ui::notices::{self, SidebarNotices, seam::fake::FakeNotices};
+use crate::ui::notices::{self, RailNotices, seam::fake::FakeNotices};
 use crate::ui::rail::seam::fake::FakeRailBackend;
 use crate::ui::rail::{self, OrmActivity, RailBackend, RailSection, indexed_id};
 use crate::ui::settings::model::{LaunchOs, LaunchSetup};
@@ -34,8 +34,8 @@ fn show_main_window(_: &mut App) {
     MAIN_WINDOW_SHOWN.with(|shown| shown.set(shown.get() + 1));
 }
 
-/// The main window's sidebar: the guide while it's active, else the notices
-/// and the rail overlay section.
+/// The main window's panel: the guide while it's open, else the Rail overlay
+/// page's notices and section.
 struct Sidebar;
 
 impl Render for Sidebar {
@@ -44,7 +44,7 @@ impl Render for Sidebar {
         if is_active(cx) {
             sidebar.child(GetStarted)
         } else {
-            sidebar.child(SidebarNotices).child(RailSection)
+            sidebar.child(RailNotices).child(RailSection)
         }
     }
 }

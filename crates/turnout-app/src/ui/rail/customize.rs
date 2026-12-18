@@ -1,57 +1,234 @@
-//! The Customize sheet: every option of the rail overlay, the overlay colours
-//! and the settings only NIMBY Rails' tiles use.
+//! The Customize sub-page of the Rail overlay page: every option of the rail
+//! overlay in four cards (Tracks, Stations, Signals, In NIMBY Rails). Two or
+//! three short choices are a segmented control, longer lists a select, sets
+//! of values toggle chips, and on/off a switch. The map beside the panel
+//! shows each change at once.
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariants, Toggle, ToggleGroup, ToggleVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    TestSupportExt, Window, div, px,
+    AnyElement, App, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, RenderOnce, SharedString, Styled, Subscription, TestSupportExt, Window,
+    div, px,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use turnout_core::orm_levels::{
     BandSelection, LEVELS_KEY, LEVELS_MIN_ZOOM, band_levels, band_selection, toggle_band,
 };
 
 use super::model::{
-    self, ALSO_SHOW_ROWS, COLOURS_ROW, MultiRow, NIMBY_SCALE_KEY, NIMBY_SCALE_MAX, NIMBY_SCALE_MIN,
-    NIMBY_SCALE_STEP, OPTION_ROWS, OptionRow, Pick, RESET_PRESET, SPEED_UNIT_ROW, TRACK_CHOICES,
-    TRACKS_KEY,
+    self, ALSO_SHOW_ROWS, COLOURS_ROW, Choice, MultiRow, NIMBY_SCALE_KEY, NIMBY_SCALE_MAX,
+    NIMBY_SCALE_MIN, NIMBY_SCALE_STEP, OPTION_ROWS, OptionRow, Pick, RESET_PRESET, SPEED_UNIT_ROW,
 };
 use super::state::RailState;
 
-const SECTION_GAP: f32 = 16.0;
+const PAGE_GAP: f32 = 16.0;
+const CARD_PADDING: f32 = 12.0;
+const CARD_GAP: f32 = 12.0;
 const ROW_GAP: f32 = 6.0;
+const CONTROL_GAP: f32 = 12.0;
 const LEVEL_INDENT: f32 = 20.0;
+const SELECT_WIDTH: f32 = 170.0;
 /// Room for the slider's thumb at either end of its track.
 const SLIDER_INSET: f32 = 8.0;
+/// Choices whose labels add up to more letters than this don't fit a
+/// segmented control in the panel, so they get a select.
+const SEGMENTED_MAX_LETTERS: usize = 32;
+const SEGMENTED_MAX_CHOICES: usize = 3;
+
+const TITLE: &str = "Customize";
+const NOTE: &str = "The map shows each change now. Copy a new link to use it in NIMBY Rails; links already in the game keep their settings.";
 const LEVELS_LABEL: &str = "Vertical levels";
-const ALSO_SHOW_LABEL: &str = "Also show";
-const NIMBY_ONLY_LABEL: &str = "In NIMBY Rails only";
-const SIZE_LABEL: &str = "Size in NIMBY Rails";
-const SIZE_HELP: &str = "NIMBY Rails draws these tiles smaller than websites do, so lines and labels can look tiny. Raise this to make them bigger in the game. The map here doesn't change.";
+const SIZE_LABEL: &str = "Size";
+const SIZE_HELP: &str = "NIMBY Rails draws these tiles smaller than websites do. Raise this if lines look tiny in the game. The map here doesn't change.";
 const RESET_LABEL: &str = "Reset to Infrastructure";
-const FOOTER_NOTE: &str = "Changes show on this map and go into the next link you copy. Links already in NIMBY Rails keep their settings.";
 const SHOW_LEVELS_LABEL: &str = "Show levels";
 const HIDE_LEVELS_LABEL: &str = "Hide levels";
 
 /// Element ids, used by the tests and the driver.
-pub const SHEET_ID: &str = "rail-customize-sheet";
+pub const PAGE_ID: &str = "rail-customize-page";
 pub const OPTION_ID: &str = "rail-option";
 pub const SIZE_ID: &str = "rail-option-nimby-scale";
 pub const RESET_ID: &str = "rail-reset";
 
-type TrackSelect = SelectState<Vec<&'static str>>;
+/// The key each window keeps its Customize view under.
+const VIEW_KEY: &str = "rail-customize";
 
-/// The Customize sheet's content. It edits the app-wide [`RailState`].
+/// One line of a card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Item {
+    /// A row of [`OPTION_ROWS`], by key.
+    Option(&'static str),
+    /// A [`MultiRow`], by id.
+    Multi(&'static str),
+    Levels,
+    Scale,
+}
+
+/// The cards, top to bottom, and what each holds.
+const GROUPS: &[(&str, &[Item])] = &[
+    (
+        "Tracks",
+        &[
+            Item::Option(model::TRACKS_KEY),
+            Item::Levels,
+            Item::Multi("future"),
+            Item::Multi("old"),
+            Item::Option("catenaries"),
+            Item::Option("substations"),
+        ],
+    ),
+    (
+        "Stations",
+        &[
+            Item::Option("stations"),
+            Item::Option("platforms"),
+            Item::Option("switches"),
+            Item::Multi("station-labels"),
+        ],
+    ),
+    (
+        "Signals",
+        &[
+            Item::Option("signals"),
+            Item::Option("boxes"),
+            Item::Option("pois"),
+        ],
+    ),
+    (
+        "In NIMBY Rails",
+        &[
+            Item::Multi("colours"),
+            Item::Scale,
+            Item::Multi("speed-unit"),
+        ],
+    ),
+];
+
+/// Every option row with several choices, wherever it shows.
+fn multi_rows() -> impl Iterator<Item = &'static MultiRow> {
+    ALSO_SHOW_ROWS.iter().chain([&COLOURS_ROW, &SPEED_UNIT_ROW])
+}
+
+fn option_row(key: &str) -> Option<&'static OptionRow> {
+    OPTION_ROWS.iter().find(|row| row.key == key)
+}
+
+fn multi_row(id: &str) -> Option<&'static MultiRow> {
+    multi_rows().find(|row| row.id == id)
+}
+
+/// Whether `labels` fit a segmented control rather than a select.
+fn fits_segmented<'a>(labels: impl ExactSizeIterator<Item = &'a str>) -> bool {
+    let count = labels.len();
+    count <= SEGMENTED_MAX_CHOICES && labels.map(str::len).sum::<usize>() <= SEGMENTED_MAX_LETTERS
+}
+
+/// What a select stands for: an option's values, or a multi row's choices.
+#[derive(Clone, Copy)]
+enum SelectTarget {
+    Option(&'static OptionRow, &'static [Choice]),
+    Multi(&'static MultiRow),
+}
+
+impl SelectTarget {
+    fn id(self) -> String {
+        match self {
+            Self::Option(row, _) => format!("{OPTION_ID}-{}", row.key),
+            Self::Multi(row) => format!("{OPTION_ID}-{}", row.id),
+        }
+    }
+
+    fn labels(self) -> Vec<&'static str> {
+        match self {
+            Self::Option(_, choices) => choices.iter().map(|(_, label)| *label).collect(),
+            Self::Multi(row) => row.choices.iter().map(|(label, _)| *label).collect(),
+        }
+    }
+
+    /// The row of the current value, if any.
+    fn selected(self, options: &Map<String, Value>) -> Option<usize> {
+        match self {
+            Self::Option(row, choices) => {
+                let value = model::string_value(options, row.key)?;
+                choices.iter().position(|(v, _)| *v == value)
+            }
+            Self::Multi(row) => row
+                .choices
+                .iter()
+                .position(|(_, values)| model::choice_matches(options, values)),
+        }
+    }
+
+    /// The options that picking choice `index` sets.
+    fn changes(self, index: usize) -> Option<Map<String, Value>> {
+        match self {
+            Self::Option(row, choices) => {
+                let (value, _) = choices.get(index)?;
+                Some(Map::from_iter([(row.key.to_owned(), Value::from(*value))]))
+            }
+            Self::Multi(row) => {
+                let (_, values) = row.choices.get(index)?;
+                Some(model::choice_options(values))
+            }
+        }
+    }
+}
+
+/// Every row that shows as a select, in page order.
+fn select_targets() -> Vec<SelectTarget> {
+    GROUPS
+        .iter()
+        .flat_map(|(_, items)| items.iter())
+        .filter_map(|item| match *item {
+            Item::Option(key) => {
+                let row = option_row(key)?;
+                match row.pick {
+                    Pick::Select(choices) => Some(SelectTarget::Option(row, choices)),
+                    Pick::One(choices)
+                        if !fits_segmented(choices.iter().map(|(_, label)| *label)) =>
+                    {
+                        Some(SelectTarget::Option(row, choices))
+                    }
+                    _ => None,
+                }
+            }
+            Item::Multi(id) => {
+                let row = multi_row(id)?;
+                (!fits_segmented(row.choices.iter().map(|(label, _)| *label)))
+                    .then_some(SelectTarget::Multi(row))
+            }
+            Item::Levels | Item::Scale => None,
+        })
+        .collect()
+}
+
+type ChoiceSelect = SelectState<Vec<&'static str>>;
+
+/// The Customize page as the Rail overlay page shows it. Each window keeps
+/// its own [`Customize`] over the shared [`RailState`].
+#[derive(IntoElement)]
+pub struct CustomizePage;
+
+impl RenderOnce for CustomizePage {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(state) = super::state(cx) else {
+            return gpui_kit::Empty.into_any_element();
+        };
+        window
+            .use_keyed_state(VIEW_KEY, cx, |window, cx| Customize::new(state, window, cx))
+            .into_any_element()
+    }
+}
+
+/// The Customize page's content. It edits the app-wide [`RailState`].
 pub struct Customize {
     state: Entity<RailState>,
-    tracks: Entity<TrackSelect>,
+    selects: Vec<(SelectTarget, Entity<ChoiceSelect>)>,
     scale: Entity<SliderState>,
     expanded_bands: Vec<&'static str>,
     _subscriptions: Vec<Subscription>,
@@ -59,11 +236,8 @@ pub struct Customize {
 
 impl Customize {
     pub fn new(state: Entity<RailState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let options = state.read(cx).options();
-        let selected = track_index(options).map(|row| IndexPath::default().row(row));
-        let scale_value = model::nimby_scale(options);
-        let labels: Vec<&'static str> = TRACK_CHOICES.iter().map(|(_, label)| *label).collect();
-        let tracks = cx.new(|cx| SelectState::new(labels, selected, window, cx));
+        let options = state.read(cx).options().clone();
+        let scale_value = model::nimby_scale(&options);
         let scale = cx.new(|_| {
             SliderState::new()
                 .min(NIMBY_SCALE_MIN)
@@ -71,38 +245,52 @@ impl Customize {
                 .step(NIMBY_SCALE_STEP)
                 .default_value(scale_value)
         });
-        let subscriptions = vec![
-            cx.subscribe_in(&tracks, window, Self::on_track_picked),
+        let mut subscriptions = vec![
             cx.subscribe_in(&scale, window, Self::on_scale_changed),
             cx.observe_in(&state, window, |this, state, window, cx| {
                 this.follow_state(&state, window, cx);
             }),
         ];
+        let selects: Vec<(SelectTarget, Entity<ChoiceSelect>)> = select_targets()
+            .into_iter()
+            .map(|target| {
+                let selected = target
+                    .selected(&options)
+                    .map(|row| IndexPath::default().row(row));
+                let select = cx.new(|cx| SelectState::new(target.labels(), selected, window, cx));
+                (target, select)
+            })
+            .collect();
+        subscriptions.extend(selects.iter().map(|(target, select)| {
+            let target = *target;
+            cx.subscribe_in(select, window, move |this, _, event, _, cx| {
+                this.on_picked(target, event, cx);
+            })
+        }));
         Self {
             state,
-            tracks,
+            selects,
             scale,
             expanded_bands: Vec::new(),
             _subscriptions: subscriptions,
         }
     }
 
-    fn on_track_picked(
+    fn on_picked(
         &mut self,
-        _: &Entity<TrackSelect>,
+        target: SelectTarget,
         event: &SelectEvent<Vec<&'static str>>,
-        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let SelectEvent::Confirm(Some(label)) = event else {
             return;
         };
-        let Some((value, _)) = TRACK_CHOICES.iter().find(|(_, l)| l == label) else {
+        let Some(index) = target.labels().iter().position(|l| l == label) else {
             return;
         };
-        self.state.update(cx, |state, cx| {
-            state.set(TRACKS_KEY, Value::from(*value), cx);
-        });
+        if let Some(changes) = target.changes(index) {
+            self.state.update(cx, |state, cx| state.apply(changes, cx));
+        }
     }
 
     fn on_scale_changed(
@@ -123,7 +311,7 @@ impl Customize {
         }
     }
 
-    /// Keeps the select and the slider on the current options when a preset
+    /// Keeps the selects and the slider on the current options when a preset
     /// or a reset changes them.
     fn follow_state(
         &mut self,
@@ -131,14 +319,18 @@ impl Customize {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let options = state.read(cx).options();
-        let track = track_index(options).map(|row| IndexPath::default().row(row));
-        let scale = model::nimby_scale(options);
-        self.tracks.update(cx, |select, cx| {
-            if select.selected_index(cx) != track {
-                select.set_selected_index(track, window, cx);
-            }
-        });
+        let options = state.read(cx).options().clone();
+        for (target, select) in &self.selects {
+            let selected = target
+                .selected(&options)
+                .map(|row| IndexPath::default().row(row));
+            select.update(cx, |select, cx| {
+                if select.selected_index(cx) != selected {
+                    select.set_selected_index(selected, window, cx);
+                }
+            });
+        }
+        let scale = model::nimby_scale(&options);
         self.scale.update(cx, |slider, cx| {
             if slider.value().end() != scale {
                 slider.set_value(scale, window, cx);
@@ -147,84 +339,90 @@ impl Customize {
         cx.notify();
     }
 
-    fn option_row(&self, row: &'static OptionRow, cx: &App) -> Div {
+    fn select_for(&self, id: &str) -> Option<&Entity<ChoiceSelect>> {
+        self.selects
+            .iter()
+            .find(|(target, _)| target.id() == id)
+            .map(|(_, select)| select)
+    }
+
+    fn item(&self, item: Item, cx: &mut Context<Self>) -> Option<AnyElement> {
+        match item {
+            Item::Option(key) => option_row(key).map(|row| self.option(row, cx)),
+            Item::Multi(id) => multi_row(id).map(|row| self.multi(row, cx)),
+            Item::Levels => Some(self.levels(cx).into_any_element()),
+            Item::Scale => Some(self.size(cx).into_any_element()),
+        }
+    }
+
+    fn option(&self, row: &'static OptionRow, cx: &App) -> AnyElement {
         let options = self.state.read(cx).options();
         let id = format!("{OPTION_ID}-{}", row.key);
-        let control = match row.pick {
-            Pick::Select(_) => Select::new(&self.tracks)
-                .id(SharedString::from(id))
-                .small()
-                .into_any_element(),
+        match row.pick {
+            Pick::Select(_) | Pick::One(_) if self.select_for(&id).is_some() => {
+                self.select_row(&id, row.label, row.help, cx)
+            }
+            Pick::Select(_) => muted(row.label, cx).into_any_element(),
             Pick::One(choices) => {
                 let selected = model::string_value(options, row.key)
                     .and_then(|value| choices.iter().position(|(v, _)| *v == value));
-                let state = self.state.clone();
-                let key = row.key;
-                RadioGroup::vertical(SharedString::from(id))
-                    .children(choices.iter().map(|(_, label)| *label))
-                    .selected_index(selected)
-                    .on_click(move |index, _, cx| {
-                        let Some((value, _)) = choices.get(*index) else {
-                            return;
-                        };
-                        state.update(cx, |state, cx| state.set(key, Value::from(*value), cx));
-                    })
-                    .into_any_element()
+                let target = SelectTarget::Option(row, choices);
+                let labels = choices.iter().map(|(_, label)| *label);
+                beside(
+                    row.label,
+                    row.help,
+                    segmented(&self.state, target, &id, labels, selected),
+                    cx,
+                )
             }
             Pick::Switch(on, off) => {
                 let state = self.state.clone();
                 let key = row.key;
-                Switch::new(SharedString::from(id))
+                let switch = Switch::new(SharedString::from(id))
                     .checked(model::string_value(options, key) == Some(on))
                     .accessibility_label(row.label)
                     .on_click(move |checked, _, cx| {
                         let value = if *checked { on } else { off };
                         state.update(cx, |state, cx| state.set(key, Value::from(value), cx));
-                    })
-                    .into_any_element()
+                    });
+                beside(row.label, row.help, switch, cx)
             }
             Pick::Many(choices) => {
-                let selected = model::list_values(options, row.key);
-                v_flex()
-                    .gap(px(ROW_GAP))
-                    .children(choices.iter().map(|(value, label)| {
-                        let state = self.state.clone();
-                        let key = row.key;
-                        Checkbox::new(SharedString::from(format!("{id}-{value}")))
-                            .label(*label)
-                            .checked(selected.contains(value))
-                            .on_click(move |_, _, cx| {
-                                state.update(cx, |state, cx| {
-                                    let next = model::toggled(state.options(), key, value);
-                                    state.set(key, next, cx);
-                                });
-                            })
-                    }))
-                    .into_any_element()
+                let chips = chips(&self.state, row.key, &id, choices, options);
+                stacked(row.label, row.help, chips, cx)
             }
-        };
-        labelled(row.label, row.help, cx).child(control)
+        }
     }
 
-    fn multi_row(&self, row: &'static MultiRow, cx: &App) -> Div {
+    fn multi(&self, row: &'static MultiRow, cx: &App) -> AnyElement {
+        let id = format!("{OPTION_ID}-{}", row.id);
+        if self.select_for(&id).is_some() {
+            return self.select_row(&id, row.label, row.help, cx);
+        }
         let options = self.state.read(cx).options();
-        let selected = row
-            .choices
-            .iter()
-            .position(|(_, values)| model::choice_matches(options, values));
-        let state = self.state.clone();
-        let group = RadioGroup::vertical(SharedString::from(format!("{OPTION_ID}-{}", row.id)))
-            .children(row.choices.iter().map(|(label, _)| *label))
-            .selected_index(selected)
-            .on_click(move |index, _, cx| {
-                let Some((_, values)) = row.choices.get(*index) else {
-                    return;
-                };
-                state.update(cx, |state, cx| {
-                    state.apply(model::choice_options(values), cx);
-                });
-            });
-        labelled(row.label, row.help, cx).child(group)
+        let target = SelectTarget::Multi(row);
+        let labels = row.choices.iter().map(|(label, _)| *label);
+        let control = segmented(&self.state, target, &id, labels, target.selected(options));
+        beside(row.label, row.help, control, cx)
+    }
+
+    fn select_row(
+        &self,
+        id: &str,
+        label: &'static str,
+        help: Option<&'static str>,
+        cx: &App,
+    ) -> AnyElement {
+        let Some(select) = self.select_for(id) else {
+            return muted(label, cx).into_any_element();
+        };
+        let control = div().w(px(SELECT_WIDTH)).child(
+            Select::new(select)
+                .id(SharedString::from(id.to_owned()))
+                .accessibility_label(label)
+                .small(),
+        );
+        beside(label, help, control, cx)
     }
 
     fn levels(&self, cx: &mut Context<Self>) -> Div {
@@ -236,9 +434,7 @@ impl Customize {
             .iter()
             .map(|(band, label)| self.band(band, label, &selected, cx))
             .collect::<Vec<_>>();
-        section(LEVELS_LABEL)
-            .child(muted(&help, cx))
-            .children(bands)
+        labelled(LEVELS_LABEL, Some(&help), cx).children(bands)
     }
 
     fn band(
@@ -317,86 +513,180 @@ impl Customize {
         cx.notify();
     }
 
-    fn nimby_only(&self, cx: &App) -> Div {
+    fn size(&self, cx: &App) -> Div {
         let shown = self.scale.read(cx).value().end().round();
-        section(NIMBY_ONLY_LABEL)
-            .child(
-                labelled(SIZE_LABEL, Some(SIZE_HELP), cx).child(
-                    h_flex()
-                        .gap(px(ROW_GAP))
-                        .child(
-                            div()
-                                .id(SIZE_ID)
-                                .flex_1()
-                                .px(px(SLIDER_INSET))
-                                .child(Slider::new(&self.scale).accessibility_label(SIZE_LABEL)),
-                        )
-                        .child(div().text_sm().child(format!("{shown} %"))),
-                ),
-            )
-            .child(self.multi_row(&SPEED_UNIT_ROW, cx))
+        labelled(SIZE_LABEL, Some(SIZE_HELP), cx).child(
+            h_flex()
+                .gap(px(ROW_GAP))
+                .child(
+                    div()
+                        .id(SIZE_ID)
+                        .flex_1()
+                        .px(px(SLIDER_INSET))
+                        .child(Slider::new(&self.scale).accessibility_label(SIZE_LABEL)),
+                )
+                .child(div().text_sm().child(format!("{shown} %"))),
+        )
     }
 
-    fn footer(&self, cx: &App) -> Div {
+    fn header(&self, cx: &App) -> Div {
         let state = self.state.clone();
         v_flex()
             .gap(px(ROW_GAP))
             .child(
-                Button::new(RESET_ID)
-                    .label(RESET_LABEL)
-                    .small()
-                    .outline()
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |state, cx| state.apply_preset(RESET_PRESET, cx));
-                    }),
+                h_flex()
+                    .justify_between()
+                    .gap(px(CONTROL_GAP))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(TITLE),
+                    )
+                    .child(
+                        Button::new(RESET_ID)
+                            .label(RESET_LABEL)
+                            .small()
+                            .ghost()
+                            .on_click(move |_, _, cx| {
+                                state.update(cx, |state, cx| {
+                                    state.apply_preset(RESET_PRESET, cx);
+                                });
+                            }),
+                    ),
             )
-            .child(muted(FOOTER_NOTE, cx))
+            .child(muted(NOTE, cx))
     }
 }
 
 impl Render for Customize {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = OPTION_ROWS
+        let cards = GROUPS
             .iter()
-            .map(|row| self.option_row(row, cx))
-            .collect::<Vec<_>>();
-        let also_show = ALSO_SHOW_ROWS
-            .iter()
-            .map(|row| self.multi_row(row, cx))
+            .map(|(title, items)| {
+                let rows = items
+                    .iter()
+                    .filter_map(|item| self.item(*item, cx))
+                    .collect::<Vec<_>>();
+                card(title, rows, cx)
+            })
             .collect::<Vec<_>>();
         v_flex()
-            .id(SHEET_ID)
+            .id(PAGE_ID)
             .test_support()
-            .size_full()
-            .overflow_y_scroll()
-            .gap(px(SECTION_GAP))
-            .children(rows)
-            .child(self.levels(cx))
-            .child(section(ALSO_SHOW_LABEL).children(also_show))
-            .child(self.multi_row(&COLOURS_ROW, cx))
-            .child(self.nimby_only(cx))
-            .child(self.footer(cx))
+            .w_full()
+            .gap(px(PAGE_GAP))
+            .child(self.header(cx))
+            .children(cards)
     }
 }
 
-/// The row of the current track colouring in [`TRACK_CHOICES`].
-fn track_index(options: &serde_json::Map<String, Value>) -> Option<usize> {
-    let tracks = model::string_value(options, TRACKS_KEY)?;
-    TRACK_CHOICES.iter().position(|(value, _)| *value == tracks)
+/// A titled card holding a group's rows.
+fn card(title: &str, rows: Vec<AnyElement>, cx: &App) -> Div {
+    let theme = cx.theme();
+    v_flex()
+        .gap(px(ROW_GAP))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted_foreground)
+                .child(title.to_uppercase()),
+        )
+        .child(
+            v_flex()
+                .p(px(CARD_PADDING))
+                .gap(px(CARD_GAP))
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .children(rows),
+        )
 }
 
-fn section(title: &str) -> Div {
-    v_flex().gap(px(ROW_GAP)).child(
-        div()
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(title.to_owned()),
-    )
+/// A segmented control for an exclusive choice.
+fn segmented<'a>(
+    state: &Entity<RailState>,
+    target: SelectTarget,
+    id: &str,
+    labels: impl Iterator<Item = &'a str>,
+    selected: Option<usize>,
+) -> impl IntoElement {
+    let state = state.clone();
+    ToggleGroup::new(SharedString::from(id.to_owned()))
+        .segmented()
+        .single()
+        .outline()
+        .xsmall()
+        .children(labels.enumerate().map(|(index, label)| {
+            Toggle::new(SharedString::from(format!("{id}-{index}")))
+                .label(label.to_owned())
+                .checked(selected == Some(index))
+        }))
+        .on_click(move |checks, _, cx| {
+            // A click on the checked segment clears the group; the option keeps
+            // its value.
+            let Some(index) = checks.iter().position(|checked| *checked) else {
+                return;
+            };
+            if let Some(changes) = target.changes(index) {
+                state.update(cx, |state, cx| state.apply(changes, cx));
+            }
+        })
+}
+
+/// Toggle chips for a set of values.
+fn chips(
+    state: &Entity<RailState>,
+    key: &'static str,
+    id: &str,
+    choices: &'static [Choice],
+    options: &Map<String, Value>,
+) -> impl IntoElement {
+    let selected = model::list_values(options, key);
+    h_flex()
+        .flex_wrap()
+        .gap(px(ROW_GAP))
+        .children(choices.iter().map(|(value, label)| {
+            let state = state.clone();
+            Toggle::new(SharedString::from(format!("{id}-{value}")))
+                .label(*label)
+                .outline()
+                .xsmall()
+                .checked(selected.contains(value))
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |state, cx| {
+                        let next = model::toggled(state.options(), key, value);
+                        state.set(key, next, cx);
+                    });
+                })
+        }))
+}
+
+/// A row with its control to the right of the label.
+fn beside(label: &str, help: Option<&str>, control: impl IntoElement, cx: &App) -> AnyElement {
+    h_flex()
+        .w_full()
+        .justify_between()
+        .gap(px(CONTROL_GAP))
+        .child(text(label, help, cx).flex_1().min_w_0())
+        .child(div().flex_none().child(control))
+        .into_any_element()
+}
+
+/// A row with its control under the label.
+fn stacked(label: &str, help: Option<&str>, control: impl IntoElement, cx: &App) -> AnyElement {
+    labelled(label, help, cx).child(control).into_any_element()
 }
 
 fn labelled(label: &str, help: Option<&str>, cx: &App) -> Div {
+    text(label, help, cx).gap(px(ROW_GAP))
+}
+
+fn text(label: &str, help: Option<&str>, cx: &App) -> Div {
     v_flex()
-        .gap(px(ROW_GAP))
+        .gap(px(ROW_GAP / 2.0))
         .child(div().text_sm().child(label.to_owned()))
         .children(help.map(|help| muted(help, cx)))
 }
@@ -406,4 +696,76 @@ fn muted(text: &str, cx: &App) -> Div {
         .text_xs()
         .text_color(cx.theme().muted_foreground)
         .child(text.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn items() -> Vec<Item> {
+        GROUPS
+            .iter()
+            .flat_map(|(_, items)| items.iter().copied())
+            .collect()
+    }
+
+    #[test]
+    fn every_option_shows_in_exactly_one_card() {
+        let items = items();
+        for row in OPTION_ROWS {
+            let count = items
+                .iter()
+                .filter(|item| **item == Item::Option(row.key))
+                .count();
+            assert_eq!(count, 1, "{}", row.key);
+        }
+        for row in multi_rows() {
+            let count = items
+                .iter()
+                .filter(|item| **item == Item::Multi(row.id))
+                .count();
+            assert_eq!(count, 1, "{}", row.id);
+        }
+        assert!(items.iter().all(|item| match item {
+            Item::Option(key) => option_row(key).is_some(),
+            Item::Multi(id) => multi_row(id).is_some(),
+            Item::Levels | Item::Scale => true,
+        }));
+    }
+
+    #[test]
+    fn long_or_many_choices_get_a_select_and_short_ones_a_segmented_control() {
+        let ids: Vec<String> = select_targets().into_iter().map(SelectTarget::id).collect();
+        for select in [
+            "tracks",
+            "stations",
+            "catenaries",
+            "boxes",
+            "substations",
+            "future",
+        ] {
+            assert!(ids.contains(&format!("{OPTION_ID}-{select}")), "{select}");
+        }
+        for segmented in [
+            "platforms",
+            "old",
+            "station-labels",
+            "colours",
+            "speed-unit",
+        ] {
+            assert!(
+                !ids.contains(&format!("{OPTION_ID}-{segmented}")),
+                "{segmented}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_choice_sets_the_values_it_names() {
+        let target = SelectTarget::Multi(&COLOURS_ROW);
+        let dark = target.changes(1).expect("Dark is the second choice");
+        assert_eq!(dark.get(model::THEME_KEY), Some(&Value::from("dark")));
+        assert_eq!(target.selected(&dark), Some(1));
+        assert_eq!(target.changes(2), None);
+    }
 }

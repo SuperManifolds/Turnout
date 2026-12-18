@@ -74,7 +74,7 @@ fn run(
     crash_reporting: Option<CrashReporting>,
 ) {
     let app = gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(turnout_app::assets::Assets)
         .with_quit_mode(lifecycle::QUIT_MODE);
     app.on_reopen(window::main::show);
     app.run(move |cx| {
@@ -90,6 +90,7 @@ fn run(
         menu::init(cx);
         let tray_shown = start_tray(cx);
         backend::install_get_started(tray_shown, cx);
+        ui::workspace::init(window::main::show, cx);
         if let Some(listener) = listener {
             instance::serve(listener, cx);
         }

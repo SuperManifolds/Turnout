@@ -19,7 +19,12 @@ struct Host;
 
 impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().p(px(16.0)).child(SidebarNotices)
+        div()
+            .size_full()
+            .p(px(16.0))
+            .child(AppBanner)
+            .child(RailNotices)
+            .child(SourcesNotices)
     }
 }
 

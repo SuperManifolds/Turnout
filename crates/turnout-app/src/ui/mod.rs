@@ -1,12 +1,12 @@
-//! The views inside Turnout's windows. Each later phase fills one module and
-//! leaves the window layouts alone:
-//! - [`rail`]: the rail overlay section of the sidebar (P5c).
-//! - [`sources`]: the map sources section of the sidebar (P5d).
-//! - [`settings`]: the settings pages (P5e).
-//! - [`help`]: help, About and Report a problem (P5e).
-//! - [`get_started`]: the first-run guide that replaces the sidebar (P5f).
-//! - [`notices`]: problems and cards above the sidebar's sections (P5f).
-//! - [`guides`]: Help's guides to NIMBY Rails (P5f).
+//! The views inside Turnout's windows:
+//! - [`workspace`]: the main window's page tabs and the panel beside the map.
+//! - [`rail`]: the Rail overlay page and its Customize sub-page.
+//! - [`sources`]: the Map sources page and its inspector.
+//! - [`get_started`]: the first-run guide, on its own page.
+//! - [`notices`]: problems, each on the page it concerns.
+//! - [`settings`]: the settings pages.
+//! - [`help`]: help, About and Report a problem.
+//! - [`guides`]: Help's guides to NIMBY Rails.
 //!
 //! The map widget lives in `crate::map` (P5b) and fills the main window's map
 //! area.
@@ -18,6 +18,7 @@ pub mod notices;
 pub mod rail;
 pub mod settings;
 pub mod sources;
+pub mod workspace;
 
 use gpui_kit::component::{ActiveTheme, v_flex};
 use gpui_kit::{App, Div, FontWeight, ParentElement, SharedString, Styled, div, px};

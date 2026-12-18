@@ -206,6 +206,6 @@ mod tests {
             window.click(("settings-category", SettingsCategory::ALL.len() - 1), cx);
         })
         .expect("the settings window is open");
-        assert_eq!(cx.update(|cx| selected(cx)), SettingsCategory::Help);
+        assert_eq!(cx.update(|cx| selected(cx)), SettingsCategory::Privacy);
     }
 }

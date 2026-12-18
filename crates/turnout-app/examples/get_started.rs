@@ -22,7 +22,9 @@ use gpui_kit::{
 use turnout_app::ui::get_started::seam::fake::FakeGetStarted;
 use turnout_app::ui::get_started::{self, GetStarted};
 use turnout_app::ui::notices::seam::fake::FakeNotices;
-use turnout_app::ui::notices::{self, FixedServer, OrmWarnings, PortProblem, SidebarNotices};
+use turnout_app::ui::notices::{
+    self, AppBanner, FixedServer, OrmWarnings, PortProblem, RailNotices, SourcesNotices,
+};
 use turnout_app::ui::rail::seam::fake::FakeRailBackend;
 use turnout_app::ui::rail::{self, OrmActivity, RailSection};
 use turnout_app::ui::settings::model::{LaunchOs, LaunchSetup};
@@ -55,7 +57,11 @@ impl Render for Layout {
         let sidebar = if get_started::is_active(cx) {
             sidebar.child(GetStarted)
         } else {
-            sidebar.child(SidebarNotices).child(RailSection)
+            sidebar
+                .child(AppBanner)
+                .child(RailNotices)
+                .child(SourcesNotices)
+                .child(RailSection)
         };
         h_flex()
             .size_full()

@@ -23,6 +23,14 @@ use super::backend::{
 use super::copy;
 use super::model::{self, HeldKind, ProblemAction, StatusDot};
 
+mod inspector;
+
+pub use inspector::{
+    INSPECTOR_CLOSE_ID, INSPECTOR_DOWN_ID, INSPECTOR_FIX_ID, INSPECTOR_ID, INSPECTOR_NAME_ID,
+    INSPECTOR_OPACITY_ID, INSPECTOR_PROBLEM_ID, INSPECTOR_REMOVE_ID, INSPECTOR_UP_ID,
+    INSPECTOR_ZOOM_ID, Inspector,
+};
+
 const SECTION_GAP: f32 = 12.;
 const CARD_PADDING: f32 = 10.;
 const ROW_GAP: f32 = 6.;
@@ -211,6 +219,12 @@ impl SourcesPanel {
         self.dragged_opacity = None;
         self.opacity
             .update(cx, |slider, cx| slider.set_value(opacity, window, cx));
+        cx.notify();
+    }
+
+    /// Closes the inspector.
+    fn deselect(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
         cx.notify();
     }
 

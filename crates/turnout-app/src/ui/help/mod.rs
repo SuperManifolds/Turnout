@@ -1,13 +1,14 @@
 //! Help (ux-onboarding 2.6, 2.7): getting Turnout into NIMBY Rails, starting
-//! it with the game, Report a problem, the wiki and About. The settings window
-//! shows [`HelpPage`] as its Help page; the Help menu offers the same actions.
+//! it with the game, the guides, Report a problem, the wiki and About. The
+//! main window's title bar shows them as [`HelpMenu`]; the app's Help menu
+//! offers the same actions, and About Turnout opens its own window.
 //!
 //! Actions this module dispatches:
 //! - [`ShowAddInNimby`]: show Get started at the "Add it in NIMBY Rails" step,
 //!   handled by `ui::get_started` once its `init` ran, as is
 //!   `ui::get_started::ShowGetStarted`.
-//! - [`ShowStartWithNimby`]: open Settings at "Start with NIMBY Rails", for the
-//!   app shell to handle.
+//! - [`ShowStartWithNimby`]: open Settings at "Start with NIMBY Rails", and
+//!   [`ShowAbout`]: open the About window, for the app shell to handle.
 //!
 //! The guides (vertical levels, troubleshooting) open in a dialog over the
 //! window they're asked from.
@@ -21,16 +22,21 @@ pub mod report;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{IconName, v_flex};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::{Icon, IconName, Sizable, v_flex};
 use gpui_kit::{
-    App, ClickEvent, FontWeight, InteractiveElement, IntoElement, ParentElement, RenderOnce,
-    Styled, Window, div, px,
+    Anchor, App, FontWeight, InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled,
+    TestSupportExt, Window, div, px,
 };
 
 use super::get_started::ShowGetStarted;
 use super::guides::{self, Guide};
 use super::settings::layout;
+use crate::assets::Lucide;
 use report::ReportSources;
+
+/// Element id of the title bar's Help button.
+pub const HELP_MENU_ID: &str = "open-help";
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The Turnout wiki: guides and troubleshooting.
@@ -38,26 +44,7 @@ pub const WIKI_URL: &str = "https://github.com/SuperManifolds/Turnout/wiki";
 /// Turnout's source code and issue tracker.
 pub const SOURCE_URL: &str = "https://github.com/SuperManifolds/Turnout";
 
-const GET_STARTED_TITLE: &str = "Get started";
-const GET_STARTED_DESCRIPTION: &str =
-    "The steps from a fresh Turnout to OpenRailwayMap in NIMBY Rails, in the main window.";
-const GET_STARTED_LABEL: &str = "Open Get started";
-const GUIDE_LABEL: &str = "Read the guide";
-const ADD_TITLE: &str = "How to add Turnout to NIMBY Rails";
-const ADD_DESCRIPTION: &str = "The steps inside NIMBY Rails that show Turnout's maps in the game.";
-const ADD_LABEL: &str = "Show the steps";
-const START_TITLE: &str = "Start Turnout with NIMBY Rails";
-const START_DESCRIPTION: &str =
-    "Steam can open Turnout every time you play, so the game always has its maps.";
-const START_LABEL: &str = "Set it up";
-const REPORT_TITLE: &str = "Report a problem";
-const REPORT_DESCRIPTION: &str = "Tell the Turnout developer what went wrong. A picture of the map and Turnout's recent log are sent with your report.";
-const REPORT_LABEL: &str = "Report a problem...";
-const WIKI_TITLE: &str = "Turnout wiki";
-const WIKI_DESCRIPTION: &str =
-    "Guides, and answers to common problems such as a TransportError in NIMBY Rails.";
-const WIKI_LABEL: &str = "Open the wiki";
-
+const MENU_LABEL: &str = "Help";
 const ABOUT_TITLE: &str = "About Turnout";
 const ABOUT_TEXT: &str = "Turnout serves map overlays to NIMBY Rails: OpenRailwayMap's railway data drawn on your computer, and maps of your own.";
 const ABOUT_CREDITS: &str =
@@ -78,6 +65,8 @@ gpui_kit::actions!(
         ShowStartWithNimby,
         /// Open the "Report a problem" form.
         ReportProblem,
+        /// Open the About window.
+        ShowAbout,
     ]
 );
 
@@ -87,81 +76,98 @@ pub fn init(sources: Rc<dyn ReportSources>, cx: &mut App) {
     cx.on_action(move |_: &ReportProblem, cx| report::open_window(Rc::clone(&sources), cx));
 }
 
-type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
-
-/// The help page.
-#[derive(IntoElement, Default)]
-pub struct HelpPage {
-    on_start_with_nimby: Option<ClickHandler>,
+/// One entry of the Help menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelpItem {
+    GetStarted,
+    AddInNimby,
+    Guide(Guide),
+    StartWithNimby,
+    ReportProblem,
+    Wiki,
+    About,
 }
 
-impl HelpPage {
+impl HelpItem {
+    /// Every entry, in menu order. `None` is a separator.
+    pub const MENU: [Option<Self>; 11] = [
+        Some(Self::GetStarted),
+        Some(Self::AddInNimby),
+        None,
+        Some(Self::Guide(Guide::Levels)),
+        Some(Self::Guide(Guide::Troubleshooting)),
+        Some(Self::StartWithNimby),
+        None,
+        Some(Self::ReportProblem),
+        Some(Self::Wiki),
+        None,
+        Some(Self::About),
+    ];
+
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GetStarted => "Get started",
+            Self::AddInNimby => "How to add Turnout to NIMBY Rails",
+            Self::Guide(guide) => guide.title(),
+            Self::StartWithNimby => "Start Turnout with NIMBY Rails",
+            Self::ReportProblem => "Report a problem...",
+            Self::Wiki => "Turnout wiki",
+            Self::About => "About Turnout",
+        }
     }
 
-    /// Runs `handler` for "Start Turnout with NIMBY Rails" instead of
-    /// dispatching [`ShowStartWithNimby`], as the settings window does to
-    /// switch pages in place.
-    #[must_use]
-    pub fn on_start_with_nimby(
-        mut self,
-        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
-        self.on_start_with_nimby = Some(Rc::new(handler));
-        self
-    }
-}
-
-impl RenderOnce for HelpPage {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let start_with_nimby = self.on_start_with_nimby;
-        let get_started = action_button("help-get-started", IconName::Map, GET_STARTED_LABEL)
-            .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowGetStarted), cx));
-        let levels = guide_button("help-levels", Guide::Levels);
-        let troubleshooting = guide_button("help-troubleshooting", Guide::Troubleshooting);
-        let add = action_button("help-add-in-nimby", IconName::BookOpen, ADD_LABEL)
-            .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowAddInNimby), cx));
-        let start = action_button("help-start-with-nimby", IconName::Play, START_LABEL).on_click(
-            move |event, window, cx| match &start_with_nimby {
-                Some(handler) => handler(event, window, cx),
-                None => window.dispatch_action(Box::new(ShowStartWithNimby), cx),
-            },
-        );
-        let report = action_button("help-report-problem", IconName::TriangleAlert, REPORT_LABEL)
-            .on_click(|_, window, cx| window.dispatch_action(Box::new(ReportProblem), cx));
-        let wiki = action_button("help-wiki", IconName::ExternalLink, WIKI_LABEL)
-            .on_click(|_, _, cx| cx.open_url(WIKI_URL));
-        v_flex()
-            .w_full()
-            .child(layout::row(
-                GET_STARTED_TITLE,
-                GET_STARTED_DESCRIPTION,
-                get_started,
-                cx,
-            ))
-            .child(layout::row(ADD_TITLE, ADD_DESCRIPTION, add, cx))
-            .child(guide_row(Guide::Levels, levels, cx))
-            .child(guide_row(Guide::Troubleshooting, troubleshooting, cx))
-            .child(layout::row(START_TITLE, START_DESCRIPTION, start, cx))
-            .child(layout::row(REPORT_TITLE, REPORT_DESCRIPTION, report, cx))
-            .child(layout::row(WIKI_TITLE, WIKI_DESCRIPTION, wiki, cx))
-            .child(About)
+    fn icon(self) -> Icon {
+        match self {
+            Self::GetStarted => Icon::new(Lucide::Flag),
+            Self::AddInNimby | Self::Guide(_) => Icon::new(IconName::BookOpen),
+            Self::StartWithNimby => Icon::new(IconName::Play),
+            Self::ReportProblem => Icon::new(IconName::TriangleAlert),
+            Self::Wiki => Icon::new(IconName::ExternalLink),
+            Self::About => Icon::new(IconName::Info),
+        }
     }
 }
 
-fn guide_button(id: &'static str, guide: Guide) -> Button {
-    action_button(id, IconName::BookOpen, GUIDE_LABEL)
-        .on_click(move |_, window, cx| guides::open(guide, window, cx))
+/// Does what `item` names, from `window`: guides open over it, the rest are
+/// actions for the app or a link.
+pub fn run(item: HelpItem, window: &mut Window, cx: &mut App) {
+    match item {
+        HelpItem::GetStarted => window.dispatch_action(Box::new(ShowGetStarted), cx),
+        HelpItem::AddInNimby => window.dispatch_action(Box::new(ShowAddInNimby), cx),
+        HelpItem::Guide(guide) => guides::open(guide, window, cx),
+        HelpItem::StartWithNimby => window.dispatch_action(Box::new(ShowStartWithNimby), cx),
+        HelpItem::ReportProblem => window.dispatch_action(Box::new(ReportProblem), cx),
+        HelpItem::Wiki => cx.open_url(WIKI_URL),
+        HelpItem::About => window.dispatch_action(Box::new(ShowAbout), cx),
+    }
 }
 
-fn guide_row(guide: Guide, button: Button, cx: &App) -> impl IntoElement {
-    layout::row(guide.title(), guide.description(), button, cx)
-}
+/// The title bar's Help button and its menu.
+#[derive(IntoElement)]
+pub struct HelpMenu;
 
-fn action_button(id: &'static str, icon: IconName, label: &'static str) -> Button {
-    Button::new(id).icon(icon).label(label).outline()
+impl RenderOnce for HelpMenu {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        Button::new(HELP_MENU_ID)
+            .icon(Lucide::CircleQuestionMark)
+            .small()
+            .ghost()
+            .tooltip(MENU_LABEL)
+            .dropdown_menu_with_anchor(Anchor::TopRight, |menu, _, _| {
+                HelpItem::MENU.iter().fold(menu, |menu, item| match item {
+                    Some(item) => {
+                        let item = *item;
+                        menu.item(
+                            PopupMenuItem::new(item.label())
+                                .icon(item.icon())
+                                .on_click(move |_, window, cx| run(item, window, cx)),
+                        )
+                    }
+                    None => menu.separator(),
+                })
+            })
+    }
 }
 
 /// What Turnout is, its version, credits and licence.
@@ -172,6 +178,7 @@ impl RenderOnce for About {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         v_flex()
             .id("about-turnout")
+            .test_support()
             .items_start()
             .max_w(px(ABOUT_MAX_WIDTH))
             .pt(px(ABOUT_PADDING_TOP))
@@ -215,7 +222,7 @@ mod tests {
 
     impl Render for Page {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().child(HelpPage::new())
+            div().size_full().child(HelpMenu)
         }
     }
 
@@ -229,10 +236,10 @@ mod tests {
         window
     }
 
-    fn click(window: WindowHandle<Root>, id: &'static str, cx: &mut TestAppContext) {
+    fn pick(window: WindowHandle<Root>, item: HelpItem, cx: &mut TestAppContext) {
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click(id, cx);
+            run(item, window, cx);
         })
         .expect("the window is open");
         cx.run_until_parked();
@@ -247,23 +254,53 @@ mod tests {
         count
     }
 
+    #[test]
+    fn the_menu_lists_each_entry_once() {
+        let items: Vec<HelpItem> = HelpItem::MENU.iter().flatten().copied().collect();
+        for (index, item) in items.iter().enumerate() {
+            assert!(!items[index + 1..].contains(item), "{item:?}");
+        }
+        assert_eq!(items.len(), 8);
+    }
+
     #[gpui_kit::test]
-    fn the_nimby_guide_and_launch_options_are_asked_of_the_shell(cx: &mut TestAppContext) {
+    fn the_menu_button_shows(cx: &mut TestAppContext) {
+        let window = open(cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(HELP_MENU_ID).is_some());
+        })
+        .expect("the window is open");
+    }
+
+    #[gpui_kit::test]
+    fn the_shell_handles_the_nimby_guide_launch_options_and_about(cx: &mut TestAppContext) {
         let window = open(cx);
         let guide = counter::<ShowAddInNimby>(cx);
         let launch = counter::<ShowStartWithNimby>(cx);
-        click(window, "help-add-in-nimby", cx);
-        click(window, "help-start-with-nimby", cx);
-        assert_eq!((guide.get(), launch.get()), (1, 1));
+        let get_started = counter::<ShowGetStarted>(cx);
+        let about = counter::<ShowAbout>(cx);
+        for item in [
+            HelpItem::AddInNimby,
+            HelpItem::StartWithNimby,
+            HelpItem::GetStarted,
+            HelpItem::About,
+        ] {
+            pick(window, item, cx);
+        }
+        assert_eq!(
+            (guide.get(), launch.get(), get_started.get(), about.get()),
+            (1, 1, 1, 1)
+        );
     }
 
     #[gpui_kit::test]
     fn report_a_problem_opens_one_report_window(cx: &mut TestAppContext) {
         let window = open(cx);
         cx.update(|cx| init(Rc::new(FakeSources), cx));
-        click(window, "help-report-problem", cx);
+        pick(window, HelpItem::ReportProblem, cx);
         assert_eq!(cx.windows().len(), 2);
-        click(window, "help-report-problem", cx);
+        pick(window, HelpItem::ReportProblem, cx);
         assert_eq!(
             cx.windows().len(),
             2,
@@ -274,7 +311,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_wiki_opens_in_the_browser(cx: &mut TestAppContext) {
         let window = open(cx);
-        click(window, "help-wiki", cx);
+        pick(window, HelpItem::Wiki, cx);
         assert_eq!(cx.opened_url().as_deref(), Some(WIKI_URL));
     }
 }

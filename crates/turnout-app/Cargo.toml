@@ -82,6 +82,12 @@ required-features = ["test-support"]
 name = "get_started"
 required-features = ["test-support"]
 
+# The main window's page tabs and panel over fake data, for driver screenshots
+# of every page.
+[[example]]
+name = "workspace"
+required-features = ["test-support"]
+
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 tray-icon = { version = "0.25", default-features = false }
 

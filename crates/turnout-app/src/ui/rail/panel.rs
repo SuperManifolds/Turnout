@@ -1,11 +1,11 @@
-//! The rail overlay section of the sidebar: preset cards, Customize, "Copy
-//! link for NIMBY Rails" and the links copied so far.
+//! The Rail overlay page: preset cards, the way into Customize, "Copy link
+//! for NIMBY Rails" and the links copied so far.
 
 use std::time::SystemTime;
 
 use gpui_kit::component::button::{Button, ButtonVariants, Toggle, ToggleVariants};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
@@ -13,9 +13,9 @@ use gpui_kit::{
     TestSupportExt, Window, div, px,
 };
 
-use super::customize::Customize;
 use super::model::{self, LinkRow, LinkStatus, PRESET_CARDS, StatusKind};
 use super::state::RailState;
+use crate::ui::workspace;
 
 pub const TITLE: &str = "Rail overlay";
 pub const SUBTITLE: &str = "OpenRailwayMap, drawn on your computer";
@@ -29,8 +29,6 @@ const LINKS_TITLE: &str = "Links you've copied";
 const LINKS_EMPTY: &str = "Copy a link to put this overlay in NIMBY Rails.";
 const COPY_AGAIN_LABEL: &str = "Copy again";
 const UNAVAILABLE_TITLE: &str = "The rail overlay can't draw on this computer";
-const SHEET_TITLE: &str = "Customize the rail overlay";
-const SHEET_WIDTH: f32 = 400.0;
 
 const SECTION_GAP: f32 = 12.0;
 const ROW_GAP: f32 = 4.0;
@@ -86,16 +84,6 @@ impl RailPanel {
         };
         self.link_field
             .update(cx, |field, cx| field.set_value(url, window, cx));
-    }
-
-    fn open_customize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let customize = cx.new(|cx| Customize::new(self.state.clone(), window, cx));
-        window.open_sheet(cx, move |sheet, _, _| {
-            sheet
-                .title(SHEET_TITLE)
-                .size(px(SHEET_WIDTH))
-                .child(customize.clone())
-        });
     }
 
     fn header(cx: &App) -> Div {
@@ -247,7 +235,7 @@ impl Render for RailPanel {
                     .label(CUSTOMIZE_LABEL)
                     .small()
                     .ghost()
-                    .on_click(cx.listener(|this, _, window, cx| this.open_customize(window, cx))),
+                    .on_click(|_, _, cx| workspace::customize(true, cx)),
             )
             .child(self.copy_area(cx))
             .child(self.links(cx))
