@@ -1,7 +1,7 @@
 ---
 name: release
 description: >-
-  Cut a versioned release of Turnout (the Tauri desktop app): bump the version,
+  Cut a versioned release of Turnout (the desktop app): bump the version,
   generate a user-facing changelog, tag to trigger the multi-platform signed
   build, verify the draft release + updater artifacts, and publish. Claude drives
   the read-only checks and all generation; the releaser runs git, the tag, and the
@@ -11,9 +11,11 @@ description: >-
 
 # Releasing Turnout
 
-A phased loop for shipping a Turnout release. Turnout is a Tauri desktop app
-distributed as GitHub Releases with auto-update via `tauri-plugin-updater`. This
-skill is the *how*.
+A phased loop for shipping a Turnout release. Turnout is a GPUI desktop app
+distributed as GitHub Releases. It updates itself through `crates/turnout-updater`,
+which reads the same `latest.json` as the Tauri updater in v0.8.x installs. This
+skill is the *how*; `RELEASING.md` has the candidate and staged-publishing
+commands it points to.
 
 ## Who runs what
 
@@ -25,7 +27,7 @@ drive as much as possible while the irreversible steps keep an explicit human OK
 | --- | --- |
 | Read-only checks (CI status, run monitoring, asset/updater verification) | **Claude** (`gh`) |
 | Propose the version bump (SemVer from PRs since the last tag) | **Claude** |
-| Edit `tauri.conf.json` + crate versions for the bump | **Claude** (you review the diff) |
+| Edit `crates/turnout-app/Cargo.toml` + `Cargo.lock` for the bump | **Claude** (you review the diff) |
 | Generate the user-facing changelog | **Claude** |
 | Draft the release PR body and the release notes | **Claude** |
 | `git`: commit, push, open/merge the release PR | **You** — gate |
@@ -36,9 +38,11 @@ drive as much as possible while the irreversible steps keep an explicit human OK
 
 Read these once — they are the sharp edges.
 
-- **Version source of truth is `src-tauri/tauri.conf.json` → `version`.** The
-  crate `Cargo.toml` versions are separate; `src-tauri`'s `CARGO_PKG_VERSION`
-  drives `server_core::USER_AGENT`, so bump it too (Version bump below).
+- **Version source of truth is `crates/turnout-app/Cargo.toml` → `version`.**
+  The app, the bundles, the updater and the Sentry release name
+  (`turnout-tauri@<version>`) read it. `turnout-backend`'s `CARGO_PKG_VERSION`
+  drives `server_core::USER_AGENT` and the stored `last_seen_version`, so bump
+  it too (Version bump below).
 - **A tagged release is created as a DRAFT and is NOT auto-published.** A green
   build is *not* a shipped release. Someone writes the changelog and clicks
   publish. (The `nightly` prerelease *is* auto-published — that's a different
@@ -47,15 +51,20 @@ Read these once — they are the sharp edges.
   `releases/latest/download/latest.json` and the README download links are
   `releases/latest/download/...`. Publishing the draft as a full (non-prerelease)
   release is what repoints both. A prerelease does not become "latest".
-- **The tag triggers `release.yml`**, which: creates the draft → builds + signs
-  all five targets (macOS arm64/x86, Linux x86/arm64, Windows) via `tauri-action`
-  (Apple cert + notarization, Tauri updater signing) → `harden-linux-appimage`
-  strips host libs from the AppImages, **re-signs them, and repoints
-  `latest.json`**, verifying against the updater pubkey (fail-closed).
-- **The AppImage harden step touches production updater signing** and can't be
-  fully exercised off a real signed tag. If a release changes the AppImage /
-  signing / `latest.json` pipeline (`release.yml` harden job or `.github/scripts/*`),
-  validate on a throwaway tag (`v0.0.0-rc1`) first, then delete it.
+- **The tag triggers `release.yml`**, which: builds all five targets (macOS
+  arm64/x86, Linux x86/arm64, Windows), bundles and signs them (`tauri bundle`
+  with Apple cert + notarization on macOS, NSIS + MSI on Windows,
+  `package_linux.sh` for deb/rpm/AppImage, updater signatures with the release
+  key) → runs the **bridge tests** on every bundle type and arch (backward: a
+  v0.8.0 install updates into the build through its Tauri updater; forward: the
+  build updates to the next version through its own updater) → writes and
+  verifies the 15-key `latest.json` and uploads everything to a **draft**. A red
+  bridge lane means no draft upload.
+- **A release candidate is a tag of the committed version with `-rc.N`**
+  (`v1.0.0-rc.1` with `1.0.0` committed). The build stamps the candidate's
+  version, the draft is a pre-release, and it can be deleted afterwards
+  (`RELEASING.md`). If a release changes the packaging, signing or `latest.json`
+  pipeline (`release.yml` or `.github/scripts/*`), run a candidate first.
 - **Tags are annotated, not GPG-signed** — no signing-key ceremony.
 - **CI only runs on PRs whose base is `main`.** Stacked PRs (base = another
   branch) skip CI entirely, so a green checkmark on a feature branch can mean
@@ -67,9 +76,8 @@ bundles `Turnout_{aarch64,x64}.app.tar.gz(.sig)`; Windows `Turnout_x64_setup.exe
 and `Turnout_x64.msi(.sig)`; Linux `Turnout_{amd64,aarch64}.AppImage(.sig)`,
 `Turnout_{amd64,arm64}.deb(.sig)`, and `Turnout_{x86_64,aarch64}.rpm(.sig)`.
 Note the **`.dmg`s carry no `.sig`** — the macOS updater signs the `.app.tar.gz`,
-not the disk image. (Confirm exact names against the previous release rather than
-trusting this list verbatim — the `.sig` set follows `tauri-action`'s
-`assetNamePattern`.)
+not the disk image. The key-to-asset map is `.github/scripts/release_manifest.py`;
+confirm names against the previous release too.
 
 ## The loop
 
@@ -149,8 +157,8 @@ times across PR, CI and prerelease runs; each re-run went green.
     ```
 
   - **The prerelease build is green on `main`'s HEAD too.** `ci.yml` runs
-    `cargo test`, which never runs `tauri build` and sets no deployment target,
-    so bundle-config failures only show in `prerelease.yml`. v0.5.0 hit one: the
+    `cargo test`, which never bundles and sets no deployment target, so
+    bundle-config failures only show in `prerelease.yml`. v0.5.0 hit one: the
     maplibre-native core requires macOS 14.3, and the macOS release build failed
     against Tauri's default 10.13 minimum while CI stayed green.
 
@@ -178,8 +186,8 @@ times across PR, CI and prerelease runs; each re-run went green.
     the target list, flag it: **CI only builds host targets — it never exercises
     the release's cross-compilation** (macOS x86 on the arm64 runner, the arm64
     Linux/macOS targets). The pinned toolchain must itself carry *every* target
-    the release matrix builds (`x86_64-apple-darwin`, `aarch64-apple-darwin`,
-    `wasm32-unknown-unknown`) — `rustup target add` in the CI action installs
+    the release matrix builds (`x86_64-apple-darwin`, `aarch64-apple-darwin`):
+    `rustup target add` in the CI action installs
     against the *default* toolchain, not a `rust-toolchain.toml`-pinned one. A
     green CI on such a change can still fail the release build ~10 min in with
     "target … is not installed" (this bit v0.4.1).
@@ -206,12 +214,13 @@ times across PR, CI and prerelease runs; each re-run went green.
 
 The bump ships as its own small PR so CI runs on it before the tag.
 
-- **Claude** bumps the version everywhere it lives, to one value:
-  - `src-tauri/tauri.conf.json` → `"version"` (the app version + updater version).
-  - `src-tauri/Cargo.toml`, `core/Cargo.toml`, `web/Cargo.toml`, `cli/Cargo.toml`
-    `[package] version` (keeps `USER_AGENT` and the crates in sync). Leave
-    `bench` (internal, `0.0.0`).
-  - Run `cargo check` so `Cargo.lock` picks up the new versions.
+- **Claude** bumps the version everywhere the release reads it, to one value:
+  - `python3 .github/scripts/set_app_version.py 0.3.0` sets
+    `crates/turnout-app/Cargo.toml` and its `Cargo.lock` entry (the app,
+    bundle, updater and Sentry version).
+  - `crates/turnout-backend/Cargo.toml` `[package] version` (`USER_AGENT` and
+    the stored `last_seen_version`), then `cargo check` so `Cargo.lock` follows.
+    Leave `packaging/bridge-probe` at `0.8.0`: it stands in for v0.8.0 installs.
 - **You** open the PR on a branch (`release/v0.3.0`), base `main`, title
   `chore: prepare v0.3.0 release`. Let CI go green, then merge.
 - Note the merge commit — the tag goes on it.
@@ -281,9 +290,11 @@ about features, fixes, and "it's faster now", not refactors or internals.
 > **Gate:** the bump PR is merged, CI is green on the merge commit, and you know
 > its SHA.
 
-- If this release changed the AppImage / signing / `latest.json` pipeline, do a
-  throwaway dry run first (`git tag v0.0.0-rc1 <sha> && git push origin v0.0.0-rc1`),
-  confirm the harden job passes, then delete tag + release. Otherwise skip.
+- If this release changed the packaging / signing / `latest.json` pipeline, run
+  a candidate first (`git tag v0.3.0-rc.1 <sha> && git push origin v0.3.0-rc.1`),
+  confirm every bridge lane passes, then delete tag + draft
+  (`gh release delete v0.3.0-rc.1 -R SuperManifolds/Turnout --yes --cleanup-tag`).
+  Otherwise skip.
 - **You** tag the merge commit by its explicit SHA (never `HEAD`/`origin/main` —
   `main` may move) and push:
 
@@ -296,9 +307,9 @@ about features, fixes, and "it's faster now", not refactors or internals.
 ### Phase 4: Monitor the build
 
 - **Claude** watches the tag's `release.yml` run to a terminal state and reports
-  once — the build is ~30 min, so don't hand-poll. Flag any failed job, especially
-  a signing/notarization failure or the `harden-linux-appimage` job (it's the
-  fragile one).
+  once. The build is ~30 min plus the bridge lanes, so don't hand-poll. Flag
+  any failed job, especially a signing/notarization failure or a red bridge lane
+  (an install type that would not update).
 
   ```sh
   gh run list --repo SuperManifolds/Turnout --workflow release.yml --limit 5 \
@@ -336,9 +347,9 @@ The build made a **draft** release. Confirm it's whole before publishing.
     --jq '{draft: .isDraft, assets: [.assets[].name]}'
   ```
 
-- **Claude** confirms `latest.json` is the hardened one and names the new version
-  and all platforms (the `harden-linux-appimage` job repoints it *after* build, so
-  only trust it once that job is green):
+- **Claude** confirms `latest.json` names the new version and all 15 platform
+  keys (`publish-to-draft` writes it after every bridge lane is green and runs
+  `verify_release.py` on it):
 
   ```sh
   gh release download v0.3.0 --repo SuperManifolds/Turnout --pattern latest.json -O - | jq '{version, platforms: (.platforms|keys)}'
@@ -346,10 +357,9 @@ The build made a **draft** release. Confirm it's whole before publishing.
 
   `version` must equal the release version, `platforms` must include the Linux
   targets, and each platform must have a non-empty `signature`. Anything missing
-  → do not publish; investigate the harden job. The platform `url`s point at
-  `releases/latest/download/<asset>`, not at the tag, so don't expect the version
-  in them. Check the signatures, and check the asset names against the previous
-  release:
+  → do not publish; investigate `publish-to-draft`. The platform `url`s are
+  pinned to the tag (`releases/download/<tag>/<asset>`). Check the signatures,
+  and check the asset names against the previous release:
 
   ```sh
   gh release download v0.3.0 --repo SuperManifolds/Turnout --pattern latest.json -O - \
@@ -364,7 +374,9 @@ The build made a **draft** release. Confirm it's whole before publishing.
 
 - **You** replace the draft's auto-generated notes with the Phase 2 changelog and
   publish it as a full, latest (non-prerelease) release. Publishing as *latest* is
-  what repoints the updater endpoint and the README download links.
+  what repoints the updater endpoint and the README download links. To roll out
+  platform by platform, publish with a partial `latest.json` first
+  (`RELEASING.md`, "Publish in stages") instead of the full one below.
 
   ```sh
   gh release edit v0.3.0 --repo SuperManifolds/Turnout \
@@ -423,8 +435,8 @@ gh run rerun <run-id> --failed --repo SuperManifolds/Turnout
 ```
 
 This re-runs just the failed matrix jobs *and* the downstream jobs that were
-skipped because of them (e.g. `harden-linux-appimage`), reusing the successful
-builds and the same draft release. It's faster and cleaner than a re-tag, and
+skipped because of them (e.g. `bridge` and `publish-to-draft`), reusing the
+successful builds and the same draft release. It's faster and cleaner than a re-tag, and
 avoids rebuilding the platforms that already passed. Re-verify (Phase 5), publish
 (Phase 6).
 
@@ -440,11 +452,10 @@ avoids rebuilding the platforms that already passed. Re-verify (Phase 5), publis
    gh api -X DELETE repos/SuperManifolds/Turnout/releases/<stale-draft-id>
    ```
 
-   The re-tagged build's `create-release` makes a *fresh* draft; if the old draft
-   from the failed run is still around you end up with **two draft releases
-   sharing the tag**, and `harden-linux-appimage`'s `gh release download <tag>`
-   grabs the wrong (often empty) one — failing with "no assets to download" (this
-   bit v0.4.1). Delete by ID, never with `--cleanup-tag`, so the tag survives.
+   The re-tagged build's `publish-to-draft` uploads into the first draft it
+   finds for the tag; a stale draft from the failed run would receive the new
+   assets beside the old ones. Delete by ID, never with `--cleanup-tag`, so the
+   tag survives.
 3. Re-tag the fix commit by explicit SHA and force-push to re-run the build:
 
    ```sh

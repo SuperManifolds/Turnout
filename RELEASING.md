@@ -5,18 +5,32 @@ version exists. That file decides who updates, so a release reaches users in
 stages by publishing it with a subset of its platform keys first, then the full
 set.
 
-## Build a release candidate
+## Build a release or a release candidate
 
-1. Set the version in `crates/turnout-app/Cargo.toml` (and its `Cargo.lock`
-   entry, `python3 .github/scripts/set_app_version.py 1.0.0-rc.3`), commit, and
-   push a tag that names it: `git tag v1.0.0-rc.3 && git push origin v1.0.0-rc.3`.
-2. The tag runs `.github/workflows/release-gpui.yml`: it builds and signs every
+The release's version is the one in `crates/turnout-app/Cargo.toml` (and its
+`Cargo.lock` entry; `python3 .github/scripts/set_app_version.py 1.1.0` sets
+both). The tag names it, or a candidate of it:
+
+- `v1.0.0` builds the committed version. The tag must match it.
+- `v1.0.0-rc.3` builds a candidate of the committed `1.0.0`: the build lanes
+  stamp `1.0.0-rc.3` into the crate, so no version commit is needed. Only
+  `-<label>.<n>` suffixes are accepted, since the MSI turns them into
+  `1.0.0.3`. A candidate's draft is a pre-release.
+
+1. Tag the commit and push the tag:
+   `git tag v1.0.0-rc.3 <sha> && git push origin v1.0.0-rc.3`.
+2. The tag runs `.github/workflows/release.yml`: it builds and signs every
    bundle, runs the backward bridge (v0.8.0 to the candidate) and the forward
    bridge (the candidate to the next version) on every bundle type and arch, and
    uploads every asset with a 15-key `latest.json` to a draft release. Drafts are
    invisible to `releases/latest`, so nobody updates yet.
 3. Watch it: `gh run watch -R SuperManifolds/Turnout <run id>`. Publish nothing
    unless every bridge lane is green.
+
+The same workflow runs without a tag from the Actions tab
+(`gh workflow run release.yml -R SuperManifolds/Turnout --ref <branch> -f tag=v1.0.0-rc.3`),
+and on pull requests that touch the pipeline, which sign with a throwaway key and
+upload nothing.
 
 A throwaway rehearsal is cleaned up with
 `gh release delete <tag> -R SuperManifolds/Turnout --yes --cleanup-tag`.

@@ -1,6 +1,6 @@
 [package]
 name = "turnout-app"
-version = "1.0.0-rc.2"
+version = "1.0.0"
 edition = "2024"
 description = "Turnout serves map overlays to NIMBY Rails"
 default-run = "turnout-tauri"
