@@ -5,8 +5,11 @@ use gpui_kit::component::GlobalState;
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::{App, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, Window, actions};
 
-use crate::ui::settings::SettingsCategory;
-use crate::{lifecycle, window};
+use crate::ui::get_started::ShowGetStarted;
+use crate::ui::help::{self, ShowStartWithNimby};
+use crate::ui::notices::{ChooseGraphicsCard, OpenRailOverlayServer};
+use crate::ui::settings::{RestartTurnout, SettingsCategory};
+use crate::{backend, lifecycle, updater, window};
 
 actions!(
     turnout,
@@ -60,21 +63,49 @@ fn key_bindings() -> Vec<KeyBinding> {
 }
 
 fn register_actions(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| lifecycle::quit(cx));
+    cx.on_action(|_: &Quit, cx| lifecycle::request_quit(cx));
     cx.on_action(|_: &OpenSettings, cx| window::settings::show(SettingsCategory::General, cx));
-    // About, Report a problem and update checks land on their settings pages
-    // until P5e and P6b give them their own surfaces.
+    // About is the last section of the Help page.
     cx.on_action(|_: &About, cx| window::settings::show(SettingsCategory::Help, cx));
     cx.on_action(|_: &OpenHelp, cx| window::settings::show(SettingsCategory::Help, cx));
-    cx.on_action(|_: &ReportProblem, cx| window::settings::show(SettingsCategory::Help, cx));
+    cx.on_action(|_: &ShowStartWithNimby, cx| {
+        window::settings::show(SettingsCategory::StartWithNimby, cx);
+    });
+    cx.on_action(|_: &ReportProblem, cx| report_problem(cx));
+    // The Updates page shows the check's progress and result.
     cx.on_action(|_: &CheckForUpdates, cx| {
         window::settings::show(SettingsCategory::Updates, cx);
+        cx.dispatch_action(&updater::CheckForUpdates);
+    });
+    cx.on_action(|_: &RestartTurnout, cx| restart(cx));
+    cx.on_action(|_: &ChooseGraphicsCard, cx| {
+        window::settings::show(SettingsCategory::GraphicsCard, cx);
+    });
+    cx.on_action(|_: &OpenRailOverlayServer, cx| {
+        window::settings::show(SettingsCategory::RailOverlayServer, cx);
     });
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &Minimize, cx| with_active_window(cx, |window| window.minimize_window()));
     cx.on_action(|_: &CloseWindow, cx| with_active_window(cx, Window::remove_window));
+}
+
+/// Opens the problem report form, or the Help page when the tile servers
+/// aren't running (the form is registered with them).
+fn report_problem(cx: &mut App) {
+    if backend::settings_backend(cx).is_some() {
+        cx.dispatch_action(&help::ReportProblem);
+    } else {
+        window::settings::show(SettingsCategory::Help, cx);
+    }
+}
+
+/// Restarts Turnout so a setting read at startup (the graphics card) takes
+/// effect. The servers stop first, so the new process can take their ports.
+fn restart(cx: &mut App) {
+    backend::stop(cx);
+    cx.restart();
 }
 
 fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window)) {
@@ -104,6 +135,7 @@ pub fn app_menus() -> Vec<Menu> {
             MenuItem::action("Close Window", CloseWindow),
         ]),
         Menu::new("Help").items([
+            MenuItem::action("Get Started", ShowGetStarted),
             MenuItem::action("Turnout Help", OpenHelp),
             MenuItem::action("Report a Problem...", ReportProblem),
         ]),

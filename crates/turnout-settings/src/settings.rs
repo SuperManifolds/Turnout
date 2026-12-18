@@ -199,6 +199,11 @@ pub fn set_onboarding(store: &Store, onboarding: &Onboarding) -> std::io::Result
     set_and_save(store, keys::ONBOARDING_V3, json!(onboarding))
 }
 
+/// Saves the "Check for updates" toggle.
+pub fn set_check_for_updates(store: &Store, on: bool) -> std::io::Result<()> {
+    set_and_save(store, keys::CHECK_FOR_UPDATES, json!(on))
+}
+
 /// Records that the "still running in the tray" notice was shown.
 pub fn set_tray_notice_shown(store: &Store) -> std::io::Result<()> {
     set_and_save(store, keys::TRAY_NOTICE_SHOWN, json!(true))

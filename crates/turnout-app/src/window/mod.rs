@@ -7,6 +7,8 @@
 
 pub mod legacy;
 pub mod main;
+#[cfg(all(target_os = "macos", not(test)))]
+mod metal;
 pub mod settings;
 
 use gpui_kit::component::TitleBar;
@@ -107,6 +109,7 @@ fn show<V: 'static>(
             let outcome = match result {
                 Ok((handle, _)) => {
                     set_slot(kind, Slot::Open(handle), cx);
+                    limit_drawables();
                     Ok(())
                 }
                 Err(error) => {
@@ -119,6 +122,17 @@ fn show<V: 'static>(
     })
     .detach();
 }
+
+/// Caps the GPU memory each open window keeps for drawing (macOS: two
+/// drawables per window).
+#[cfg(all(target_os = "macos", not(test)))]
+fn limit_drawables() {
+    let capped = metal::limit_drawables();
+    tracing::debug!("{capped} window layers hold at most two drawables");
+}
+
+#[cfg(not(all(target_os = "macos", not(test))))]
+fn limit_drawables() {}
 
 /// Window options shared by Turnout's windows: gpui-kit's `TitleBar` draws
 /// the title bar everywhere, and Linux gets client-side decorations.

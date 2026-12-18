@@ -398,6 +398,54 @@ impl FetchHealth {
     }
 }
 
+/// A file every `OpenRailwayMap` server serves: the sprite index the style loads.
+const PROBE_PATH: &str = "/sprite/symbols.json";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Checks that `base` serves the `OpenRailwayMap` stack by fetching its sprite
+/// index. The error says, for the settings window, why it doesn't.
+pub(crate) async fn probe_base(base: &str) -> Result<(), String> {
+    if looks_like_overpass(base) {
+        return Err(
+            "This is an Overpass API address. This field takes an OpenRailwayMap tile server; leave it blank to use the default.".into(),
+        );
+    }
+    let url = format!("{base}{PROBE_PATH}");
+    let client = crate::server_core::http_client(PROBE_TIMEOUT).map_err(|e| error_chain(&e))?;
+    let mut request = client.get(&url);
+    if let Some(referer) = referer_for(&url) {
+        request = request.header(reqwest::header::REFERER, referer);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("{base} could not be reached: {}", error_chain(&e)))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "{url} answered {status}, so {base} doesn't look like an OpenRailwayMap server."
+        ));
+    }
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| format!("{base} could not be reached: {}", error_chain(&e)))?;
+    serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&body)
+        .map(drop)
+        .map_err(|_| {
+            format!(
+                "{url} is not a sprite index, so {base} doesn't look like an OpenRailwayMap server."
+            )
+        })
+}
+
+/// Whether `url` points at an Overpass API endpoint, the usual wrong address in
+/// the ORM base field (the Overpass settings sit right above it).
+fn looks_like_overpass(url: &str) -> bool {
+    let url = url.to_ascii_lowercase();
+    url.contains("overpass") || url.contains("/interpreter")
+}
+
 static FETCH_HEALTH: OnceLock<FetchHealth> = OnceLock::new();
 
 fn fetch_health() -> &'static FetchHealth {
@@ -636,6 +684,19 @@ mod tests {
         let before = health.windows.lock().unpoison().clone();
         health.record(ep, true, "x");
         assert_eq!(*health.windows.lock().unpoison(), before, "no more work after reporting");
+    }
+
+    #[test]
+    fn overpass_addresses_are_recognized() {
+        assert!(looks_like_overpass(
+            "https://maps.mail.ru/osm/tools/overpass/api/interpreter"
+        ));
+        assert!(looks_like_overpass(
+            "https://overpass.kumi.systems/api/interpreter"
+        ));
+        assert!(looks_like_overpass("https://example.org/api/interpreter"));
+        assert!(!looks_like_overpass("https://orm.sorlie.io"));
+        assert!(!looks_like_overpass("https://openrailwaymap.app"));
     }
 
     #[test]

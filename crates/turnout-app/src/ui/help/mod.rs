@@ -2,9 +2,15 @@
 //! it with the game, Report a problem, the wiki and About. The settings window
 //! shows [`HelpPage`] as its Help page; the Help menu offers the same actions.
 //!
-//! Actions this module dispatches for the app shell to handle:
-//! - [`ShowAddInNimby`]: show Get started at the "Add it in NIMBY Rails" step.
-//! - [`ShowStartWithNimby`]: open Settings at "Start with NIMBY Rails".
+//! Actions this module dispatches:
+//! - [`ShowAddInNimby`]: show Get started at the "Add it in NIMBY Rails" step,
+//!   handled by `ui::get_started` once its `init` ran, as is
+//!   `ui::get_started::ShowGetStarted`.
+//! - [`ShowStartWithNimby`]: open Settings at "Start with NIMBY Rails", for the
+//!   app shell to handle.
+//!
+//! The guides (vertical levels, troubleshooting) open in a dialog over the
+//! window they're asked from.
 //!
 //! [`ReportProblem`] is handled here once [`init`] has registered the report's
 //! attachment sources: it opens the report window.
@@ -21,6 +27,8 @@ use gpui_kit::{
     Styled, Window, div, px,
 };
 
+use super::get_started::ShowGetStarted;
+use super::guides::{self, Guide};
 use super::settings::layout;
 use report::ReportSources;
 
@@ -30,6 +38,11 @@ pub const WIKI_URL: &str = "https://github.com/SuperManifolds/Turnout/wiki";
 /// Turnout's source code and issue tracker.
 pub const SOURCE_URL: &str = "https://github.com/SuperManifolds/Turnout";
 
+const GET_STARTED_TITLE: &str = "Get started";
+const GET_STARTED_DESCRIPTION: &str =
+    "The steps from a fresh Turnout to OpenRailwayMap in NIMBY Rails, in the main window.";
+const GET_STARTED_LABEL: &str = "Open Get started";
+const GUIDE_LABEL: &str = "Read the guide";
 const ADD_TITLE: &str = "How to add Turnout to NIMBY Rails";
 const ADD_DESCRIPTION: &str = "The steps inside NIMBY Rails that show Turnout's maps in the game.";
 const ADD_LABEL: &str = "Show the steps";
@@ -104,6 +117,10 @@ impl HelpPage {
 impl RenderOnce for HelpPage {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let start_with_nimby = self.on_start_with_nimby;
+        let get_started = action_button("help-get-started", IconName::Map, GET_STARTED_LABEL)
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowGetStarted), cx));
+        let levels = guide_button("help-levels", Guide::Levels);
+        let troubleshooting = guide_button("help-troubleshooting", Guide::Troubleshooting);
         let add = action_button("help-add-in-nimby", IconName::BookOpen, ADD_LABEL)
             .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowAddInNimby), cx));
         let start = action_button("help-start-with-nimby", IconName::Play, START_LABEL).on_click(
@@ -118,12 +135,29 @@ impl RenderOnce for HelpPage {
             .on_click(|_, _, cx| cx.open_url(WIKI_URL));
         v_flex()
             .w_full()
+            .child(layout::row(
+                GET_STARTED_TITLE,
+                GET_STARTED_DESCRIPTION,
+                get_started,
+                cx,
+            ))
             .child(layout::row(ADD_TITLE, ADD_DESCRIPTION, add, cx))
+            .child(guide_row(Guide::Levels, levels, cx))
+            .child(guide_row(Guide::Troubleshooting, troubleshooting, cx))
             .child(layout::row(START_TITLE, START_DESCRIPTION, start, cx))
             .child(layout::row(REPORT_TITLE, REPORT_DESCRIPTION, report, cx))
             .child(layout::row(WIKI_TITLE, WIKI_DESCRIPTION, wiki, cx))
             .child(About)
     }
+}
+
+fn guide_button(id: &'static str, guide: Guide) -> Button {
+    action_button(id, IconName::BookOpen, GUIDE_LABEL)
+        .on_click(move |_, window, cx| guides::open(guide, window, cx))
+}
+
+fn guide_row(guide: Guide, button: Button, cx: &App) -> impl IntoElement {
+    layout::row(guide.title(), guide.description(), button, cx)
 }
 
 fn action_button(id: &'static str, icon: IconName, label: &'static str) -> Button {

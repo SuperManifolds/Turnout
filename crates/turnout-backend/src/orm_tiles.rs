@@ -603,11 +603,18 @@ pub struct OrmHandle {
 /// Stops the render workers along with the HTTP server.
 impl Drop for OrmHandle {
     fn drop(&mut self) {
-        self.dispatch.stop_workers(WORKER_STOP_TIMEOUT);
+        self.stop();
     }
 }
 
 impl OrmHandle {
+    /// Stops the render workers, waiting up to [`WORKER_STOP_TIMEOUT`] for
+    /// them, so no renderer is still working when the process exits. A second
+    /// call returns at once.
+    pub fn stop(&self) {
+        self.dispatch.stop_workers(WORKER_STOP_TIMEOUT);
+    }
+
     /// Why the render backend disabled itself after a runtime warm-up failure, or
     /// `None` while rendering works. Distinct from the preflight reason in
     /// [`OrmAvailability`]: this covers a device that passed preflight enumeration

@@ -28,6 +28,7 @@ use crate::nimby_launch::{self, NimbyLaunchSetup};
 use crate::orm_tiles::{OrmAvailability, OrmHandle};
 use crate::overlay::OverlayState;
 use crate::server_core::UnpoisonExt;
+use crate::activity::{SourceActivity, SourceKey};
 use crate::{log_tail, orm_tiles};
 
 pub use events::{BackendEvent, BackendEvents, OrmHealth, Server, ServerProblem};
@@ -63,9 +64,11 @@ impl BackendConfig {
     }
 }
 
-/// The running backend. Dropping it stops every server.
+/// The running backend. [`stop`](Backend::stop), or dropping it, stops every
+/// server.
 pub struct Backend {
-    runtime: Option<tokio::runtime::Runtime>,
+    /// `None` once stopped.
+    runtime: Mutex<Option<tokio::runtime::Runtime>>,
     handle: tokio::runtime::Handle,
     inner: Arc<Inner>,
 }
@@ -159,6 +162,45 @@ impl Backend {
         Ok(())
     }
 
+    /// Whether this install was used before the GPUI app: the Tauri app's
+    /// tour was finished, map sources were saved, or ORM options were saved.
+    #[must_use]
+    pub fn used_before(&self) -> bool {
+        let store = &self.inner.store;
+        let saved_groups = store
+            .get(turnout_settings::keys::OVERLAY_GROUPS)
+            .and_then(|groups| groups.as_array().map(|groups| !groups.is_empty()))
+            .unwrap_or(false);
+        self.inner.settings().tutorial_completed
+            || saved_groups
+            || !turnout_settings::orm_options(store).is_empty()
+    }
+
+    /// Whether "Check for updates" is on. A missing key means on.
+    #[must_use]
+    pub fn check_for_updates(&self) -> bool {
+        self.inner.settings().network.check_for_updates
+    }
+
+    /// Saves the "Check for updates" toggle, which the updater owns.
+    pub fn set_check_for_updates(&self, on: bool) -> CommandResult<()> {
+        Ok(turnout_settings::set_check_for_updates(
+            &self.inner.store,
+            on,
+        )?)
+    }
+
+    /// Checks that `url` (empty for the default) serves `OpenRailwayMap` tiles.
+    /// The error says, in a sentence for the settings window, why it doesn't.
+    pub fn check_orm_base(
+        &self,
+        url: &str,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let base = orm_tiles::resolve_base(Some(url));
+        let check = self.spawn(|_| async move { Ok(crate::orm_net::probe_base(&base).await) });
+        async move { check.await.map_err(|e| e.to_string())? }
+    }
+
     /// Saves the preview map's camera.
     pub fn set_map_view(&self, view: MapView) -> CommandResult<()> {
         Ok(turnout_settings::set_map_view(&self.inner.store, view)?)
@@ -204,11 +246,35 @@ impl Backend {
         nimby_launch::nimby_launch_setup()
     }
 
-    /// What NIMBY Rails fetched recently, per source. The servers don't record
-    /// requests yet, so this is empty.
+    /// What NIMBY Rails fetched recently, per source: each ORM link it used and
+    /// each group server it read. Preview requests don't count.
     #[must_use]
     pub fn nimby_activity(&self) -> Vec<crate::activity::SourceActivity> {
-        Vec::new()
+        let links = self
+            .inner
+            .orm
+            .as_ref()
+            .map_or_else(Vec::new, OrmHandle::nimby_activity);
+        let orm = links.into_iter().map(|link| SourceActivity {
+            source: SourceKey::Orm {
+                query: link.query,
+                view: link.view,
+            },
+            last_tilejson: link.tilejson_at,
+            last_tile: link.tile_at,
+            last_outcome: None,
+            failed_tiles: 0,
+        });
+        let groups = crate::overlay::nimby_activity(&self.inner.overlays)
+            .into_iter()
+            .map(|(id, seen)| SourceActivity {
+                source: SourceKey::Group { id },
+                last_tilejson: seen.tilejson,
+                last_tile: seen.tile,
+                last_outcome: None,
+                failed_tiles: 0,
+            });
+        orm.chain(groups).collect()
     }
 
     /// Servers that aren't serving their fixed port.
@@ -231,19 +297,29 @@ impl Backend {
     pub fn shutdown(self) {
         drop(self);
     }
-}
 
-impl Drop for Backend {
-    fn drop(&mut self) {
-        crate::cartometro::stop_cartometro(&self.inner.cartometro);
-        let Some(runtime) = self.runtime.take() else {
+    /// Stops every server, the ORM render workers and the runtime, waiting a
+    /// bounded time for each. Later calls do nothing, and the methods that need
+    /// the runtime fail from then on.
+    pub fn stop(&self) {
+        let Some(runtime) = self.runtime.lock().unpoison().take() else {
             return;
         };
+        crate::cartometro::stop_cartometro(&self.inner.cartometro);
+        if let Some(orm) = &self.inner.orm {
+            orm.stop();
+        }
         // Waiting for the workers would block an async caller's thread.
         if tokio::runtime::Handle::try_current().is_ok() {
             runtime.shutdown_background();
         } else {
             runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
         }
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

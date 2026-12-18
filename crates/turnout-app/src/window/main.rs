@@ -5,12 +5,21 @@ use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, div, px, size,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
+    WindowAppearance, div, px, size,
 };
 
+use turnout_app::map::TileMap;
+use turnout_app::map::basemap::BaseMap;
+use turnout_app::ui::help::ReportProblem;
+use turnout_app::ui::sources::panel::SourcesEvent;
+use turnout_core::web_mercator::LngLatBounds;
+
 use super::Kind;
+use crate::backend::Preview;
 use crate::ui::settings::SettingsCategory;
-use crate::ui::{get_started, rail, sources};
+use crate::ui::{get_started, notices, rail, sources};
+use crate::updater::{self, UpdateChip, UpdatePrompt};
 use crate::{backend, theme, tray};
 
 const WIDTH: f32 = 1200.0;
@@ -22,6 +31,9 @@ const SIDEBAR_PADDING: f32 = 16.0;
 const SIDEBAR_GAP: f32 = 24.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
 const BAR_PADDING: f32 = 12.0;
+/// Where the update prompt sits over the map, from the window's top right.
+const PROMPT_TOP: f32 = 48.0;
+const PROMPT_RIGHT: f32 = 16.0;
 const MAP_ICON_SIZE: f32 = 48.0;
 const APP_NAME: &str = "Turnout";
 const MAP_PLACEHOLDER: &str = "The map preview appears here.";
@@ -58,8 +70,7 @@ pub fn opened(result: gpui_kit::Result<()>, cx: &mut App) {
 }
 
 /// The open main window, if any.
-#[cfg(all(test, feature = "test-support"))]
-pub fn handle(cx: &mut App) -> Option<gpui_kit::AnyWindowHandle> {
+pub fn open_handle(cx: &mut App) -> Option<gpui_kit::AnyWindowHandle> {
     match super::slot(Kind::Main, cx) {
         super::Slot::Open(handle) => Some(handle),
         super::Slot::Closed | super::Slot::Opening => None,
@@ -67,22 +78,76 @@ pub fn handle(cx: &mut App) -> Option<gpui_kit::AnyWindowHandle> {
 }
 
 /// The main window's root view. It holds no state that has to survive a
-/// close: models live in app-level globals.
+/// close: models live in app-level globals, and the map reopens at the saved
+/// view.
 pub struct MainWindow {
     menu_bar: Option<Entity<AppMenuBar>>,
-    _appearance: Subscription,
+    /// The map, when the tile servers run.
+    map: Option<Entity<TileMap>>,
+    update_chip: Option<Entity<UpdateChip>>,
+    update_prompt: Option<Entity<UpdatePrompt>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl MainWindow {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let appearance = cx.observe_window_appearance(window, |_, window, cx| {
+        let mut subscriptions = vec![cx.observe_window_appearance(window, |this, window, cx| {
             theme::follow_appearance(window, cx);
-        });
+            this.sync_map(window, cx);
+        })];
         // macOS shows the menus in the system menu bar.
         let menu_bar = (!cfg!(target_os = "macos")).then(|| AppMenuBar::new(cx));
-        Self {
+        notices::install_close_notice(window, cx);
+        let map = open_map(window, cx);
+        if map.is_some() {
+            subscriptions.extend(follow_preview(window, cx));
+        }
+        subscriptions.extend(follow_sources(cx));
+        let updater = updater::global(cx);
+        let mut this = Self {
             menu_bar,
-            _appearance: appearance,
+            map,
+            update_chip: updater.as_ref().map(|u| updater::chip(u, cx)),
+            update_prompt: updater.as_ref().map(|u| updater::prompt(u, cx)),
+            _subscriptions: subscriptions,
+        };
+        this.sync_map(window, cx);
+        this
+    }
+
+    /// Shows the servers' rail overlay and map sources on the map, over the
+    /// base map in the chosen theme.
+    fn sync_map(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (Some(map), Some(preview)) = (&self.map, backend::preview(cx)) else {
+            return;
+        };
+        let preview = preview.read(cx).clone();
+        let base = BaseMap::carto(preview.dark(system_dark(window)));
+        map.update(cx, |map, cx| {
+            map.set_base(base, cx);
+            map.set_orm(preview.orm(), cx);
+            map.set_groups(preview.groups(), cx);
+        });
+    }
+
+    fn on_sources_event(&mut self, event: &SourcesEvent, cx: &mut Context<Self>) {
+        match event {
+            SourcesEvent::ZoomTo([west, south, east, north]) => {
+                let bounds = LngLatBounds {
+                    west: *west,
+                    south: *south,
+                    east: *east,
+                    north: *north,
+                };
+                if let Some(map) = &self.map {
+                    map.update(cx, |map, cx| map.fit_bounds(bounds, cx));
+                }
+            }
+            SourcesEvent::OpenSettings => {
+                super::settings::show(SettingsCategory::AppleMaps, cx);
+            }
+            SourcesEvent::ReportProblem => cx.dispatch_action(&ReportProblem),
+            SourcesEvent::Changed => {}
         }
     }
 
@@ -98,6 +163,8 @@ impl MainWindow {
             h_flex()
                 .px(px(BAR_PADDING))
                 .gap_1()
+                .items_center()
+                .children(self.update_chip.clone())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     Button::new("open-help")
@@ -129,6 +196,7 @@ impl Render for MainWindow {
         let theme = cx.theme();
         let content = v_flex()
             .id("main-window")
+            .relative()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
@@ -139,9 +207,16 @@ impl Render for MainWindow {
                     .flex_1()
                     .min_h_0()
                     .child(sidebar(cx))
-                    .child(map_area(cx)),
+                    .child(map_area(self.map.as_ref(), cx)),
             )
-            .child(status_bar(cx));
+            .child(status_bar(cx))
+            .children(self.update_prompt.clone().map(|prompt| {
+                div()
+                    .absolute()
+                    .top(px(PROMPT_TOP))
+                    .right(px(PROMPT_RIGHT))
+                    .child(prompt)
+            }));
         super::frame(content)
     }
 }
@@ -165,12 +240,52 @@ fn sidebar(cx: &App) -> impl IntoElement {
         return sections.child(get_started::GetStarted);
     }
     sections
+        .child(notices::SidebarNotices)
         .child(rail::RailSection)
         .child(sources::SourcesSection)
 }
 
-/// The map area. `crate::map` (P5b) renders the map here.
-fn map_area(cx: &App) -> impl IntoElement {
+/// Opens the map at the saved view, when the tile servers run.
+fn open_map(window: &mut Window, cx: &mut Context<MainWindow>) -> Option<Entity<TileMap>> {
+    let services = backend::map_services(cx)?;
+    Some(cx.new(|cx| TileMap::new(services, BaseMap::None, window, cx)))
+}
+
+/// Keeps the map in step with what the servers serve.
+fn follow_preview(window: &mut Window, cx: &mut Context<MainWindow>) -> Option<Subscription> {
+    let preview: Entity<Preview> = backend::preview(cx)?;
+    Some(cx.observe_in(&preview, window, |this, _, window, cx| {
+        this.sync_map(window, cx);
+    }))
+}
+
+/// Acts on the map sources panel's requests: zoom the map, open Settings,
+/// report a problem.
+fn follow_sources(cx: &mut Context<MainWindow>) -> Option<Subscription> {
+    let panel = sources::panel(cx)?;
+    Some(cx.subscribe(&panel, |this, _, event, cx| {
+        this.on_sources_event(event, cx);
+    }))
+}
+
+fn system_dark(window: &Window) -> bool {
+    matches!(
+        window.appearance(),
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
+}
+
+/// The map area: the map, or a placeholder while the servers aren't running.
+fn map_area(map: Option<&Entity<TileMap>>, cx: &App) -> impl IntoElement {
+    if let Some(map) = map {
+        return div()
+            .id("map-area")
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .child(map.clone())
+            .into_any_element();
+    }
     let theme = cx.theme();
     v_flex()
         .id("map-area")
@@ -183,6 +298,7 @@ fn map_area(cx: &App) -> impl IntoElement {
         .text_color(theme.muted_foreground)
         .child(Icon::new(IconName::Map).size(px(MAP_ICON_SIZE)))
         .child(div().text_sm().child(MAP_PLACEHOLDER))
+        .into_any_element()
 }
 
 fn status_bar(cx: &App) -> impl IntoElement {
@@ -214,7 +330,7 @@ mod tests {
         let backend = testing::init_app(cx);
         cx.update(show);
         cx.run_until_parked();
-        let main = cx.update(handle).expect("the main window opened");
+        let main = cx.update(open_handle).expect("the main window opened");
 
         cx.update_window(main, |_, window, _| window.remove_window())
             .expect("the window was open");

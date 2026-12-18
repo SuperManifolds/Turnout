@@ -554,6 +554,15 @@ pub fn apply_apple_credentials(
     status
 }
 
+/// When NIMBY Rails last read each served group, by group id.
+pub fn nimby_activity(state: &OverlayState) -> Vec<(u32, tile_server::NimbyActivity)> {
+    let groups = state.groups.lock().unpoison();
+    groups
+        .iter()
+        .map(|group| (group.id, group.handle.nimby_activity()))
+        .collect()
+}
+
 /// The stored groups the last restore couldn't serve because their port was taken.
 pub fn unserved_groups(state: &OverlayState) -> Vec<UnservedGroup> {
     state.unserved.lock().unpoison().clone()

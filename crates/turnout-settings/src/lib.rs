@@ -20,8 +20,8 @@ pub use paths::{
 pub use settings::{
     MapView, NetworkSettings, ORM_CONTROLS, Onboarding, OrmLink, PreferenceChanges, Settings,
     add_orm_link, apply_preferences, forget_orm_link, load, orm_links, orm_options,
-    rename_orm_link, set_existing_user_banner_dismissed, set_map_view, set_onboarding,
-    set_orm_options, set_tray_notice_shown,
+    rename_orm_link, set_check_for_updates, set_existing_user_banner_dismissed, set_map_view,
+    set_onboarding, set_orm_options, set_tray_notice_shown,
 };
 pub use store::Store;
 pub use timestamp::utc_now_rfc3339;

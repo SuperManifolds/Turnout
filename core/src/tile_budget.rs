@@ -8,8 +8,9 @@ use std::hash::Hash;
 use crate::map_camera::Viewport;
 use crate::tile_cover::{LevelPolicy, TileGrid, worst_case_count};
 
-/// Decoded tile bytes the preview may hold (Memory ceiling in the GPUI plan).
-pub const DECODED_BUDGET: usize = 64 << 20;
+/// Decoded tile bytes the preview may hold (Memory ceiling in the GPUI plan:
+/// the whole app stays under 500 MB while the preview pans).
+pub const DECODED_BUDGET: usize = 24 << 20;
 /// Share of the budget the visible set may use. The rest keeps fallbacks and
 /// recently seen tiles for panning back.
 pub const VISIBLE_SHARE: f64 = 0.75;
@@ -350,12 +351,14 @@ mod tests {
     ];
 
     /// Rung and worst-case visible MiB at that rung (or at L3 when the screen
-    /// falls to L4) for `DECODED_BUDGET` = 64 MiB, whose visible share is 48 MiB.
-    const TABLE_64_MIB: [(Rung, f64, Rung, f64); 5] = [
+    /// falls to L4) for `DECODED_BUDGET` = 24 MiB, whose visible share is 18 MiB.
+    /// Even the smallest screen's L3 (29.5 MiB) exceeds it, so every screen
+    /// lands on L4 and leaves the view's edges empty.
+    const TABLE_24_MIB: [(Rung, f64, Rung, f64); 5] = [
         // (rung with 1 group, MiB, rung with 3 groups, MiB)
-        (Rung::L3, 47.0, Rung::L4, 74.0),
-        (Rung::L2, 29.5, Rung::L2, 47.0),
-        (Rung::L2, 47.0, Rung::L4, 74.0),
+        (Rung::L4, 47.0, Rung::L4, 74.0),
+        (Rung::L4, 29.5, Rung::L4, 47.0),
+        (Rung::L4, 47.0, Rung::L4, 74.0),
         (Rung::L4, 62.5, Rung::L4, 101.0),
         (Rung::L4, 62.5, Rung::L4, 101.0),
     ];
@@ -365,9 +368,9 @@ mod tests {
     }
 
     #[test]
-    fn rungs_for_screens_a_to_e_match_the_64_mib_table() {
+    fn rungs_for_screens_a_to_e_match_the_24_mib_table() {
         for ((name, vp, scale), (one, one_mib, three, three_mib)) in
-            SCREENS.into_iter().zip(TABLE_64_MIB)
+            SCREENS.into_iter().zip(TABLE_24_MIB)
         {
             for (groups, rung, cost) in [(1, one, one_mib), (3, three, three_mib)] {
                 let demands = layers(groups);

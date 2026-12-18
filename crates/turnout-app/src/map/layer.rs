@@ -356,10 +356,10 @@ mod tests {
         let rung = |width, height, scale| {
             choose_rung(Viewport { width, height }, scale, &demands, DECODED_BUDGET)
         };
-        // MacBook 14": everything at `@1x`, the rail overlay upscaled.
-        assert_eq!(rung(1512.0, 982.0, 2.0), Rung::L2);
-        // 1440p at 1x: even floor levels exceed the visible share.
+        // At 24 MiB even floor levels exceed the visible share on every
+        // reference screen, so the view's edges are left empty.
+        assert_eq!(rung(1512.0, 982.0, 2.0), Rung::L4);
         assert_eq!(rung(2560.0, 1440.0, 1.0), Rung::L4);
-        assert_eq!(rung(1920.0, 1080.0, 1.0), Rung::L3);
+        assert_eq!(rung(1920.0, 1080.0, 1.0), Rung::L4);
     }
 }

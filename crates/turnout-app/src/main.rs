@@ -10,21 +10,15 @@ mod lifecycle;
 mod menu;
 mod theme;
 mod tray;
-mod window;
-// P5b adds `mod map;` (the map widget) here.
-// Built for its tests until the shell starts it with the backend's runtime
-// and settings store (after P3b).
-#[cfg(all(test, feature = "test-support"))]
 mod updater;
+mod window;
 #[cfg(all(test, feature = "test-support"))]
 mod testing;
-
-use std::rc::Rc;
 
 use gpui_kit::{App, QuitMode};
 use turnout_app::ui;
 
-use crate::backend::{Backend, CrashReporting};
+use crate::backend::{CrashReporting, Started};
 use crate::instance::{Claim, Listener};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -61,8 +55,8 @@ fn main() {
         }
     };
     // The servers start before the UI, so NIMBY Rails never waits on it.
-    let backend = backend::start();
-    run(backend, listener, crash_reporting);
+    let started = backend::start();
+    run(started, listener, crash_reporting);
 }
 
 /// Logs how this copy was installed. Reading the bundle marker keeps the one
@@ -75,7 +69,7 @@ fn log_bundle_kind() {
 }
 
 fn run(
-    backend: Rc<dyn Backend>,
+    started: Started,
     listener: Option<Listener>,
     crash_reporting: Option<CrashReporting>,
 ) {
@@ -86,28 +80,30 @@ fn run(
     app.run(move |cx| {
         cx.set_app_identity(APP_ID, APP_NAME);
         gpui_kit::init(cx);
-        // P3b: `runtime::init_from_handle(cx, backend.handle())` goes here.
         theme::init(cx);
-        backend::install(backend, cx);
+        // The views' models over the servers, the updater and the event loop.
+        backend::install(started, cx);
+        #[cfg(feature = "driver")]
+        ui::sources::init_demo(cx);
         lifecycle::init(crash_reporting, cx);
         window::init(cx);
-        // P3b and P5: model entities and `events::start(cx)` go here.
-        #[cfg(feature = "driver")]
-        ui::sources::init(cx);
         menu::init(cx);
-        start_tray(cx);
+        let tray_shown = start_tray(cx);
+        backend::install_get_started(tray_shown, cx);
         if let Some(listener) = listener {
             instance::serve(listener, cx);
         }
         window::main::show(cx);
-        // P6b: `updater::start(cx)` goes here.
     });
 }
 
-fn start_tray(cx: &mut App) {
-    if tray::start(cx) {
+/// Starts the tray icon and returns whether it shows.
+fn start_tray(cx: &mut App) -> bool {
+    let shown = tray::start(cx);
+    if shown {
         tray::set_status(&backend::status_line(cx), cx);
     }
+    shown
 }
 
 /// Shows only the notice about the old Turnout, then exits.
