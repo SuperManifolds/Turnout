@@ -44,6 +44,8 @@ const BUTTON_PADDING_X: f32 = 10.0;
 pub const ICON_SMALL: f32 = 14.0;
 pub const ICON: f32 = 16.0;
 pub const ICON_EMPTY: f32 = 32.0;
+const RADIO_SIZE: f32 = 14.0;
+const RADIO_DOT: f32 = 6.0;
 pub const STATUS_DOT: f32 = 8.0;
 
 /// How much of the accent a selected item's fill and border take.
@@ -203,6 +205,21 @@ pub fn card(cx: &App) -> Div {
         .bg(raised(cx))
 }
 
+/// The selection marker shared by presets and graphics cards.
+pub fn radio_dot(checked: bool, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .size(px(RADIO_SIZE))
+        .flex_none()
+        .rounded_full()
+        .border_2()
+        .border_color(if checked { theme.primary } else { theme.input })
+        .flex()
+        .items_center()
+        .justify_center()
+        .children(checked.then(|| div().size(px(RADIO_DOT)).rounded_full().bg(theme.primary)))
+}
+
 /// A round status dot, filled with `colour` or hollow without one.
 pub fn status_dot(colour: Option<Hsla>, cx: &App) -> Div {
     let dot = div().size(px(STATUS_DOT)).flex_none().rounded_full();
@@ -243,7 +260,7 @@ pub fn button(
 /// An icon-only ghost button. The tooltip names it for screen readers too.
 pub fn icon_button(
     id: impl Into<ElementId>,
-    icon: IconName,
+    icon: impl Into<Icon>,
     tooltip: impl Into<SharedString>,
 ) -> Button {
     Button::new(id).ghost().small().icon(icon).tooltip(tooltip)

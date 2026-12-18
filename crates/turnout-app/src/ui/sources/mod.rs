@@ -29,7 +29,7 @@ use panel::SourcesPanel;
 
 pub use panel::Inspector;
 
-const TITLE: &str = "Your map sources";
+const TITLE: &str = "Map sources";
 const SUBTITLE: &str = "Each one shows up as one map source in NIMBY Rails. \
                         The maps inside it are stacked into one picture.";
 /// A non-empty value fills the panel with sample sources, for screenshots of

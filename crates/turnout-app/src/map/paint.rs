@@ -8,7 +8,8 @@ use std::sync::Arc;
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, Context, Corners, DispatchPhase, Hsla,
     InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Pixels, Render, RenderImage, SharedString, Styled, Window, canvas, div, outline, px, rgba,
+    Pixels, Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
+    div, outline, px, rgba,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
@@ -99,6 +100,7 @@ impl Render for TileMap {
                 .absolute()
                 .top(px(EDGE_GAP))
                 .left(px(EDGE_GAP))
+                .right(px(EDGE_GAP))
                 .child(self.search.clone()),
         )
         .children(self.notice().map(|text| notice(text, cx)))
@@ -305,7 +307,14 @@ fn zoom_buttons(cx: &mut Context<TileMap>) -> impl IntoElement {
 }
 
 fn attribution_label(text: SharedString, cx: &App) -> impl IntoElement {
+    let full = text.clone();
     div()
+        .id("map-attribution")
+        .max_w_full()
+        .truncate()
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+        })
         .absolute()
         .right(px(0.0))
         .bottom(px(0.0))

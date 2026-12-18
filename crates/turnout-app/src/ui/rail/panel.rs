@@ -1,17 +1,17 @@
 //! The Rail overlay page: preset cards, the way into Customize, "Copy link
 //! for NIMBY Rails" and the links copied so far.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
+use gpui_kit::base::Radio;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext, Context, Div, Entity, Hsla, InteractiveElement, IntoElement, ParentElement,
-    Render, Role, SharedString, StatefulInteractiveElement, Styled, Subscription, TestSupportExt,
-    Window, div, px,
+    App, Context, Div, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, Render, Role,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, TestSupportExt, Window,
+    div, px,
 };
 
 use super::model::{self, LinkRow, LinkStatus, PRESET_CARDS, StatusKind};
@@ -29,8 +29,7 @@ const CUSTOM_HINT: &str = "Your own mix, set in Customize";
 const CUSTOMIZE_LABEL: &str = "Customize";
 const COPY_LABEL: &str = "Copy link for NIMBY Rails";
 const COPY_NOTE: &str = "Each link keeps the settings it was copied with.";
-const COPIED_NOTE: &str = "Copied. This link keeps these settings: if you change them in Turnout later, this source in NIMBY Rails stays the same. Copy a new link for other settings.";
-const COPIED_LINK_LABEL: &str = "Link for NIMBY Rails";
+const COPY_FEEDBACK: Duration = Duration::from_secs(2);
 const LINKS_TITLE: &str = "Links you've copied";
 const COPY_AGAIN_LABEL: &str = "Copy again";
 const UNAVAILABLE_TITLE: &str = "The rail overlay can't draw on this computer";
@@ -39,8 +38,6 @@ const ERROR_TITLE: &str = "Something went wrong";
 const LINK_TEXT_INDENT: f32 = style::STATUS_DOT + style::SPACE_MD;
 const UNAVAILABLE_ID: &str = "rail-unavailable";
 const ERROR_ID: &str = "rail-error";
-const RADIO_SIZE: f32 = 14.0;
-const RADIO_DOT: f32 = 6.0;
 const SWATCH_WIDTH: f32 = 28.0;
 const SWATCH_HEIGHT: f32 = 18.0;
 const SWATCH_RADIUS: f32 = 4.0;
@@ -65,7 +62,6 @@ pub const PRESET_ID: &str = "rail-preset";
 pub const CUSTOM_ID: &str = "rail-preset-custom";
 pub const CUSTOMIZE_ID: &str = "rail-customize";
 pub const COPY_ID: &str = "rail-copy-link";
-pub const COPIED_LINK_ID: &str = "rail-copied-link";
 pub const LINKS_ID: &str = "rail-links";
 pub const LINK_ID: &str = "rail-link";
 pub const LINK_NAME_ID: &str = "rail-link-name";
@@ -79,67 +75,38 @@ pub fn indexed_id(kind: &str, index: usize) -> SharedString {
     SharedString::from(format!("{kind}-{index}"))
 }
 
-/// The rail overlay section. It keeps the copied link's selectable field, and
-/// renders the app-wide [`RailState`].
+/// The rail overlay section and its transient clipboard feedback.
 pub struct RailPanel {
     state: Entity<RailState>,
-    link_field: Entity<InputState>,
+    copy_feedback: Option<Task<()>>,
     _observe: Subscription,
 }
 
 impl RailPanel {
-    pub fn new(state: Entity<RailState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let copied = state
-            .read(cx)
-            .copied()
-            .map_or_else(String::new, |link| model::link_url(&link.query));
-        let link_field = cx.new(|cx| InputState::new(window, cx).default_value(copied));
+    pub fn new(state: Entity<RailState>, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&state, |_, _, cx| cx.notify());
         Self {
             state,
-            link_field,
+            copy_feedback: None,
             _observe: observe,
         }
     }
 
-    fn copy_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(url) = self.state.update(cx, RailState::copy_link) else {
-            return;
-        };
-        self.link_field
-            .update(cx, |field, cx| field.set_value(url, window, cx));
+    fn copy_link(&mut self, cx: &mut Context<Self>) {
+        self.copy_feedback = self.state.update(cx, RailState::copy_link).map(|_| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(COPY_FEEDBACK).await;
+                let _ = this.update(cx, |panel, cx| {
+                    panel.copy_feedback = None;
+                    cx.notify();
+                });
+            })
+        });
+        cx.notify();
     }
 
     fn header(cx: &App) -> Div {
         style::heading(TITLE, SUBTITLE, cx)
-    }
-
-    fn presets(&self, cx: &App) -> Div {
-        let options = self.state.read(cx).options();
-        let active = model::active_preset(options).map(|card| card.preset);
-        let rows = PRESET_CARDS.iter().enumerate().map(|(index, card)| {
-            let state = self.state.clone();
-            let preset = card.preset;
-            preset_row(
-                indexed_id(PRESET_ID, index),
-                card.label,
-                card.hint,
-                PRESET_SWATCHES.get(index).copied(),
-                active == Some(preset),
-                cx,
-            )
-            .on_click(move |_, _, cx| {
-                state.update(cx, |state, cx| state.apply_preset(preset, cx));
-            })
-            .test_support()
-        });
-        let custom = active.is_none().then(|| {
-            preset_row(CUSTOM_ID.into(), CUSTOM_LABEL, CUSTOM_HINT, None, true, cx).test_support()
-        });
-        v_flex()
-            .gap(px(style::SPACE_XS))
-            .children(rows)
-            .children(custom)
     }
 
     /// The way into Customize: what the options are now, and a chevron.
@@ -150,6 +117,10 @@ impl RailPanel {
         h_flex()
             .id(CUSTOMIZE_ID)
             .test_support()
+            .role(Role::Button)
+            .focusable()
+            .tab_index(0)
+            .focus(|row| row.border_color(style::selected_border(cx)))
             .aria_label(CUSTOMIZE_LABEL)
             .w_full()
             .gap(px(style::SPACE_MD))
@@ -174,18 +145,23 @@ impl RailPanel {
     fn copy_area(&self, cx: &mut Context<Self>) -> Div {
         let state = self.state.read(cx);
         let unavailable = state.unavailable().map(str::to_owned);
-        let copied = state.copied().is_some();
+        let copied = self.copy_feedback.is_some();
         let error = state.error().map(str::to_owned);
-        let copy = style::button(COPY_ID, ButtonRole::Primary, COPY_LABEL, cx)
-            .icon(if copied {
-                IconName::Check
-            } else {
-                IconName::Copy
-            })
-            .w_full()
-            .disabled(unavailable.is_some())
-            .when_some(unavailable.clone(), Button::tooltip)
-            .on_click(cx.listener(|this, _, window, cx| this.copy_link(window, cx)));
+        let copy = style::button(
+            COPY_ID,
+            ButtonRole::Primary,
+            if copied { "Copied" } else { COPY_LABEL },
+            cx,
+        )
+        .icon(if copied {
+            IconName::Check
+        } else {
+            IconName::Copy
+        })
+        .w_full()
+        .disabled(unavailable.is_some())
+        .when_some(unavailable.clone(), Button::tooltip)
+        .on_click(cx.listener(|this, _, _, cx| this.copy_link(cx)));
         v_flex()
             .gap(px(style::SPACE_SM))
             .children(
@@ -194,18 +170,6 @@ impl RailPanel {
             )
             .child(copy)
             .child(style::secondary(COPY_NOTE, cx))
-            .children(copied.then(|| {
-                v_flex()
-                    .gap(px(style::SPACE_SM))
-                    .child(style::secondary(COPIED_NOTE, cx))
-                    .child(
-                        Input::new(&self.link_field)
-                            .id(COPIED_LINK_ID)
-                            .aria_label(COPIED_LINK_LABEL)
-                            .readonly(true)
-                            .small(),
-                    )
-            }))
             .children(error.map(|error| Alert::error(ERROR_ID, ERROR_TITLE).body(error)))
     }
 
@@ -233,7 +197,7 @@ impl RailPanel {
             style::icon_button(
                 indexed_id(LINK_COPY_ID, index),
                 IconName::Copy,
-                COPY_AGAIN_LABEL,
+                format!("{COPY_AGAIN_LABEL}: {url}"),
             )
             .on_click(move |_, _, cx| {
                 state.update(cx, |state, cx| state.copy_again(&url, cx));
@@ -293,11 +257,44 @@ impl Render for RailPanel {
                             .update(cx, |state, cx| state.set_preview_visible(*on, cx));
                     })),
             )
-            .child(self.presets(cx))
+            .child(presets(&self.state, PRESET_ID, true, cx))
             .child(self.customize_row(cx))
             .child(self.copy_area(cx))
             .children(self.links(cx))
     }
+}
+
+pub(crate) fn presets(state: &Entity<RailState>, id: &'static str, hints: bool, cx: &App) -> Div {
+    let active = model::active_preset(state.read(cx).options()).map(|card| card.preset);
+    let rows = PRESET_CARDS.iter().enumerate().map(|(index, card)| {
+        let state = state.clone();
+        let preset = card.preset;
+        preset_row(
+            indexed_id(id, index),
+            card.label,
+            hints.then_some(card.hint),
+            PRESET_SWATCHES.get(index).copied(),
+            active == Some(preset),
+            cx,
+        )
+        .on_change(move |_, _, _, cx| {
+            state.update(cx, |state, cx| state.apply_preset(preset, cx));
+        })
+    });
+    let custom = active.is_none().then(|| {
+        preset_row(
+            CUSTOM_ID.into(),
+            CUSTOM_LABEL,
+            hints.then_some(CUSTOM_HINT),
+            None,
+            true,
+            cx,
+        )
+    });
+    v_flex()
+        .gap(px(style::SPACE_XS))
+        .children(rows)
+        .children(custom)
 }
 
 /// One preset in the list: a radio dot, a swatch of its colours, its name
@@ -305,22 +302,13 @@ impl Render for RailPanel {
 fn preset_row(
     id: SharedString,
     label: &'static str,
-    hint: &'static str,
+    hint: Option<&'static str>,
     swatch: Option<[u32; 3]>,
     checked: bool,
     cx: &App,
-) -> gpui_kit::Stateful<Div> {
+) -> Radio {
     let theme = cx.theme();
-    let dot = div()
-        .size(px(RADIO_SIZE))
-        .flex_none()
-        .rounded_full()
-        .border_1()
-        .border_color(if checked { theme.primary } else { theme.border })
-        .flex()
-        .items_center()
-        .justify_center()
-        .children(checked.then(|| div().size(px(RADIO_DOT)).rounded_full().bg(theme.primary)));
+    let dot = style::radio_dot(checked, cx);
     let swatch = h_flex()
         .w(px(SWATCH_WIDTH))
         .h(px(SWATCH_HEIGHT))
@@ -334,9 +322,12 @@ fn preset_row(
                 .unwrap_or(CUSTOM_SWATCH)
                 .map(|colour| div().flex_1().h_full().bg(gpui_kit::rgb(colour))),
         );
-    h_flex()
-        .id(id)
-        .aria_label(label)
+    Radio::new(id)
+        .checked(checked)
+        .accessibility_label(label)
+        .flex()
+        .items_center()
+        .focus(|row| row.border_color(style::selected_border(cx)))
         .w_full()
         .gap(px(style::SPACE_MD))
         .px(px(style::SPACE_MD))
@@ -361,7 +352,7 @@ fn preset_row(
                 .flex_1()
                 .min_w_0()
                 .child(style::label(label))
-                .child(style::secondary(hint, cx).truncate()),
+                .children(hint.map(|hint| style::secondary(hint, cx).truncate())),
         )
 }
 

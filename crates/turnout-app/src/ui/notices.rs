@@ -98,6 +98,7 @@ pub struct NoticesState {
     backend: Rc<dyn NoticesBackend>,
     ports: Vec<PortProblem>,
     warnings: OrmWarnings,
+    expanded: bool,
     camera_error: Option<String>,
     _refresh: Task<()>,
 }
@@ -115,6 +116,7 @@ impl NoticesState {
         Self {
             ports: backend.port_problems(),
             warnings: backend.orm_warnings(),
+            expanded: false,
             camera_error: backend.camera_error(),
             backend,
             _refresh: refresh,
@@ -185,7 +187,9 @@ impl RenderOnce for AppBanner {
                 }))
                 .collect()
         });
-        column(BANNER_ID, notices).p(px(style::SPACE_LG))
+        column(BANNER_ID, notices)
+            .px(px(style::SPACE_XL))
+            .pt(px(style::SPACE_XL))
     }
 }
 
@@ -199,6 +203,35 @@ impl RenderOnce for RailNotices {
         let mut notices = get_started::cards(cx);
         if let Some(state) = state(cx) {
             let warnings = state.read(cx).warnings;
+            let count =
+                notices.len() + usize::from(warnings.slow) + usize::from(warnings.upstream_failing);
+            if count > 1 {
+                let expanded = state.read(cx).expanded;
+                let toggle = state.clone();
+                let button = style::button(
+                    "notice-toggle",
+                    ButtonRole::Ghost,
+                    if expanded {
+                        "Hide details"
+                    } else {
+                        "Show details"
+                    },
+                    cx,
+                )
+                .on_click(move |_, _, cx| {
+                    toggle.update(cx, |state, cx| {
+                        state.expanded = !expanded;
+                        cx.notify();
+                    });
+                });
+                if !expanded {
+                    let summary =
+                        Alert::warning("notice-summary", format!("{count} things need attention"))
+                            .action(button);
+                    return column(NOTICES_ID, vec![summary.into_any_element()]);
+                }
+                notices.insert(0, button.into_any_element());
+            }
             if warnings.slow {
                 notices.push(slow_notice(cx));
             }

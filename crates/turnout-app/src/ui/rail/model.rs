@@ -53,37 +53,37 @@ pub const PRESET_CARDS: &[PresetCard] = &[
     PresetCard {
         preset: "Infrastructure",
         label: "Infrastructure",
-        hint: "Tracks by use (main line, branch, industrial), stations, platforms and switches.",
+        hint: "Main lines, branches and sidings",
     },
     PresetCard {
         preset: "Speed",
         label: "Speed",
-        hint: "Tracks coloured by speed limit, with speed signals.",
+        hint: "Each track by its speed limit",
     },
     PresetCard {
         preset: "Signals",
         label: "Signals",
-        hint: "Train protection systems and signals.",
+        hint: "Signals and train protection",
     },
     PresetCard {
         preset: "Electrification",
         label: "Electrification",
-        hint: "Voltage and frequency, overhead wires and substations.",
+        hint: "Voltage, wires and substations",
     },
     PresetCard {
         preset: "Track",
         label: "Track gauge",
-        hint: "Tracks coloured by gauge.",
+        hint: "Each track by its gauge",
     },
     PresetCard {
         preset: "Operator",
         label: "Operator",
-        hint: "Who runs each line and station.",
+        hint: "Who runs each line",
     },
     PresetCard {
         preset: "Route",
         label: "Routes",
-        hint: "Train routes along the tracks.",
+        hint: "Train routes on the tracks",
     },
 ];
 
@@ -206,8 +206,8 @@ pub const OPTION_ROWS: &[OptionRow] = &[
     },
     OptionRow {
         key: "catenaries",
-        label: "Overhead wires (catenary)",
-        help: None,
+        label: "Overhead wires",
+        help: Some("Catenary"),
         pick: Pick::One(OWNABLE),
     },
     OptionRow {
@@ -218,8 +218,8 @@ pub const OPTION_ROWS: &[OptionRow] = &[
     },
     OptionRow {
         key: "substations",
-        label: "Substations (power supply)",
-        help: None,
+        label: "Substations",
+        help: Some("Power supply"),
         pick: Pick::One(OWNABLE),
     },
     OptionRow {
@@ -265,14 +265,14 @@ pub const ALSO_SHOW_ROWS: &[MultiRow] = &[
                 ],
             ),
             (
-                "Under construction",
+                "Building only",
                 &[
                     ("showConstructionInfrastructure", Literal::Bool(true)),
                     ("showProposedInfrastructure", Literal::Bool(false)),
                 ],
             ),
             (
-                "Under construction and proposed",
+                "Building + plans",
                 &[
                     ("showConstructionInfrastructure", Literal::Bool(true)),
                     ("showProposedInfrastructure", Literal::Bool(true)),
@@ -467,25 +467,34 @@ pub fn link_name(options: &Map<String, Value>, query: Option<&str>, links: &[Orm
 }
 
 /// A short description of a link's options: the track colouring and the
-/// settings that only NIMBY Rails sees, e.g. "Speed · km/h · 140 % · dark".
+/// settings that only NIMBY Rails sees, e.g. "Speed · km/h · 140% · dark".
 #[must_use]
 pub fn summary(query: &str) -> String {
     describe(&query_values(query))
 }
 
-/// The same description for the current options, for the Customize row.
+/// The active view and its in-game size and colours, for the Customize row.
 #[must_use]
 pub fn options_summary(options: &Map<String, Value>) -> String {
-    describe(options)
+    let name = active_preset(options).map_or_else(
+        || format!("Colour by {}", track_colour(options).to_lowercase()),
+        |card| card.label.to_owned(),
+    );
+    let scale = nimby_scale(options);
+    let theme = string_value(options, THEME_KEY).unwrap_or("light");
+    format!("{name} · {scale}% · {theme} colours")
+}
+
+fn track_colour(read: &Map<String, Value>) -> &str {
+    let tracks = string_value(read, TRACKS_KEY).unwrap_or_default();
+    TRACK_CHOICES
+        .iter()
+        .find(|(value, _)| *value == tracks)
+        .map_or(tracks, |(_, label)| label)
 }
 
 fn describe(read: &Map<String, Value>) -> String {
-    let tracks = string_value(read, TRACKS_KEY).unwrap_or_default();
-    let tracks = TRACK_CHOICES
-        .iter()
-        .find(|(value, _)| *value == tracks)
-        .map_or(tracks, |(_, label)| label);
-    let mut parts = vec![tracks.to_owned()];
+    let mut parts = vec![track_colour(read).to_owned()];
     if string_value(read, SPEED_UNIT_KEY) == Some(KMH) {
         parts.push("km/h".to_owned());
     }
@@ -494,7 +503,7 @@ fn describe(read: &Map<String, Value>) -> String {
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
     if scale > f64::from(NIMBY_SCALE_MIN) {
-        parts.push(format!("{scale} %"));
+        parts.push(format!("{scale}%"));
     }
     if string_value(read, THEME_KEY) == Some(DARK_THEME) {
         parts.push(DARK_THEME.to_owned());
@@ -557,7 +566,7 @@ pub fn link_status(activity: Option<&OrmActivity>, now: SystemTime) -> LinkStatu
             } else {
                 StatusKind::Earlier
             };
-            status(kind, format!("Loaded tiles {}", ago(age)))
+            status(kind, loaded_ago(age))
         }
         None if activity.last_tilejson.is_some() => status(
             StatusKind::Opened,
@@ -582,7 +591,7 @@ pub fn nimby_summary(rows: &[LinkRow], latest: Option<SystemTime>, now: SystemTi
         } else {
             StatusKind::Earlier
         };
-        return status(kind, format!("NIMBY Rails loaded tiles {}", ago(age)));
+        return status(kind, loaded_ago(age));
     }
     if seen
         .clone()
@@ -597,14 +606,15 @@ fn status(kind: StatusKind, text: String) -> LinkStatus {
     LinkStatus { kind, text }
 }
 
-/// "less than a minute ago", "3 min ago" or "2 h ago".
-fn ago(age: Duration) -> String {
+/// Shared activity text for the title bar, copied links and map sources.
+pub(crate) fn loaded_ago(age: Duration) -> String {
     let minutes = age.as_secs() / SECONDS_PER_MINUTE;
-    match minutes {
-        0 => "less than a minute ago".to_owned(),
+    let age = match minutes {
+        0 => "just now".to_owned(),
         m if m < MINUTES_PER_HOUR => format!("{m} min ago"),
         m => format!("{} h ago", m / MINUTES_PER_HOUR),
-    }
+    };
+    format!("In NIMBY Rails · {age}")
 }
 
 /// What a row in "Links you've copied" stands for.
@@ -812,14 +822,21 @@ mod tests {
     fn a_summary_names_the_track_colouring_and_the_game_settings() {
         assert_eq!(
             summary("tracks=speed&nimbyScale=140&speedUnit=kmh&theme=dark"),
-            "Speed · km/h · 140 % · dark"
+            "Speed · km/h · 140% · dark"
         );
         assert_eq!(summary("tracks=usage"), "Usage");
         let options: Map<String, Value> = serde_json::from_str(
             r#"{"tracks": "speed", "nimbyScale": 140, "speedUnit": "kmh", "theme": "light"}"#,
         )
         .expect("valid options");
-        assert_eq!(options_summary(&options), "Speed · km/h · 140 %");
+        assert_eq!(
+            options_summary(&options),
+            "Colour by speed · 140% · light colours"
+        );
+        assert_eq!(
+            options_summary(&defaults()),
+            "Infrastructure · 100% · light colours"
+        );
     }
 
     #[test]
@@ -840,7 +857,7 @@ mod tests {
         let rows = [row(Some(old)), row(Some(fresh.clone())), row(None)];
         assert_eq!(
             nimby_summary(&rows, fresh.last_tile, now).text,
-            "NIMBY Rails loaded tiles 2 min ago"
+            "In NIMBY Rails · 2 min ago"
         );
         fresh.last_failed = true;
         assert_eq!(
@@ -859,11 +876,11 @@ mod tests {
         activity.last_tile = Some(now - Duration::from_secs(3 * 60 + 5));
         let recent = link_status(Some(&activity), now);
         assert_eq!(recent.kind, StatusKind::Recent);
-        assert_eq!(recent.text, "Loaded tiles 3 min ago");
+        assert_eq!(recent.text, "In NIMBY Rails · 3 min ago");
         activity.last_tile = Some(now - Duration::from_hours(2));
         let earlier = link_status(Some(&activity), now);
         assert_eq!(earlier.kind, StatusKind::Earlier);
-        assert_eq!(earlier.text, "Loaded tiles 2 h ago");
+        assert_eq!(earlier.text, "In NIMBY Rails · 2 h ago");
         activity.last_failed = true;
         assert_eq!(link_status(Some(&activity), now).kind, StatusKind::Failing);
     }

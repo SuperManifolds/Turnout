@@ -25,13 +25,13 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName, Sizable, v_flex};
 use gpui_kit::{
-    Anchor, App, FontWeight, InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled,
+    Anchor, App, ClipboardItem, InteractiveElement, IntoElement, ParentElement, RenderOnce, Styled,
     TestSupportExt, Window, div, px,
 };
 
 use super::get_started::ShowGetStarted;
 use super::guides::{self, Guide};
-use super::settings::layout;
+use super::style::{self, ButtonRole};
 use crate::assets::Lucide;
 use report::ReportSources;
 
@@ -45,15 +45,13 @@ pub const WIKI_URL: &str = "https://github.com/SuperManifolds/Turnout/wiki";
 pub const SOURCE_URL: &str = "https://github.com/SuperManifolds/Turnout";
 
 const MENU_LABEL: &str = "Help";
-const ABOUT_TITLE: &str = "About Turnout";
+const ABOUT_ICON: f32 = 64.0;
 const ABOUT_TEXT: &str = "Turnout serves map overlays to NIMBY Rails: OpenRailwayMap's railway data drawn on your computer, and maps of your own.";
 const ABOUT_CREDITS: &str =
     "Railway data from OpenRailwayMap. Map data © OpenStreetMap contributors.";
 const ABOUT_LICENSE: &str = "Turnout is free software under the MIT licence.";
 const SOURCE_LABEL: &str = "Source code";
 
-const ABOUT_GAP: f32 = 6.0;
-const ABOUT_PADDING_TOP: f32 = 16.0;
 const ABOUT_MAX_WIDTH: f32 = 460.0;
 
 gpui_kit::actions!(
@@ -111,7 +109,7 @@ impl HelpItem {
             Self::AddInNimby => "How to add Turnout to NIMBY Rails",
             Self::Guide(guide) => guide.title(),
             Self::StartWithNimby => "Start Turnout with NIMBY Rails",
-            Self::ReportProblem => "Report a problem...",
+            Self::ReportProblem => "Report a problem…",
             Self::Wiki => "Turnout wiki",
             Self::About => "About Turnout",
         }
@@ -181,23 +179,39 @@ impl RenderOnce for About {
             .test_support()
             .items_start()
             .max_w(px(ABOUT_MAX_WIDTH))
-            .pt(px(ABOUT_PADDING_TOP))
-            .gap(px(ABOUT_GAP))
+            .pt(px(style::SPACE_XL))
+            .gap(px(style::SPACE_MD))
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(ABOUT_TITLE),
+                gpui_kit::component::h_flex()
+                    .gap(px(style::SPACE_LG))
+                    .child(gpui::img(crate::assets::APP_ICON).size(px(ABOUT_ICON)))
+                    .child(
+                        v_flex().child(style::title("Turnout")).child(
+                            gpui_kit::component::h_flex()
+                                .gap(px(style::SPACE_MD))
+                                .child(style::secondary(format!("Version {VERSION}"), cx))
+                                .child(
+                                    style::button(
+                                        "about-copy-version",
+                                        ButtonRole::Ghost,
+                                        "Copy version",
+                                        cx,
+                                    )
+                                    .on_click(|_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            VERSION.to_owned(),
+                                        ));
+                                    }),
+                                ),
+                        ),
+                    ),
             )
-            .child(div().text_sm().child(format!("Version {VERSION}")))
-            .child(div().text_sm().child(ABOUT_TEXT))
-            .child(layout::muted(ABOUT_CREDITS, cx))
-            .child(layout::muted(ABOUT_LICENSE, cx))
+            .child(div().text_size(px(style::TEXT_BODY)).child(ABOUT_TEXT))
+            .child(style::secondary(ABOUT_CREDITS, cx))
+            .child(style::secondary(ABOUT_LICENSE, cx))
             .child(
-                Button::new("about-source")
+                style::button("about-source", ButtonRole::Secondary, SOURCE_LABEL, cx)
                     .icon(IconName::Github)
-                    .label(SOURCE_LABEL)
-                    .ghost()
                     .on_click(|_, _, cx| cx.open_url(SOURCE_URL)),
             )
     }

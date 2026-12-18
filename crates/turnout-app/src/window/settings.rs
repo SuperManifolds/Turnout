@@ -133,6 +133,16 @@ impl Render for SettingsWindow {
         let query = self.search.read(cx).value().to_string();
         let theme = cx.theme();
         let selected = selected(cx);
+        let (navigation, empty) = settings::navigation(
+            selected,
+            Input::new(&self.search)
+                .id(settings::SEARCH_ID)
+                .prefix(Icon::new(IconName::Search).text_color(style::muted_text(cx)))
+                .small(),
+            &query,
+            |category, _, cx| select(category, cx),
+            cx,
+        );
         let content = v_flex()
             .id("settings-window")
             .size_full()
@@ -153,24 +163,16 @@ impl Render for SettingsWindow {
                     .flex_1()
                     .min_h_0()
                     .items_start()
-                    .child(settings::navigation(
-                        selected,
-                        Input::new(&self.search)
-                            .id(settings::SEARCH_ID)
-                            .prefix(Icon::new(IconName::Search).text_color(style::muted_text(cx)))
-                            .small(),
-                        &query,
-                        |category, _, cx| select(category, cx),
-                        cx,
-                    ))
+                    .child(navigation)
                     .child(
                         div()
                             .id("settings-page")
                             .flex_1()
+                            .min_w_0()
                             .h_full()
                             .p(px(PADDING))
                             .overflow_y_scroll()
-                            .child(self.page(selected)),
+                            .child(empty.unwrap_or_else(|| self.page(selected))),
                     ),
             );
         super::frame(content)
@@ -184,6 +186,38 @@ mod tests {
 
     use super::*;
     use crate::testing;
+
+    #[gpui_kit::test]
+    fn minimum_width_keeps_the_general_controls_inside_the_page(cx: &mut TestAppContext) {
+        use gpui_kit::base::Root;
+        use settings::fake::{FakeSettings, sample_settings};
+        testing::init_app(cx);
+        let handle = cx.open_window(size(px(MIN_WIDTH), px(MIN_HEIGHT)), |window, cx| {
+            let host = cx.new(|cx| {
+                let mut host = SettingsWindow::new(window, cx);
+                let backend = std::rc::Rc::new(FakeSettings::new(sample_settings()));
+                host.pages = Some(cx.new(|cx| SettingsPages::new(backend, window, cx)));
+                host
+            });
+            Root::new(host, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            for id in ["map-theme", "keep-running"] {
+                let bounds = window.find(id).bounds();
+                assert!(
+                    bounds.left() >= px(settings::NAVIGATION_WIDTH),
+                    "{id}: {bounds:?}"
+                );
+                assert!(
+                    bounds.right() <= px(MIN_WIDTH - PADDING),
+                    "{id}: {bounds:?}"
+                );
+            }
+        })
+        .expect("open window");
+    }
 
     #[gpui_kit::test]
     fn the_navigation_lists_every_category_and_switches_pages(cx: &mut TestAppContext) {

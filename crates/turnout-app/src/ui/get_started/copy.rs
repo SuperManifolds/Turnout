@@ -24,19 +24,19 @@ pub const COPY_TITLE: &str = "Copy the link";
 pub const NAME_LABEL: &str = "Name";
 pub const NAME_HELP: &str = "Use the same name in the game, so you can tell your sources apart.";
 pub const COPY_LABEL: &str = "Copy link";
-pub const COPIED: &str = "Copied.";
+pub const COPIED: &str = "Copied";
 pub const COPIED_NOTE: &str = "This link keeps the settings you picked. If you change them in Turnout later, this source in the game stays the same. Copy a new link and add it as another source instead.";
 pub const LINK_LABEL: &str = "Link for NIMBY Rails";
 pub const UNAVAILABLE_TITLE: &str = "The rail overlay can't draw on this computer";
-pub const NOT_COPIED: &str = "Not copied yet";
+pub const SKIPPED: &str = "Skipped";
 
 pub const ADD_TITLE: &str = "Add it in NIMBY Rails";
 pub const ADD_DONE: &str = "NIMBY Rails is loading the overlay";
 pub const ADD_NOT_SEEN: &str = "Not seen in NIMBY Rails yet";
 pub const SKIP_CHECK_LABEL: &str = "Skip this check";
-pub const CHECK_WAITING: &str = "Waiting for NIMBY Rails to open the link...";
+pub const CHECK_WAITING: &str = "Waiting for NIMBY Rails to open the link…";
 pub const CHECK_OPENED: &str = "NIMBY Rails opened the link.";
-pub const CHECK_OPENED_WAITING: &str = "Waiting for it to ask for map tiles...";
+pub const CHECK_OPENED_WAITING: &str = "Waiting for it to ask for map tiles…";
 pub const CHECK_LOADING: &str = "NIMBY Rails is loading the overlay.";
 pub const CHECK_LOADING_HINT: &str =
     "Don't see it? Zoom in on a city with railways, and check that Data format is Generic raster.";
@@ -77,8 +77,8 @@ pub const ISSUES_URL: &str = "https://github.com/SuperManifolds/Turnout/issues";
 /// Discord). Discord links to users by numeric id.
 pub const DISCORD_URL: &str = "https://discord.com/users/385879184276193290";
 
-pub const BANNER_TEXT: &str =
-    "Turnout has a new look. Your map sources and the links in NIMBY Rails keep working.";
+pub const BANNER_TITLE: &str = "Turnout has a new look";
+pub const BANNER_TEXT: &str = "Your map sources and the links in NIMBY Rails keep working.";
 pub const TAKE_TOUR_LABEL: &str = "Take the tour";
 pub const DISMISS_LABEL: &str = "Dismiss";
 
@@ -95,52 +95,36 @@ pub const ADD_INTRO: &str =
     "Start NIMBY Rails (version 1.19 or newer) and load a save. Leave Turnout open.";
 
 /// Step 3's numbered lines before the name line.
-pub const ADD_STEPS_BEFORE_NAME: [Line; 3] = [
-    &[
-        ("Click ", false),
-        ("Map options", true),
-        (
-            ", the first of the buttons at the top right of the screen.",
-            false,
-        ),
-    ],
-    &[("Open the ", false), ("Sources", true), (" tab.", false)],
-    &[
-        ("Click ", false),
-        ("New source", true),
-        (", under the list of sources.", false),
-    ],
-];
+pub const ADD_STEPS_BEFORE_NAME: [Line; 1] = [&[
+    ("Open ", false),
+    ("Map options > Sources", true),
+    (".", false),
+]];
 
-/// The name line's label and verb; the link's name follows.
-pub const ADD_NAME_LABEL: &str = "Name";
-pub const ADD_NAME_VERB: &str = ": type ";
-/// The name line when no link was copied yet.
-pub const ADD_NAME_ANY: &str = "the name of your link";
+pub const ADD_NAME_LABEL: &str = "New source";
+pub const ADD_NAME_VERB: &str = ": name it ";
+pub const ADD_NAME_ANY: &str = "after your link";
 
-/// Step 3's numbered lines after the name line.
-pub const ADD_STEPS_AFTER_NAME: [Line; 5] = [
+pub const ADD_STEPS_AFTER_NAME: [Line; 3] = [
     &[
         ("Origin", true),
         (": choose ", false),
         ("HTTP", true),
+        (", then paste the link in ", false),
+        ("URL", true),
         (".", false),
     ],
-    &[("URL", true), (": paste the link.", false)],
     &[
         ("Data format", true),
         (": choose ", false),
         ("Generic raster", true),
-        (
-            ". Turnout sends pictures of the map, and the other formats show nothing for them.",
-            false,
-        ),
+        (".", false),
     ],
-    &[("Click ", false), ("Create", true), (".", false)],
-    &[(
-        "Make sure the box next to the new source is ticked, then look at a place with railways.",
-        false,
-    )],
+    &[
+        ("Click ", false),
+        ("Create", true),
+        (" and tick the new source.", false),
+    ],
 ];
 
 pub const ADD_OUTRO: &str =

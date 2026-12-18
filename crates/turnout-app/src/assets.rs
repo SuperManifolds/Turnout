@@ -6,6 +6,8 @@ use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, Result, SharedString};
 
+pub const APP_ICON: &str = "icons/turnout.png";
+
 /// The full Lucide catalog's names. Only the ones in [`ExtraIcons`] and
 /// gpui-kit's default bundle are served.
 pub use gpui_kit::assets::IconName as Lucide;
@@ -14,12 +16,15 @@ gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
         TrainTrack,
+        TrainFront,
+        Lock,
         Layers,
         Flag,
         SlidersHorizontal,
         Scan,
         Shapes,
         FileImage,
+        FolderInput,
         FileBraces,
         Database,
         Server,
@@ -37,6 +42,9 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == APP_ICON {
+            return Ok(Some(Cow::Borrowed(include_bytes!("../icons/128x128.png"))));
+        }
         if let Some(bytes) = ExtraIcons.load(path)? {
             return Ok(Some(bytes));
         }

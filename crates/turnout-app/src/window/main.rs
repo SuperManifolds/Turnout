@@ -34,7 +34,6 @@ const WIDTH: f32 = 1200.0;
 const HEIGHT: f32 = 800.0;
 const MIN_WIDTH: f32 = 640.0;
 const MIN_HEIGHT: f32 = 480.0;
-const TITLE_GAP: f32 = style::SPACE_MD;
 const STATUS_DOT: f32 = style::STATUS_DOT;
 const STATUS_DOT_GAP: f32 = style::SPACE_SM;
 /// Where NIMBY Rails reaches the rail overlay, shown in the status bar.
@@ -42,8 +41,8 @@ const ORM_HOST: &str = "127.0.0.1";
 const STATUS_BAR_HEIGHT: f32 = 26.0;
 const BAR_PADDING: f32 = style::SPACE_LG;
 /// Where the update prompt sits over the map, from the window's top right.
-const PROMPT_TOP: f32 = 48.0;
-const PROMPT_RIGHT: f32 = 16.0;
+const PROMPT_TOP: f32 = 40.0;
+const PROMPT_RIGHT: f32 = style::SPACE_XL;
 const APP_NAME: &str = "Turnout";
 const MAP_UNAVAILABLE_TITLE: &str = "The map preview isn't running";
 const RESTART_LABEL: &str = "Restart Turnout";
@@ -197,26 +196,23 @@ impl MainWindow {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(APP_NAME),
         };
-        let pages = h_flex()
-            .gap(px(TITLE_GAP))
-            .items_center()
-            .child(leading)
-            .child(workspace::page_controls());
         TitleBar::new()
             .on_close_window(|_, window, cx| close(window, cx))
-            .child(pages)
-            .child(
+            .child(workspace::page_controls(
+                leading,
                 h_flex()
+                    .min_w_0()
                     .px(px(BAR_PADDING))
                     .gap_1()
                     .items_center()
                     .child(NimbyChip)
                     .children(self.update_chip.clone())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(HelpMenu)
+                    .child(div().flex_none().child(HelpMenu))
                     .child(
                         Button::new("open-settings")
                             .icon(IconName::Settings)
+                            .flex_shrink_0()
                             .small()
                             .ghost()
                             .tooltip("Settings")
@@ -225,12 +221,12 @@ impl MainWindow {
                             }),
                     )
                     .text_color(cx.theme().foreground),
-            )
+            ))
     }
 }
 
 impl Render for MainWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let content = v_flex()
             .id("main-window")
@@ -241,12 +237,11 @@ impl Render for MainWindow {
             .font_family(theme.font_family.clone())
             .text_size(px(style::TEXT_BODY))
             .child(self.title_bar(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(workspace::body(map_area(self.map.as_ref(), cx), cx)),
-            )
+            .child(div().flex_1().min_h_0().child(workspace::body(
+                map_area(self.map.as_ref(), cx),
+                window,
+                cx,
+            )))
             .child(status_bar(cx))
             .children(self.update_prompt.clone().map(|prompt| {
                 div()
@@ -389,7 +384,10 @@ fn status_bar(cx: &App) -> impl IntoElement {
                 .child(overlay_dot(cx))
                 .child(backend::status_line(cx)),
         )
-        .child(format!("{ORM_HOST}:{ORM_PORT}"))
+        .child(
+            style::secondary(format!("{ORM_HOST}:{ORM_PORT}"), cx)
+                .text_size(px(style::TEXT_OVERLINE)),
+        )
 }
 
 /// Green while the rail overlay draws, amber when it can't.
@@ -408,6 +406,25 @@ mod tests {
 
     use super::*;
     use crate::{lifecycle, testing};
+
+    #[gpui_kit::test]
+    fn narrow_title_bar_keeps_help_and_settings_in_bounds(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        testing::init_app(cx);
+        cx.update(show);
+        cx.run_until_parked();
+        let main = cx.update(open_handle).expect("main window");
+        cx.simulate_window_resize(main, size(px(MIN_WIDTH), px(MIN_HEIGHT)));
+        cx.update_window(main, |_, window, cx| {
+            window.render_frame(cx);
+            let help = window.find("open-help").bounds();
+            let settings = window.find("open-settings").bounds();
+            assert!(help.right() <= settings.left());
+            assert!(settings.right() <= px(MIN_WIDTH));
+            assert!(help.size.width > px(0.) && settings.size.width > px(0.));
+        })
+        .expect("open window");
+    }
 
     #[gpui_kit::test]
     fn closing_the_main_window_keeps_the_app_running(cx: &mut TestAppContext) {

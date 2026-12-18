@@ -3,16 +3,17 @@
 
 use std::rc::Rc;
 
-use gpui_kit::base::ObservedElement;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use crate::ui::alert;
+use crate::ui::style::Tone;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, ClickEvent, Context, Div, Entity, PathPromptOptions, Role, SharedString, Stateful,
-    TestSupportExt as _, WeakEntity, Window, div, px,
+    App, ClickEvent, Context, Entity, PathPromptOptions, Role, SharedString, TestSupportExt as _,
+    WeakEntity, Window, div, px,
 };
 
 use super::backend::{
@@ -20,10 +21,12 @@ use super::backend::{
 };
 use super::copy;
 use super::model::{self, ADD_CHOICES, AddChoice};
-use super::panel::SourcesPanel;
+use super::panel::{SourcesEvent, SourcesPanel};
+use crate::assets::Lucide;
+use crate::ui::style::{self, ButtonRole};
 
-const LIST_GAP: f32 = 6.;
-const ROW_PADDING: f32 = 8.;
+const LIST_GAP: f32 = style::SPACE_SM;
+const TILE_COLUMNS: usize = 2;
 const LIST_MAX_HEIGHT: f32 = 320.;
 
 /// The same file choices and validation for adding and locating a map.
@@ -282,12 +285,9 @@ impl Render for AddMapDialog {
             .when(!matches!(self.step, Step::Choose), |el| {
                 el.child(
                     div().flex().child(
-                        Button::new("add-back")
+                        style::button("add-back", ButtonRole::Ghost, copy::BACK, cx)
                             .disabled(self.busy)
-                            .ghost()
-                            .xsmall()
                             .icon(IconName::ChevronLeft)
-                            .label(copy::BACK)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.back(cx))),
                     ),
                 )
@@ -302,51 +302,84 @@ impl Render for AddMapDialog {
                 )
             })
             .when_some(self.error.clone(), |el, error| {
-                el.child(
-                    div()
-                        .id("add-error")
-                        .role(Role::Alert)
-                        .test_support()
-                        .aria_label(SharedString::from(error.clone()))
-                        .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(error),
-                )
+                el.child(alert::inline("add-error", Tone::Error, error, cx))
             })
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(copy::ADD_FOOTER),
-            )
+            .child(style::secondary(copy::ADD_FOOTER, cx))
     }
 }
 
 impl AddMapDialog {
     fn render_choices(&self, cx: &Context<Self>) -> impl IntoElement {
-        let apple = self.apple;
-        div()
+        v_flex()
             .id("add-choices")
-            .flex()
-            .flex_col()
-            .gap(px(LIST_GAP))
-            .children(ADD_CHOICES.iter().map(|&choice| {
-                let enabled = choice.enabled(apple);
-                list_row(
-                    choice.id().into(),
-                    choice.title(),
-                    Some(choice.help(apple)),
-                    cx,
-                )
-                .when(!enabled, |el| el.opacity(0.5))
-                .when(enabled, |el| {
-                    el.cursor_pointer()
-                        .hover(|style| style.bg(cx.theme().accent))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.choose(choice, window, cx);
-                        }))
-                })
+            .gap(px(style::SPACE_LG))
+            .children(ADD_CHOICES.iter().map(|&(title, choices)| {
+                v_flex()
+                    .gap(px(LIST_GAP))
+                    .child(style::overline(title, cx))
+                    .children(choices.chunks(TILE_COLUMNS).map(|row| {
+                        h_flex()
+                            .items_stretch()
+                            .gap(px(style::SPACE_MD))
+                            .children(row.iter().map(|&choice| self.tile(choice, cx)))
+                            .when(row.len() < TILE_COLUMNS && choices.len() > 1, |row| {
+                                row.child(div().flex_1())
+                            })
+                    }))
             }))
+    }
+
+    fn tile(&self, choice: AddChoice, cx: &Context<Self>) -> impl IntoElement {
+        let enabled = choice.enabled(self.apple);
+        let icon = match choice {
+            _ if !enabled => Lucide::Lock,
+            AddChoice::File => Lucide::FileImage,
+            AddChoice::Xyz => Lucide::Link,
+            AddChoice::Wms | AddChoice::Wmts | AddChoice::ArcGis => Lucide::Server,
+            AddChoice::CartoMetro => Lucide::TrainFront,
+            _ => Lucide::Globe,
+        };
+        let help = choice.help(self.apple);
+        style::card(cx)
+            .id(choice.id())
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .gap(px(style::SPACE_XS))
+            .child(
+                h_flex()
+                    .gap(px(style::SPACE_SM))
+                    .child(Icon::new(icon).size(px(style::ICON)).flex_none())
+                    .child(style::label(choice.title()).flex_1().min_w_0()),
+            )
+            .when(enabled, |tile| {
+                tile.role(Role::Button)
+                    .aria_label(choice.title())
+                    .focusable()
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().secondary_hover))
+                    .focus(|s| s.border_color(style::selected_border(cx)))
+                    .child(style::secondary(help, cx).line_clamp(2))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.choose(choice, window, cx);
+                    }))
+            })
+            .when(!enabled, |tile| {
+                tile.child(
+                    h_flex().child(
+                        style::button((choice.id(), 0_usize), ButtonRole::Ghost, "Set up", cx)
+                            .tooltip(help)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                window.close_dialog(cx);
+                                let _ = this
+                                    .panel
+                                    .update(cx, |_, cx| cx.emit(SourcesEvent::OpenSettings));
+                            })),
+                    ),
+                )
+            })
     }
 
     fn render_link(&self, choice: AddChoice, cx: &Context<Self>) -> impl IntoElement {
@@ -355,37 +388,24 @@ impl AddMapDialog {
         } else {
             copy::ADD
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
+        v_flex()
+            .gap(px(style::SPACE_MD))
+            .child(style::label(choice.title()))
+            .child(style::secondary(choice.help(self.apple), cx))
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .child(choice.title()),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(choice.help(self.apple)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
+                h_flex()
+                    .gap(px(style::SPACE_MD))
                     .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.link).id("link-input")),
+                        div().flex_1().child(
+                            Input::new(&self.link)
+                                .id("link-input")
+                                .small()
+                                .min_h(px(style::CONTROL_HEIGHT)),
+                        ),
                     )
                     .child(
-                        Button::new("link-submit")
+                        style::button("link-submit", ButtonRole::Primary, submit, cx)
                             .disabled(self.busy)
-                            .primary()
-                            .small()
-                            .label(submit)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.submit_link(window, cx);
                             })),
@@ -450,39 +470,6 @@ impl AddMapDialog {
     }
 }
 
-/// A bordered row with a title and an optional line of help.
-fn list_row(
-    element: SharedString,
-    title: &str,
-    help: Option<&str>,
-    cx: &Context<AddMapDialog>,
-) -> ObservedElement<Stateful<Div>> {
-    div()
-        .id(element)
-        .test_support()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .p(px(ROW_PADDING))
-        .rounded(cx.theme().radius)
-        .border_1()
-        .border_color(cx.theme().border)
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .child(title.to_owned()),
-        )
-        .when_some(help, |el, help| {
-            el.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(help.to_owned()),
-            )
-        })
-}
-
 /// A row that adds `layer` when clicked.
 fn pick_row(
     element: SharedString,
@@ -490,9 +477,12 @@ fn pick_row(
     layer: NewLayer,
     cx: &Context<AddMapDialog>,
 ) -> impl IntoElement {
-    list_row(element, title, None, cx)
+    style::card(cx)
+        .id(element)
+        .test_support()
+        .child(style::label(title.to_owned()))
         .cursor_pointer()
-        .hover(|style| style.bg(cx.theme().accent))
+        .hover(|style| style.bg(cx.theme().secondary_hover))
         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
             this.add(layer.clone(), window, cx);
         }))

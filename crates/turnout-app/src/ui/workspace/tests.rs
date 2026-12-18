@@ -281,9 +281,7 @@ fn the_sources_tab_counts_problems_and_the_inspector_fixes_the_selected_map(
     );
     assert_eq!(
         label(cx, window, INSPECTOR_PROBLEM_ID).as_deref(),
-        Some(
-            "File not found: /Users/kari/Maps/station-plans.geojson. Choose the file at its new location to keep this map’s settings."
-        )
+        Some("File not found. Choose the file at its new location to keep this map’s settings.")
     );
     click(cx, window, INSPECTOR_FIX_ID);
     assert!(cx.did_prompt_for_paths());
@@ -301,7 +299,13 @@ fn the_sources_tab_counts_problems_and_the_inspector_fixes_the_selected_map(
     assert!(has(cx, window, INSPECTOR_ID));
     assert!(!has(cx, window, INSPECTOR_PROBLEM_ID));
     assert!(!has(cx, window, "workspace-badge-1"));
+    cx.update(|cx| cx.set_reduce_motion(true));
     click(cx, window, "inspector-remove");
+    assert!(!sources.calls().contains(&Call::RemoveLayer(1, 2)));
+    click(cx, window, "cancel");
+    assert!(!sources.calls().contains(&Call::RemoveLayer(1, 2)));
+    click(cx, window, "inspector-remove");
+    click(cx, window, "ok");
     assert!(sources.calls().contains(&Call::RemoveLayer(1, 2)));
     assert!(
         !has(cx, window, INSPECTOR_ID),
@@ -323,10 +327,17 @@ fn renaming_a_source_and_a_layer_updates_the_inspector(cx: &mut TestAppContext) 
     click(cx, window, "layer-name-1-1");
     cx.update(|cx| cx.set_reduce_motion(true));
     for (button, name) in [
-        ("source-rename-1", "Old Oslo"),
+        ("source-more-1", "Old Oslo"),
         ("inspector-rename", "Station survey"),
     ] {
         click(cx, window, button);
+        if button == "source-more-1" {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.within("popup-menu").click(0_usize, cx);
+            })
+            .expect("open window");
+            cx.run_until_parked();
+        }
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             window.click("rename-input", cx);
@@ -370,6 +381,7 @@ fn moving_a_map_keeps_the_inspector_on_the_destination(cx: &mut TestAppContext) 
     assert_eq!(snapshot.sources[0].layers.len(), 1);
     assert_eq!(snapshot.sources[1].layers[0].name, "Oslo 1938 survey");
     click(cx, window, "inspector-remove");
+    click(cx, window, "ok");
     assert_eq!(sources.calls().last(), Some(&Call::RemoveLayer(2, 0)));
     let after = sources.snapshot();
     let empty = after

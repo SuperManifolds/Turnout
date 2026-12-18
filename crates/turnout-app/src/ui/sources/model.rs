@@ -23,8 +23,6 @@ const BING_ROAD_NAME: &str = "Bing Roads";
 const CARTOMETRO_NAME_PREFIX: &str = "CartoMetro";
 /// NIMBY activity this recent counts as "now", and shows a green dot.
 const RECENT: Duration = Duration::from_mins(10);
-const SECONDS_PER_MINUTE: u64 = 60;
-const MINUTES_PER_HOUR: u64 = 60;
 
 /// The short tag shown next to a layer's name.
 #[must_use]
@@ -99,8 +97,8 @@ pub fn problem_note(problem: &LayerProblem, kind: LayerKind) -> ProblemNote {
             "Check the link, or zoom to the area it covers.",
             Some(ProblemAction::ZoomTo),
         ),
-        LayerProblem::FileMissing(path) => note(
-            format!("File not found: {}.", path.display()),
+        LayerProblem::FileMissing(_) => note(
+            "File not found".into(),
             "Choose the file at its new location to keep this map’s settings.",
             Some(ProblemAction::Locate),
         ),
@@ -109,6 +107,19 @@ pub fn problem_note(problem: &LayerProblem, kind: LayerKind) -> ProblemNote {
             "Choose a working file of the same type.",
             Some(ProblemAction::Locate),
         ),
+    }
+}
+
+/// Keep enough of a missing path to distinguish similarly named maps.
+#[must_use]
+pub fn path_hint(path: &Path) -> String {
+    match path
+        .parent()
+        .and_then(Path::file_name)
+        .zip(path.file_name())
+    {
+        Some((dir, file)) => format!("…/{}", Path::new(dir).join(file).display()),
+        None => path.display().to_string(),
     }
 }
 
@@ -160,22 +171,10 @@ pub fn nimby_status(activity: NimbyActivity, now: Instant) -> NimbyStatus {
             };
             NimbyStatus {
                 dot,
-                text: loaded_ago(ago),
+                text: crate::ui::rail::model::loaded_ago(ago),
             }
         }
     }
-}
-
-/// "Loaded tiles N min ago", in minutes under an hour and hours above.
-fn loaded_ago(ago: Duration) -> String {
-    let minutes = ago.as_secs() / SECONDS_PER_MINUTE;
-    if minutes == 0 {
-        return copy::NIMBY_JUST_NOW.to_owned();
-    }
-    if minutes < MINUTES_PER_HOUR {
-        return format!("Loaded tiles {minutes} min ago");
-    }
-    format!("Loaded tiles {} h ago", minutes / MINUTES_PER_HOUR)
 }
 
 /// What the stored entries the backend kept are, for the message about them.
@@ -191,12 +190,8 @@ pub fn held_message(kind: HeldKind, count: usize) -> String {
     match (kind, count) {
         (HeldKind::Layer, 1) => copy::HELD_LAYER_ONE.to_owned(),
         (HeldKind::Source, 1) => copy::HELD_SOURCE_ONE.to_owned(),
-        (HeldKind::Layer, n) => format!(
-            "{n} maps couldn't be loaded from your saved setup. Turnout kept them so nothing is lost."
-        ),
-        (HeldKind::Source, n) => format!(
-            "{n} map sources couldn't be loaded from your saved setup. Turnout kept them so nothing is lost."
-        ),
+        (HeldKind::Layer, n) => format!("{n} maps couldn't be loaded"),
+        (HeldKind::Source, n) => format!("{n} map sources couldn't be loaded"),
     }
 }
 
@@ -250,18 +245,28 @@ pub enum AddChoice {
     CartoMetro,
 }
 
-/// The Add dialog's choices, in the order it lists them.
-pub const ADD_CHOICES: [AddChoice; 10] = [
-    AddChoice::File,
-    AddChoice::Xyz,
-    AddChoice::Wms,
-    AddChoice::Wmts,
-    AddChoice::ArcGis,
-    AddChoice::BingAerial,
-    AddChoice::BingRoad,
-    AddChoice::AppleMap,
-    AddChoice::AppleSatellite,
-    AddChoice::CartoMetro,
+/// The groups of choices in the Add dialog, in display order.
+pub const ADD_CHOICES: &[(&str, &[AddChoice])] = &[
+    ("From a file", &[AddChoice::File]),
+    (
+        "From a link",
+        &[
+            AddChoice::Xyz,
+            AddChoice::Wms,
+            AddChoice::Wmts,
+            AddChoice::ArcGis,
+        ],
+    ),
+    (
+        "Ready to use",
+        &[
+            AddChoice::BingAerial,
+            AddChoice::BingRoad,
+            AddChoice::AppleMap,
+            AddChoice::AppleSatellite,
+            AddChoice::CartoMetro,
+        ],
+    ),
 ];
 
 impl AddChoice {
@@ -510,7 +515,7 @@ mod tests {
             "The map server sent an error: LayerNotDefined."
         );
         let missing = problem_note(&problems[5], LayerKind::Kmz);
-        assert_eq!(missing.text, "File not found: /maps/survey.kmz.");
+        assert_eq!(missing.text, "File not found");
         assert_eq!(missing.action, Some(ProblemAction::Locate));
     }
 
@@ -531,16 +536,16 @@ mod tests {
             nimby_status(NimbyActivity::NotSeen, now).text,
             "Not seen yet"
         );
-        assert_eq!(nimby_status(at(5), now).text, "Loaded tiles just now");
+        assert_eq!(nimby_status(at(5), now).text, "In NIMBY Rails · just now");
         let recent = nimby_status(at(120), now);
         assert_eq!(
             (recent.dot, recent.text.as_str()),
-            (StatusDot::Green, "Loaded tiles 2 min ago")
+            (StatusDot::Green, "In NIMBY Rails · 2 min ago")
         );
         let old = nimby_status(at(3 * 3600), now);
         assert_eq!(
             (old.dot, old.text.as_str()),
-            (StatusDot::Grey, "Loaded tiles 3 h ago")
+            (StatusDot::Grey, "In NIMBY Rails · 3 h ago")
         );
     }
 
@@ -620,7 +625,12 @@ mod tests {
             satellite: true,
         };
         assert!(AddChoice::AppleSatellite.enabled(both));
-        assert!(ADD_CHOICES.iter().all(|c| !c.title().is_empty()));
+        assert!(
+            ADD_CHOICES
+                .iter()
+                .flat_map(|(_, group)| *group)
+                .all(|c| !c.title().is_empty())
+        );
     }
 
     #[test]

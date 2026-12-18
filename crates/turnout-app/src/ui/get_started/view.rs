@@ -3,10 +3,9 @@
 //! the two cards the sidebar shows when the guide is closed: the
 //! existing-user banner and "Finish setting up".
 
-use gpui_kit::component::button::{Button, ButtonVariants, Toggle, ToggleVariants};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
@@ -14,7 +13,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_f
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, ElementId, Entity, FontWeight, HighlightStyle,
-    InteractiveElement, IntoElement, ParentElement, Render, Role, SharedString, Stateful,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString, Stateful,
     StatefulInteractiveElement, Styled, StyledText, Subscription, TestSupportExt, Window, div, px,
 };
 use serde_json::Value;
@@ -24,13 +23,11 @@ use super::model::{self, GetStartedStep, LinkCheck};
 use super::state::GetStartedState;
 use crate::ui::alert::Alert;
 use crate::ui::help::ReportProblem;
-use crate::ui::rail::model::{
-    COLOURS_ROW, NIMBY_SCALE_KEY, NIMBY_SCALE_MAX, NIMBY_SCALE_MIN, NIMBY_SCALE_STEP, PRESET_CARDS,
-};
+use crate::ui::rail::model::{NIMBY_SCALE_KEY, NIMBY_SCALE_MAX, NIMBY_SCALE_MIN, NIMBY_SCALE_STEP};
 use crate::ui::rail::{RailState, indexed_id, model as rail_model};
 use crate::ui::settings::launch::LaunchOptionsCard;
 use crate::ui::settings::model::LaunchOs;
-use crate::ui::style;
+use crate::ui::style::{self, ButtonRole, Tone};
 
 /// Element ids, used by the tests and the driver.
 pub const GUIDE_ID: &str = "get-started";
@@ -48,10 +45,8 @@ pub const SIZE_ID: &str = "get-started-size";
 pub const NAME_ID: &str = "get-started-link-name";
 pub const COPY_ID: &str = "get-started-copy-link";
 pub const LINK_ID: &str = "get-started-link";
-pub const COPIED_ID: &str = "get-started-copied";
 pub const UNAVAILABLE_ID: &str = "get-started-unavailable";
-/// Step 3's lines: 0 is the introduction, 1 to 9 the numbered steps, 10 the
-/// closing note.
+/// Step 3 starts with the introduction at index 0 and ends with the closing note.
 pub const ADD_LINE_ID: &str = "get-started-add-line";
 pub const CHECK_ID: &str = "get-started-check";
 pub const CHECK_ITEM_ID: &str = "get-started-check-item";
@@ -185,7 +180,7 @@ impl GetStartedView {
             .gap(px(ROW_GAP))
             .child(
                 div()
-                    .text_sm()
+                    .text_size(px(style::TEXT_BODY))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(copy::HEADER_TITLE),
             )
@@ -277,7 +272,7 @@ impl GetStartedView {
                     .min_w_0()
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(style::TEXT_BODY))
                             .when(open, |title| title.font_weight(FontWeight::SEMIBOLD))
                             .child(title(step)),
                     )
@@ -313,7 +308,7 @@ impl GetStartedView {
                     .to_owned()
             }),
             GetStartedStep::CopyLink => Some(rail.and_then(RailState::copied).map_or_else(
-                || copy::NOT_COPIED.to_owned(),
+                || copy::SKIPPED.to_owned(),
                 |link| format!("“{}”", link.name),
             )),
             GetStartedStep::AddInNimby => Some(
@@ -353,12 +348,10 @@ impl GetStartedView {
         }
     }
 
-    fn next_button(&self, label: &'static str) -> Div {
+    fn next_button(&self, label: &'static str, role: ButtonRole, cx: &App) -> Div {
         let state = self.state.clone();
         h_flex().child(
-            Button::new(NEXT_ID)
-                .primary()
-                .label(label)
+            style::button(NEXT_ID, role, label, cx)
                 .on_click(move |_, _, cx| state.update(cx, GetStartedState::next)),
         )
     }
@@ -369,14 +362,14 @@ impl GetStartedView {
             .child(paragraph("get-started-pick-intro", copy::PICK_INTRO));
         let body = match &self.rail {
             Some(rail) => body
-                .child(presets(rail, cx))
+                .child(crate::ui::rail::panel::presets(rail, PRESET_ID, false, cx))
                 .child(muted(copy::PICK_SETTINGS_NOTE, cx))
                 .child(colours(rail, cx))
                 .child(self.size(cx)),
             None => body,
         };
         body.child(muted(copy::PICK_FOOTER, cx))
-            .child(self.next_button(copy::NEXT_LABEL))
+            .child(self.next_button(copy::NEXT_LABEL, ButtonRole::Primary, cx))
     }
 
     fn size(&self, cx: &App) -> Div {
@@ -395,14 +388,18 @@ impl GetStartedView {
                             .px(px(SLIDER_INSET))
                             .child(Slider::new(&self.scale).accessibility_label(copy::SIZE_LABEL)),
                     )
-                    .child(div().text_sm().child(format!("{shown} %"))),
+                    .child(
+                        div()
+                            .text_size(px(style::TEXT_BODY))
+                            .child(format!("{shown}%")),
+                    ),
             )
     }
 
     fn copy_link(&self, cx: &mut Context<Self>) -> Div {
         let body = v_flex().gap(px(STEP_GAP));
         let Some(rail) = self.rail.clone() else {
-            return body.child(self.next_button(copy::NEXT_LABEL));
+            return body.child(self.next_button(copy::NEXT_LABEL, ButtonRole::Primary, cx));
         };
         let state = rail.read(cx);
         let (name, url) = state.next_link().unwrap_or_default();
@@ -411,17 +408,32 @@ impl GetStartedView {
             .copied()
             .is_some_and(|link| rail_model::link_url(&link.query) == url);
         let error = state.error().map(str::to_owned);
-        let copy_button = Button::new(COPY_ID)
-            .primary()
-            .icon(IconName::Copy)
-            .label(copy::COPY_LABEL)
-            .disabled(unavailable.is_some())
-            .when_some(unavailable.clone(), Button::tooltip)
-            .on_click(move |_, _, cx| {
-                rail.update(cx, |rail, cx| {
-                    rail.copy_link(cx);
-                });
+        let copy_button = style::button(
+            COPY_ID,
+            if copied {
+                ButtonRole::Secondary
+            } else {
+                ButtonRole::Primary
+            },
+            if copied {
+                copy::COPIED
+            } else {
+                copy::COPY_LABEL
+            },
+            cx,
+        )
+        .icon(if copied {
+            IconName::Check
+        } else {
+            IconName::Copy
+        })
+        .disabled(unavailable.is_some())
+        .when_some(unavailable.clone(), Button::tooltip)
+        .on_click(move |_, _, cx| {
+            rail.update(cx, |rail, cx| {
+                rail.copy_link(cx);
             });
+        });
         body.child(
             v_flex()
                 .gap(px(ROW_GAP))
@@ -431,7 +443,7 @@ impl GetStartedView {
                         .id(NAME_ID)
                         .test_support()
                         .aria_label(name.clone())
-                        .text_sm()
+                        .text_size(px(style::TEXT_BODY))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(name),
                 )
@@ -448,22 +460,17 @@ impl GetStartedView {
             unavailable.map(|reason| problem(UNAVAILABLE_ID, copy::UNAVAILABLE_TITLE, &reason)),
         )
         .child(h_flex().child(copy_button))
-        .children(copied.then(|| {
-            v_flex()
-                .gap(px(ROW_GAP))
-                .child(
-                    div()
-                        .id(COPIED_ID)
-                        .test_support()
-                        .aria_label(copy::COPIED)
-                        .text_sm()
-                        .text_color(cx.theme().success)
-                        .child(copy::COPIED),
-                )
-                .child(div().text_xs().child(copy::COPIED_NOTE))
-        }))
+        .children(copied.then(|| style::secondary(copy::COPIED_NOTE, cx)))
         .children(error.map(|error| problem(ERROR_ID, copy::SAVE_FAILED, &error)))
-        .child(self.next_button(copy::NEXT_LABEL))
+        .child(self.next_button(
+            copy::NEXT_LABEL,
+            if copied {
+                ButtonRole::Primary
+            } else {
+                ButtonRole::Secondary
+            },
+            cx,
+        ))
     }
 
     fn add_in_nimby(&self, cx: &mut Context<Self>) -> Div {
@@ -491,7 +498,7 @@ impl GetStartedView {
                 copy::ADD_OUTRO,
             ))
             .child(live_check(check, unavailable, cx))
-            .child(self.next_button(next_label))
+            .child(self.next_button(next_label, ButtonRole::Primary, cx))
     }
 
     fn keep_running(&mut self, cx: &mut Context<Self>) -> Div {
@@ -540,7 +547,7 @@ impl GetStartedView {
                     .child(label(copy::LAUNCH_TITLE))
                     .child(launch),
             )
-            .child(self.next_button(copy::NEXT_LABEL))
+            .child(self.next_button(copy::NEXT_LABEL, ButtonRole::Primary, cx))
     }
 
     fn report(&self, cx: &mut Context<Self>) -> Div {
@@ -640,27 +647,27 @@ pub fn banner(state: &Entity<GetStartedState>, cx: &App) -> Option<AnyElement> {
     }
     let tour = state.clone();
     let dismiss = state.clone();
-    let buttons = h_flex()
-        .gap(px(ROW_GAP))
-        .child(
-            Button::new(TAKE_TOUR_ID)
-                .primary()
-                .small()
-                .label(copy::TAKE_TOUR_LABEL)
-                .on_click(move |_, _, cx| tour.update(cx, GetStartedState::take_tour)),
-        )
-        .child(
-            Button::new(BANNER_DISMISS_ID)
-                .ghost()
-                .small()
-                .label(copy::DISMISS_LABEL)
-                .on_click(move |_, _, cx| dismiss.update(cx, GetStartedState::dismiss_banner)),
-        );
     Some(
-        card(BANNER_ID, cx)
-            .child(paragraph(format!("{BANNER_ID}-text"), copy::BANNER_TEXT))
-            .child(buttons)
-            .test_support()
+        Alert::info(BANNER_ID, copy::BANNER_TITLE)
+            .body(copy::BANNER_TEXT)
+            .action(
+                style::button(
+                    TAKE_TOUR_ID,
+                    ButtonRole::Secondary,
+                    copy::TAKE_TOUR_LABEL,
+                    cx,
+                )
+                .on_click(move |_, _, cx| tour.update(cx, GetStartedState::take_tour)),
+            )
+            .action(
+                style::button(
+                    BANNER_DISMISS_ID,
+                    ButtonRole::Ghost,
+                    copy::DISMISS_LABEL,
+                    cx,
+                )
+                .on_click(move |_, _, cx| dismiss.update(cx, GetStartedState::dismiss_banner)),
+            )
             .into_any_element(),
     )
 }
@@ -741,40 +748,8 @@ fn shown_link(rail: &RailState) -> Option<(String, String)> {
     }
 }
 
-fn presets(rail: &Entity<RailState>, cx: &App) -> Div {
-    let active = rail_model::active_preset(rail.read(cx).options()).map(|card| card.preset);
-    let cards = PRESET_CARDS.iter().enumerate().map(|(index, card)| {
-        let rail = rail.clone();
-        let preset = card.preset;
-        Toggle::new(indexed_id(PRESET_ID, index))
-            .label(card.label)
-            .small()
-            .outline()
-            .checked(active == Some(preset))
-            .tooltip(card.hint)
-            .on_click(move |_, _, cx| rail.update(cx, |rail, cx| rail.apply_preset(preset, cx)))
-    });
-    h_flex().flex_wrap().gap(px(ROW_GAP)).children(cards)
-}
-
 fn colours(rail: &Entity<RailState>, cx: &App) -> Div {
-    let options = rail.read(cx).options();
-    let selected = COLOURS_ROW
-        .choices
-        .iter()
-        .position(|(_, values)| rail_model::choice_matches(options, values));
-    let rail = rail.clone();
-    let group = RadioGroup::horizontal(COLOURS_ID)
-        .children(COLOURS_ROW.choices.iter().map(|(label, _)| *label))
-        .selected_index(selected)
-        .on_click(move |index, _, cx| {
-            let Some((_, values)) = COLOURS_ROW.choices.get(*index) else {
-                return;
-            };
-            rail.update(cx, |rail, cx| {
-                rail.apply(rail_model::choice_options(values), cx);
-            });
-        });
+    let group = crate::ui::rail::customize::colours(rail, COLOURS_ID, cx);
     v_flex()
         .gap(px(ROW_GAP))
         .child(label(copy::COLOURS_LABEL))
@@ -839,7 +814,7 @@ fn numbered_line(number: usize, line: &[(&str, bool)], cx: &App) -> impl IntoEle
         .aria_label(text.clone())
         .items_start()
         .gap(px(ROW_GAP))
-        .text_sm()
+        .text_size(px(style::TEXT_BODY))
         .child(
             div()
                 .w(px(NUMBER_WIDTH))
@@ -855,84 +830,39 @@ fn numbered_line(number: usize, line: &[(&str, bool)], cx: &App) -> impl IntoEle
 }
 
 /// The live check under step 3.
-fn live_check(check: LinkCheck, unavailable: Option<String>, cx: &App) -> Div {
-    let theme = cx.theme();
-    let tick = || {
-        Icon::new(IconName::CircleCheck)
-            .small()
-            .text_color(theme.success)
-    };
-    let waiting = || Spinner::new().small();
-    let (icon, main): (AnyElement, &str) = match check {
-        LinkCheck::Waiting => (waiting().into_any_element(), copy::CHECK_WAITING),
-        LinkCheck::Opened => (tick().into_any_element(), copy::CHECK_OPENED),
-        LinkCheck::Loading => (tick().into_any_element(), copy::CHECK_LOADING),
-        LinkCheck::NothingYet => (
-            Icon::new(IconName::Info).small().into_any_element(),
-            copy::CHECK_NOTHING,
+fn live_check(check: LinkCheck, unavailable: Option<String>, cx: &App) -> Alert {
+    match check {
+        LinkCheck::Waiting => {
+            Alert::info(CHECK_ID, copy::CHECK_WAITING).icon(Spinner::new().small())
+        }
+        LinkCheck::Opened => {
+            Alert::new(CHECK_ID, Tone::Success, copy::CHECK_OPENED).note(copy::CHECK_OPENED_WAITING)
+        }
+        LinkCheck::Loading => {
+            Alert::new(CHECK_ID, Tone::Success, copy::CHECK_LOADING).note(copy::CHECK_LOADING_HINT)
+        }
+        LinkCheck::NothingYet => Alert::info(CHECK_ID, copy::CHECK_NOTHING).action(
+            v_flex().gap(px(ROW_GAP)).children(
+                copy::CHECK_NOTHING_LIST
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| bullet(indexed_id(CHECK_ITEM_ID, index), item)),
+            ),
         ),
-        LinkCheck::Failing => (
-            Icon::new(IconName::TriangleAlert)
-                .small()
-                .text_color(theme.warning)
-                .into_any_element(),
-            copy::CHECK_FAILING,
-        ),
-    };
-    let status = h_flex()
-        .id(CHECK_ID)
-        .role(Role::Status)
-        .test_support()
-        .aria_label(main)
-        .gap(px(ROW_GAP))
-        .items_start()
-        .text_sm()
-        .child(icon)
-        .child(div().min_w_0().child(main));
-    let detail: Option<AnyElement> = match check {
-        LinkCheck::Opened => Some(
-            h_flex()
-                .gap(px(ROW_GAP))
-                .text_sm()
-                .child(waiting())
-                .child(copy::CHECK_OPENED_WAITING)
-                .into_any_element(),
-        ),
-        LinkCheck::Loading => Some(muted(copy::CHECK_LOADING_HINT, cx).into_any_element()),
-        LinkCheck::NothingYet => Some(
-            v_flex()
-                .gap(px(ROW_GAP))
-                .children(
-                    copy::CHECK_NOTHING_LIST
-                        .iter()
-                        .enumerate()
-                        .map(|(index, item)| bullet(indexed_id(CHECK_ITEM_ID, index), item)),
+        LinkCheck::Failing => Alert::warning(CHECK_ID, "Couldn't draw the overlay")
+            .body(copy::CHECK_FAILING)
+            .accessible_label(copy::CHECK_FAILING)
+            .when_some(unavailable, Alert::note)
+            .action(
+                style::button(
+                    CHECK_REPORT_ID,
+                    ButtonRole::Secondary,
+                    copy::REPORT_LABEL,
+                    cx,
                 )
-                .into_any_element(),
-        ),
-        LinkCheck::Failing => Some(
-            v_flex()
-                .gap(px(ROW_GAP))
-                .children(unavailable.map(|reason| muted(reason, cx)))
-                .child(
-                    h_flex().child(
-                        Button::new(CHECK_REPORT_ID)
-                            .label(copy::REPORT_LABEL)
-                            .small()
-                            .outline()
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(ReportProblem), cx);
-                            }),
-                    ),
-                )
-                .into_any_element(),
-        ),
-        LinkCheck::Waiting => None,
-    };
-    style::card(cx)
-        .gap(px(ROW_GAP))
-        .child(status)
-        .children(detail)
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(ReportProblem), cx)),
+            ),
+    }
 }
 
 /// A paragraph findable by `id`, whose accessible label is its text.
@@ -942,7 +872,7 @@ fn paragraph(id: impl Into<ElementId>, text: impl Into<SharedString>) -> impl In
         .id(id)
         .test_support()
         .aria_label(text.clone())
-        .text_sm()
+        .text_size(px(style::TEXT_BODY))
         .child(text)
 }
 
@@ -954,13 +884,16 @@ fn bullet(id: impl Into<ElementId>, text: &'static str) -> impl IntoElement {
         .aria_label(text)
         .items_start()
         .gap(px(ROW_GAP))
-        .text_sm()
+        .text_size(px(style::TEXT_BODY))
         .child(div().flex_shrink_0().child(BULLET))
         .child(div().min_w_0().child(text))
 }
 
 fn label(text: &'static str) -> Div {
-    div().text_sm().font_weight(FontWeight::MEDIUM).child(text)
+    div()
+        .text_size(px(style::TEXT_BODY))
+        .font_weight(FontWeight::MEDIUM)
+        .child(text)
 }
 
 fn muted(text: impl Into<SharedString>, cx: &App) -> Div {

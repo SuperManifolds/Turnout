@@ -19,6 +19,35 @@ const DEFAULT_FILTER: &str = "info";
 /// per line, which would bury real panics and use up the quota.
 const NOISY_LOG_TARGETS: &[&str] = &["maplibre_native"];
 
+// GPUI's log_err derives a module name only for paths containing `crates/`.
+// A registry build can therefore send this record with an empty target.
+fn closed_window_message(message: &str) -> bool {
+    message
+        .strip_prefix("handling active status change for window WindowId(")
+        .and_then(|tail| tail.strip_suffix("): window not found"))
+        .and_then(|key| key.split_once('v'))
+        .is_some_and(|(index, generation)| {
+            index.parse::<u32>().is_ok() && generation.parse::<u32>().is_ok()
+        })
+}
+
+#[derive(Default)]
+struct ClosedWindow(bool);
+
+impl tracing::field::Visit for ClosedWindow {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" {
+            self.0 = closed_window_message(value);
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = closed_window_message(&format!("{value:?}"));
+        }
+    }
+}
+
 /// The name of the field `tracing-log` keeps a `log` record's real target in.
 const LOG_TARGET_FIELD: &str = "log.target";
 
@@ -100,6 +129,11 @@ impl<S> tracing_subscriber::layer::Filter<S> for SentryFilter {
             .0
             .as_deref()
             .unwrap_or_else(|| event.metadata().target());
+        if self.noisy_level.is_none() && matches!(target, "" | "gpui::window") {
+            let mut closed = ClosedWindow::default();
+            event.record(&mut closed);
+            return !closed.0;
+        }
         if !is_noisy_target(target) {
             return true;
         }
@@ -125,7 +159,34 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::is_noisy_target;
+    use super::*;
+
+    #[test]
+    fn closed_window_is_a_breadcrumb_but_other_gpui_errors_are_issues() {
+        let events = sentry::test::with_captured_events(|| {
+            let subscriber = tracing_subscriber::registry()
+                .with(ErrorLayer::new().with_filter(SentryFilter {
+                    level: Level::ERROR,
+                    noisy_level: None,
+                }))
+                .with(BreadcrumbLayer::new());
+            tracing::subscriber::with_default(subscriber, || {
+                let id = gpui::WindowId::from(1_u64);
+                tracing::error!(target: "log", { log.target = "" }, "handling active status change for window {id:?}: window not found");
+                tracing::error!(target: "gpui::window", "handling active status change for window {id:?}: window not found");
+                tracing::error!(target: "gpui::window", "handling active status change for window {id:?}: renderer failed");
+                tracing::error!(target: "gpui::window", "painting window {id:?}: window not found");
+            });
+        });
+        assert_eq!(events.len(), 2);
+        let crumbs = &events[0].breadcrumbs.values;
+        assert_eq!(crumbs.len(), 2);
+        assert!(
+            crumbs
+                .iter()
+                .all(|crumb| crumb.message.as_deref().is_some_and(closed_window_message))
+        );
+    }
 
     #[test]
     fn noisy_targets_match_by_prefix() {

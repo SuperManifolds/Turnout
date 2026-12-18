@@ -17,9 +17,9 @@
 //! place here: the panel always shows presets first and every option under
 //! Customize. The key stays in the store, unread by this module.
 
-mod customize;
+pub(crate) mod customize;
 pub mod model;
-mod panel;
+pub(crate) mod panel;
 pub mod seam;
 mod state;
 #[cfg(all(test, feature = "test-support"))]
@@ -35,8 +35,8 @@ use gpui_kit::{
 
 pub use customize::{CustomizePage, OPTION_ID, PAGE_ID as CUSTOMIZE_PAGE_ID, RESET_ID, SIZE_ID};
 pub use panel::{
-    COPIED_LINK_ID, COPY_ID, CUSTOM_ID, CUSTOMIZE_ID, LINK_COPY_ID, LINK_DETAIL_ID, LINK_ID,
-    LINK_NAME_ID, LINK_STATUS_ID, LINKS_ID, PRESET_ID, RailPanel, SECTION_ID, indexed_id,
+    COPY_ID, CUSTOM_ID, CUSTOMIZE_ID, LINK_COPY_ID, LINK_DETAIL_ID, LINK_ID, LINK_NAME_ID,
+    LINK_STATUS_ID, LINKS_ID, PRESET_ID, RailPanel, SECTION_ID, indexed_id,
 };
 pub use seam::{OrmActivity, OrmLink, RailBackend};
 pub use state::RailState;
@@ -81,7 +81,7 @@ pub fn refresh(cx: &mut App) {
 pub struct NimbyChip;
 
 impl RenderOnce for NimbyChip {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let Some(state) = state(cx) else {
             return gpui_kit::Empty.into_any_element();
         };
@@ -91,12 +91,21 @@ impl RenderOnce for NimbyChip {
             .role(Role::Status)
             .test_support()
             .aria_label(summary.text.clone())
+            .min_w_0()
             .gap(px(CHIP_GAP))
             .px(px(CHIP_PADDING_X))
             .text_size(px(style::TEXT_SECONDARY))
             .text_color(style::muted_text(cx))
             .child(panel::status_dot(summary.kind, cx))
-            .child(summary.text)
+            .children((!super::workspace::compact(window)).then(|| {
+                gpui_kit::div()
+                    .min_w_0()
+                    .truncate()
+                    .child(summary.text.clone())
+            }))
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(summary.text.clone()).build(window, cx)
+            })
             .into_any_element()
     }
 }
@@ -112,9 +121,7 @@ impl RenderOnce for RailSection {
             return super::section(panel::TITLE, panel::SUBTITLE, cx).into_any_element();
         };
         window
-            .use_keyed_state(PANEL_KEY, cx, |window, cx| {
-                RailPanel::new(state, window, cx)
-            })
+            .use_keyed_state(PANEL_KEY, cx, |_, cx| RailPanel::new(state, cx))
             .into_any_element()
     }
 }

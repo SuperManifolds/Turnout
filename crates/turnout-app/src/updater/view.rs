@@ -7,8 +7,9 @@ use gpui::{
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{IconName, h_flex};
 use turnout_app::ui::settings::updates;
-use turnout_app::ui::style;
+use turnout_app::ui::style::{self, ButtonRole};
 use turnout_updater::{Error, RELEASES_PAGE};
 
 use super::{AutoUpdater, CheckType, FailedStep, UpdateEvent, UpdateStatus};
@@ -21,17 +22,15 @@ pub(super) const LATER_ID: &str = "update-later";
 pub(super) use updates::TOGGLE_ID;
 pub(super) const DOWNLOAD_PAGE_ID: &str = "update-download-page";
 
-const PROMPT_TITLE: &str = "Update Available";
-const INSTALL_LABEL: &str = "Install & Restart";
+const PROMPT_TITLE: &str = "Update available";
+const INSTALL_LABEL: &str = "Install and restart";
 const LATER_LABEL: &str = "Later";
 const DOWNLOAD_PAGE_LABEL: &str = "Open the download page";
 const UP_TO_DATE: &str = "You're running the latest version.";
 
-const PROMPT_WIDTH: f32 = 360.;
-const PROMPT_PADDING: f32 = 16.;
-const PROMPT_GAP: f32 = 12.;
+const PROMPT_WIDTH: f32 = 320.;
 const SECTION_GAP: f32 = 8.;
-const BUTTON_GAP: f32 = 8.;
+const BUTTON_GAP: f32 = style::SPACE_MD;
 const PERCENT: f32 = 100.;
 
 /// The consent question for `version`, worded as in every earlier version.
@@ -141,12 +140,23 @@ fn on_updater(
 }
 
 impl Render for UpdateChip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.updater.read(cx).status();
         let Some(label) = chip_label(status) else {
             return div();
         };
-        let mut button = Button::new(CHIP_ID).label(label).small();
+        let mut button = Button::new(CHIP_ID).small();
+        button = if turnout_app::ui::workspace::compact(window) {
+            let short = match status {
+                UpdateStatus::Available { .. } => "Update",
+                UpdateStatus::ReadyToRestart { .. } => "Restart",
+                UpdateStatus::Errored { .. } => "Failed",
+                _ => "Updating",
+            };
+            button.label(short).tooltip(label)
+        } else {
+            button.label(label)
+        };
         button = match status {
             UpdateStatus::Available { .. } => button
                 .primary()
@@ -154,10 +164,12 @@ impl Render for UpdateChip {
             UpdateStatus::ReadyToRestart { .. } => button
                 .primary()
                 .on_click(on_updater(&self.updater, AutoUpdater::restart_to_update)),
-            UpdateStatus::Errored { error, step } => button
-                .danger()
-                .tooltip(error_text(error, *step))
-                .on_click(on_updater(&self.updater, AutoUpdater::dismiss)),
+            UpdateStatus::Errored { error, step } => {
+                style::with_role(button, ButtonRole::Destructive, cx)
+                    .icon(IconName::TriangleAlert)
+                    .tooltip(error_text(error, *step))
+                    .on_click(on_updater(&self.updater, AutoUpdater::dismiss))
+            }
             _ => button.ghost().loading(true),
         };
         div().child(button)
@@ -171,40 +183,40 @@ impl Render for UpdatePrompt {
         };
         div()
             .w(px(PROMPT_WIDTH))
-            .p(px(PROMPT_PADDING))
+            .p(px(style::SPACE_XL))
             .flex()
             .flex_col()
-            .gap(px(PROMPT_GAP))
+            .gap(px(style::SPACE_LG))
             .bg(style::raised(cx))
             .border_1()
             .border_color(style::hairline(cx))
             .rounded(px(style::RADIUS_CARD))
             .shadow_lg()
             .child(
-                div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(PROMPT_TITLE),
+                h_flex()
+                    .justify_between()
+                    .child(style::title(PROMPT_TITLE))
+                    .child(
+                        style::icon_button("update-close", IconName::Close, LATER_LABEL)
+                            .on_click(on_updater(&self.updater, AutoUpdater::dismiss)),
+                    ),
             )
-            .child(div().child(prompt_message(&update.version)))
-            .child(consent_controls(&self.updater))
+            .child(style::secondary(prompt_message(&update.version), cx))
+            .child(consent_controls(&self.updater, cx))
     }
 }
 
-fn consent_controls(updater: &Entity<AutoUpdater>) -> gpui::Div {
+fn consent_controls(updater: &Entity<AutoUpdater>, cx: &App) -> gpui::Div {
     div()
         .flex()
         .justify_end()
         .gap(px(BUTTON_GAP))
         .child(
-            Button::new(LATER_ID)
-                .label(LATER_LABEL)
-                .outline()
+            style::button(LATER_ID, ButtonRole::Secondary, LATER_LABEL, cx)
                 .on_click(on_updater(updater, AutoUpdater::dismiss)),
         )
         .child(
-            Button::new(INSTALL_ID)
-                .label(INSTALL_LABEL)
-                .primary()
+            style::button(INSTALL_ID, ButtonRole::Primary, INSTALL_LABEL, cx)
                 .on_click(on_updater(updater, AutoUpdater::install)),
         )
 }
@@ -251,7 +263,7 @@ impl Render for UpdateSettings {
             })
             .when(
                 matches!(status, UpdateStatus::Available { .. }),
-                |section| section.child(consent_controls(&self.updater)),
+                |section| section.child(consent_controls(&self.updater, cx)),
             )
     }
 }

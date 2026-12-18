@@ -24,6 +24,7 @@
 mod tests;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
     ActiveTheme, Icon, IconName, Sizable, h_flex, h_resizable, resizable_panel, v_flex,
@@ -42,13 +43,15 @@ use crate::assets::Lucide;
 pub const PANEL_WIDTH: f32 = 380.0;
 pub const PANEL_MIN_WIDTH: f32 = 320.0;
 pub const PANEL_MAX_WIDTH: f32 = 560.0;
+const COMPACT_WIDTH: f32 = 960.0;
+const MAX_PANEL_SHARE: f32 = 0.45;
 const PAGE_PADDING: f32 = style::SPACE_XL;
 const PAGE_GAP: f32 = style::SPACE_2XL;
 const CRUMB_GAP: f32 = style::SPACE_MD;
 const BADGE_PADDING_X: f32 = style::SPACE_SM;
 const TAB_ICON_SIZE: f32 = style::ICON_SMALL;
 const TAB_ICON_PADDING: f32 = style::SPACE_MD;
-const BADGE_FILL: f32 = 0.16;
+const BADGE_FILL: f32 = 0.22;
 const CUSTOMIZE_LABEL: &str = "Customize";
 const HIDE_PANEL: &str = "Hide the panel";
 const SHOW_PANEL: &str = "Show the panel";
@@ -95,6 +98,20 @@ impl Page {
             Self::MapSources => "Map sources",
             Self::GetStarted => "Get started",
         }
+    }
+
+    fn shortcut(self) -> String {
+        let modifier = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
+        let number = match self {
+            Self::RailOverlay => 1,
+            Self::MapSources => 2,
+            Self::GetStarted => 3,
+        };
+        format!("{modifier}{number}")
     }
 
     #[must_use]
@@ -281,6 +298,12 @@ pub fn panel_open(cx: &App) -> bool {
     state(cx).is_none_or(|workspace| workspace.read(cx).panel_open())
 }
 
+/// Shorten the title bar controls together so the window actions stay visible.
+#[must_use]
+pub fn compact(window: &Window) -> bool {
+    window.viewport_size().width < px(COMPACT_WIDTH)
+}
+
 /// The segmented control that picks the page, for the title bar. The Map
 /// sources tab counts the maps with problems, and Get started shows how far
 /// the guide got.
@@ -288,13 +311,13 @@ pub fn panel_open(cx: &App) -> bool {
 pub struct PageTabs;
 
 impl RenderOnce for PageTabs {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let pages = tab_pages(get_started::has_tab(cx));
         let current = page(cx);
         let selected = pages.iter().position(|page| *page == current).unwrap_or(0);
         let tabs = pages
             .iter()
-            .map(|page| page_tab(*page, cx))
+            .map(|page| page_tab(*page, compact(window), cx))
             .collect::<Vec<_>>();
         let clicked = pages.clone();
         div()
@@ -315,34 +338,54 @@ impl RenderOnce for PageTabs {
     }
 }
 
-fn page_tab(page: Page, cx: &App) -> Tab {
+fn page_tab(page: Page, compact: bool, cx: &App) -> Tab {
     let badge = match page {
         Page::RailOverlay => None,
         Page::MapSources => {
             let problems = sources::problem_count(cx);
-            (problems > 0).then(|| badge(problems.to_string(), cx.theme().warning))
+            (problems > 0).then(|| {
+                badge(
+                    problems.to_string(),
+                    cx.theme().warning_foreground,
+                    cx.theme().warning,
+                )
+            })
         }
-        Page::GetStarted => {
-            get_started::progress_label(cx).map(|label| badge(label, cx.theme().muted_foreground))
-        }
+        Page::GetStarted => get_started::progress_label(cx).map(|label| {
+            badge(
+                label,
+                cx.theme().muted_foreground,
+                cx.theme().muted_foreground.opacity(BADGE_FILL),
+            )
+        }),
     };
     Tab::new()
         .prefix(
             div()
-                .pl(px(TAB_ICON_PADDING))
+                .id(page.title())
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(format!(
+                        "{} ({})",
+                        page.title(),
+                        page.shortcut()
+                    ))
+                    .build(window, cx)
+                })
+                .when(!compact, |icon| icon.pl(px(TAB_ICON_PADDING)))
                 .child(Icon::new(page.icon()).size(px(TAB_ICON_SIZE))),
         )
-        .label(page.title())
+        .aria_label(page.title())
+        .when(!compact, |tab| tab.label(page.title()))
         .when_some(badge, Tab::suffix)
 }
 
 /// A small count or progress pill after a tab's name.
-fn badge(text: String, colour: Hsla) -> AnyElement {
+fn badge(text: String, colour: Hsla, fill: Hsla) -> AnyElement {
     div()
         .id(SharedString::from(format!("{BADGE_ID}-{text}")))
         .px(px(BADGE_PADDING_X))
         .rounded_full()
-        .bg(colour.opacity(BADGE_FILL))
+        .bg(fill)
         .text_color(colour)
         .text_size(px(style::TEXT_OVERLINE))
         .font_weight(FontWeight::SEMIBOLD)
@@ -371,25 +414,35 @@ impl RenderOnce for PanelToggle {
     }
 }
 
-/// The title bar's page controls: the panel toggle and the page tabs.
+/// Equal flexible wings centre the tabs while leaving room for the native
+/// menu and window controls. The right wing gives up status text first.
 #[must_use]
-pub fn page_controls() -> impl IntoElement {
+pub fn page_controls(leading: impl IntoElement, actions: impl IntoElement) -> impl IntoElement {
     h_flex()
-        .gap(px(CRUMB_GAP))
-        .items_center()
-        .child(PanelToggle)
-        .child(PageTabs)
+        .flex_1()
+        .min_w_0()
+        .gap(px(style::SPACE_MD))
+        .child(
+            h_flex()
+                .flex_1()
+                .gap(px(style::SPACE_MD))
+                .child(leading)
+                .child(PanelToggle),
+        )
+        .child(div().flex_none().child(PageTabs))
+        .child(h_flex().flex_1().min_w_0().justify_end().child(actions))
 }
 
 /// The window's body: the panel with the page on show, resizable and
 /// hideable, beside `map`.
 #[must_use]
-pub fn body<M: IntoElement>(map: M, cx: &App) -> impl IntoElement + use<M> {
+pub fn body<M: IntoElement>(map: M, window: &Window, cx: &App) -> impl IntoElement + use<M> {
+    let max = px(PANEL_MAX_WIDTH).min(window.viewport_size().width * MAX_PANEL_SHARE);
     h_resizable(BODY_ID)
         .child(
             resizable_panel()
-                .size(px(PANEL_WIDTH))
-                .size_range(px(PANEL_MIN_WIDTH)..px(PANEL_MAX_WIDTH))
+                .size(px(PANEL_WIDTH).min(max))
+                .size_range(px(PANEL_MIN_WIDTH).min(max)..max)
                 .visible(panel_open(cx))
                 .child(PagePanel),
         )
@@ -416,15 +469,18 @@ impl RenderOnce for PagePanel {
             .child(notices::AppBanner)
             .child(
                 v_flex()
-                    .id(PAGE_ID)
-                    .test_support()
-                    .aria_label(page_label(current, customizing))
                     .flex_1()
                     .min_h_0()
-                    .p(px(PAGE_PADDING))
-                    .gap(px(PAGE_GAP))
-                    .overflow_y_scroll()
-                    .children(body),
+                    .child(
+                        v_flex()
+                            .id(PAGE_ID)
+                            .test_support()
+                            .aria_label(page_label(current, customizing))
+                            .p(px(PAGE_PADDING))
+                            .gap(px(PAGE_GAP))
+                            .children(body),
+                    )
+                    .overflow_y_scrollbar(),
             )
             .children(footer)
     }
@@ -433,8 +489,11 @@ impl RenderOnce for PagePanel {
 fn page_body(page: Page, customizing: bool) -> Vec<AnyElement> {
     match page {
         Page::RailOverlay if customizing => vec![
-            back_crumb(Page::RailOverlay).into_any_element(),
-            rail::CustomizePage.into_any_element(),
+            v_flex()
+                .gap(px(style::SPACE_XS))
+                .child(back_crumb(Page::RailOverlay))
+                .child(rail::CustomizePage)
+                .into_any_element(),
         ],
         Page::RailOverlay => vec![
             notices::RailNotices.into_any_element(),
@@ -462,6 +521,7 @@ pub fn page_label(page: Page, customizing: bool) -> &'static str {
 fn back_crumb(page: Page) -> impl IntoElement {
     h_flex().gap(px(CRUMB_GAP)).child(
         Button::new(BACK_ID)
+            .ml(px(-style::SPACE_MD))
             .icon(IconName::ChevronLeft)
             .label(page.title())
             .small()

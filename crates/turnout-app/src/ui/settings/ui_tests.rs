@@ -60,6 +60,16 @@ impl Fixture {
         cx.run_until_parked();
     }
 
+    fn pick_theme(&self, key: &str, cx: &mut TestAppContext) {
+        self.click("map-theme", cx);
+        cx.update_window(self.window.into(), |_, window, cx| {
+            window.press(key, cx);
+            window.press("enter", cx);
+        })
+        .expect("the theme menu is open");
+        cx.run_until_parked();
+    }
+
     /// Replaces the text of the input `id` the way a user does.
     fn retype(&self, id: &'static str, text: &str, cx: &mut TestAppContext) {
         cx.update_window(self.window.into(), |_, window, cx| {
@@ -135,9 +145,9 @@ fn settings_round_trip_through_every_control(cx: &mut TestAppContext) {
     assert_eq!(fixture.last_save(), original);
 
     fixture.show(SettingsCategory::General, cx);
-    fixture.click(("map-theme", 1_usize), cx);
+    fixture.pick_theme("up", cx);
     assert_eq!(fixture.last_save().map_theme, MapTheme::Light);
-    fixture.click(("map-theme", 2_usize), cx);
+    fixture.pick_theme("down", cx);
     assert_eq!(fixture.last_save(), original);
 
     fixture.show(SettingsCategory::MapData, cx);
@@ -395,7 +405,7 @@ fn a_theme_change_keeps_an_external_privacy_opt_out(cx: &mut TestAppContext) {
         &external,
     ));
     fixture.show(SettingsCategory::General, cx);
-    fixture.click(("map-theme", 1_usize), cx);
+    fixture.pick_theme("up", cx);
     assert!(!fixture.backend.settings_for_reopen().crash_reporting);
     assert!(
         !fixture

@@ -1,11 +1,11 @@
 //! The Steam launch options that start Turnout whenever NIMBY Rails starts.
 //! Shown on the "Start with NIMBY Rails" settings page and in Get started.
 
-use gpui_kit::component::button::Button;
+use crate::ui::style::{self, ButtonRole};
 use gpui_kit::component::{ActiveTheme, IconName, h_flex, v_flex};
 use gpui_kit::{
-    ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, Styled, TestSupportExt, Window, div, px,
+    ClipboardItem, Context, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    Styled, TestSupportExt, Window, div, px,
 };
 
 use super::layout;
@@ -25,10 +25,6 @@ const MAC_NOTE: &str = "Steam can't open Turnout for you on a Mac. Open Turnout 
 const UNKNOWN_PATH: &str = "Turnout couldn't work out where it's installed, so it can't make launch options. Open Turnout before you start NIMBY Rails instead.";
 const COPY_LABEL: &str = "Copy";
 const COPIED: &str = "Copied";
-
-const CARD_GAP: f32 = 8.0;
-const CARD_MAX_WIDTH: f32 = 600.0;
-const OPTIONS_PADDING: f32 = 8.0;
 
 /// The launch options with a Copy button and the steps around them.
 pub struct LaunchOptionsCard {
@@ -74,39 +70,32 @@ impl LaunchOptionsCard {
         let theme = cx.theme();
         v_flex()
             .w_full()
-            .gap(px(CARD_GAP))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(STEPS_TITLE),
-            )
-            .child(div().text_sm().child(STEP_PROPERTIES))
-            .child(div().text_sm().child(STEP_PASTE))
+            .gap(px(style::SPACE_MD))
+            .child(style::label(STEPS_TITLE))
+            .child(div().child(STEP_PROPERTIES))
+            .child(div().child(STEP_PASTE))
             .child(
                 h_flex()
                     .w_full()
-                    .gap(px(CARD_GAP))
+                    .gap(px(style::SPACE_MD))
                     .child(
                         div()
                             .id("launch-options")
                             .flex_1()
                             .min_w_0()
-                            .p(px(OPTIONS_PADDING))
-                            .rounded_md()
+                            .p(px(style::SPACE_MD))
+                            .rounded(px(style::RADIUS_CONTROL))
                             .border_1()
                             .border_color(theme.border)
                             .bg(theme.secondary)
                             .font_family(theme.mono_font_family.clone())
-                            .text_xs()
+                            .text_size(px(style::TEXT_SECONDARY))
                             .child(SharedString::from(options.to_owned()))
                             .test_support(),
                     )
                     .child(
-                        Button::new("copy-launch-options")
+                        style::button("copy-launch-options", ButtonRole::Secondary, COPY_LABEL, cx)
                             .icon(IconName::Copy)
-                            .label(COPY_LABEL)
-                            .outline()
                             .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
                     ),
             )
@@ -114,7 +103,7 @@ impl LaunchOptionsCard {
                 self.copied
                     .then(|| layout::confirmation("launch-options-copied", COPIED, cx)),
             )
-            .child(div().text_sm().child(AFTER_PASTE))
+            .child(div().child(AFTER_PASTE))
             .child(layout::muted(MOVED_NOTE, cx))
     }
 }
@@ -124,16 +113,16 @@ impl Render for LaunchOptionsCard {
         let card = v_flex()
             .id("launch-options-card")
             .w_full()
-            .max_w(px(CARD_MAX_WIDTH))
-            .gap(px(CARD_GAP));
+            .text_size(px(style::TEXT_BODY))
+            .gap(px(style::SPACE_MD));
         let Some(setup) = &self.setup else {
-            return card.child(div().text_sm().child("Checking Steam…"));
+            return card.child(div().child("Checking Steam…"));
         };
         if setup.os == LaunchOs::MacOs {
-            return card.child(div().text_sm().child(MAC_NOTE));
+            return card.child(div().child(MAC_NOTE));
         }
         let Some(options) = setup.launch_options.clone() else {
-            return card.child(div().text_sm().child(UNKNOWN_PATH));
+            return card.child(div().child(UNKNOWN_PATH));
         };
         let found = if setup.nimby_detected {
             layout::status("nimby-detected", NIMBY_FOUND, cx).into_any_element()

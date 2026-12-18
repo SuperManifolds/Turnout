@@ -25,6 +25,8 @@ pub struct Alert {
     title: SharedString,
     body: Option<SharedString>,
     notes: Vec<SharedString>,
+    path: Option<String>,
+    icon: Option<AnyElement>,
     actions: Vec<AnyElement>,
     label: Option<SharedString>,
 }
@@ -37,6 +39,8 @@ impl Alert {
             title: title.into(),
             body: None,
             notes: Vec::new(),
+            path: None,
+            icon: None,
             actions: Vec::new(),
             label: None,
         }
@@ -66,6 +70,20 @@ impl Alert {
     #[must_use]
     pub fn note(mut self, note: impl Into<SharedString>) -> Self {
         self.notes.push(note.into());
+        self
+    }
+
+    /// Replace the status icon, for example with a spinner while waiting.
+    #[must_use]
+    pub fn icon(mut self, icon: impl IntoElement) -> Self {
+        self.icon = Some(icon.into_any_element());
+        self
+    }
+
+    /// A file path under the instructions, in the theme's fixed-width face.
+    #[must_use]
+    pub fn path(mut self, path: String) -> Self {
+        self.path = Some(path);
         self
     }
 
@@ -117,6 +135,11 @@ impl RenderOnce for Alert {
                     .into_iter()
                     .map(|note| style::secondary(note, cx)),
             )
+            .children(self.path.map(|path| {
+                style::secondary(path, cx)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .line_clamp(2)
+            }))
             .children(actions);
         h_flex()
             .id(self.id)
@@ -133,11 +156,14 @@ impl RenderOnce for Alert {
             .border_color(self.tone.border(cx))
             .bg(self.tone.fill(cx))
             .text_color(cx.theme().foreground)
-            .child(div().flex_none().pt(px(1.0)).child(style::tone_icon(
-                self.tone,
-                style::ICON,
-                cx,
-            )))
+            .child(
+                div()
+                    .flex_none()
+                    .pt(px(1.0))
+                    .child(self.icon.unwrap_or_else(|| {
+                        style::tone_icon(self.tone, style::ICON, cx).into_any_element()
+                    })),
+            )
             .child(text)
     }
 }

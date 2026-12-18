@@ -96,7 +96,9 @@ impl SettingsCategory {
             Self::General => "Map theme, closing the window and updates.",
             Self::StartWithNimby => "Open Turnout whenever NIMBY Rails starts from Steam.",
             Self::MapData => "Where Turnout gets railway data, and the key Apple Maps needs.",
-            Self::GraphicsCard => "The graphics card Turnout draws the rail overlay with.",
+            Self::GraphicsCard => {
+                "Pick another graphics card if the overlay is slow or won't draw."
+            }
             Self::Privacy => "Crash reports sent to the Turnout developer.",
         }
     }

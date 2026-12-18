@@ -71,7 +71,7 @@ impl Render for SettingsWindow {
             .id(settings::SEARCH_ID)
             .prefix(Icon::new(IconName::Search).text_color(style::muted_text(cx)))
             .small();
-        let navigation = settings::navigation(
+        let (navigation, empty) = settings::navigation(
             selected,
             search,
             &query,
@@ -96,10 +96,11 @@ impl Render for SettingsWindow {
                 div()
                     .id("settings-page")
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .p(px(PADDING))
                     .overflow_y_scroll()
-                    .child(self.pages.clone()),
+                    .child(empty.unwrap_or_else(|| self.pages.clone().into_any_element())),
             )
     }
 }

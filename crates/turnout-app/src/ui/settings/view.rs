@@ -4,7 +4,9 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::component::IndexPath;
 use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::{
     AnyView, App, AppContext, Context, Entity, Global, Subscription, Task, WeakEntity, Window,
 };
@@ -69,6 +71,7 @@ pub fn flush_pending(cx: &mut App) {
 /// Every settings page. The settings window shows the page for
 /// [`SettingsPages::category`] next to its navigation.
 pub struct SettingsPages {
+    pub(super) theme: Entity<SelectState<Vec<&'static str>>>,
     pub(super) backend: Rc<dyn SettingsBackend>,
     pub(super) category: SettingsCategory,
     pub(super) settings: AppSettings,
@@ -160,7 +163,23 @@ impl SettingsPages {
                 }
             },
         ));
+        let selected = MapTheme::ALL
+            .iter()
+            .position(|t| *t == settings.map_theme)
+            .map(IndexPath::new);
+        let labels = MapTheme::ALL.map(MapTheme::label).to_vec();
+        let theme = cx.new(|cx| SelectState::new(labels, selected, window, cx));
+        subscriptions.push(cx.subscribe(&theme, |this, _, event, cx| {
+            if let SelectEvent::Confirm(Some(label)) = event
+                && let Some(theme) = MapTheme::ALL
+                    .into_iter()
+                    .find(|theme| theme.label() == *label)
+            {
+                this.set_theme(theme, cx);
+            }
+        }));
         let mut pages = Self {
+            theme,
             running_gpu: backend.running_gpu(),
             baseline: settings.clone(),
             backend,

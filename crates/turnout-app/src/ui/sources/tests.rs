@@ -213,7 +213,8 @@ async fn delete_asks_first(cx: &mut TestAppContext) {
 
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("delete-source-1", cx);
+        window.click("source-more-1", cx);
+        window.within("popup-menu").click(4_usize, cx);
     })
     .expect("the window is open");
     wait_for_dialog(cx, window).await;
@@ -230,7 +231,8 @@ async fn delete_asks_first(cx: &mut TestAppContext) {
 
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("delete-source-1", cx);
+        window.click("source-more-1", cx);
+        window.within("popup-menu").click(4_usize, cx);
     })
     .expect("the window is open");
     wait_for_dialog(cx, window).await;
@@ -275,7 +277,7 @@ fn a_broken_layer_shows_its_reason(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert_eq!(
             window.find("layer-problem-text-1-0").label(),
-            Some("File not found: /maps/survey.kmz.")
+            Some("File not found: survey.kmz")
         );
         assert_eq!(
             window.find("layer-problem-text-1-1").label(),
@@ -308,7 +310,7 @@ fn an_unreadable_store_entry_shows_and_is_kept(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert_eq!(
             window.find("held-layers-1-message").label(),
-            Some("One map couldn't be loaded from your saved setup. Turnout kept it so nothing is lost.")
+            Some("1 map couldn't be loaded. Turnout kept it so nothing is lost.")
         );
         assert!(window.find("held-sources-message").visible());
         // Other changes leave the kept entries alone.
@@ -433,7 +435,8 @@ async fn delete_warns_about_unreadable_maps(cx: &mut TestAppContext) {
     let (window, _, _) = open(cx, FakeSources::new(snapshot));
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("delete-source-2", cx);
+        window.click("source-more-2", cx);
+        window.within("popup-menu").click(4_usize, cx);
     })
     .expect("open");
     wait_for_dialog(cx, window).await;

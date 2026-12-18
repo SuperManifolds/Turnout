@@ -1,6 +1,6 @@
 //! Every user-facing string of the map sources panel.
 
-pub const SECTION_TITLE: &str = "Your map sources";
+pub const SECTION_TITLE: &str = "Map sources";
 pub const SECTION_SUBTITLE: &str = "Each one shows up as one map source in NIMBY Rails. The maps inside it are stacked into one picture.";
 
 pub const EMPTY_TITLE: &str = "Add your own maps";
@@ -13,7 +13,6 @@ pub const NEW_SOURCE: &str = "New map source";
 pub const DEFAULT_SOURCE_NAME: &str = "Map source";
 pub const COPY_LINK: &str = "Copy link";
 pub const COPIED: &str = "Copied";
-pub const LINK_PREFIX: &str = "Link for NIMBY Rails:";
 pub const SHOW_ALL: &str = "Show on this map and in NIMBY Rails";
 pub const HIDE_ALL: &str = "Hide on this map and in NIMBY Rails";
 pub const SHOW_LAYER: &str = "Show this map";
@@ -21,12 +20,11 @@ pub const HIDE_LAYER: &str = "Hide this map";
 pub const RENAME_SOURCE: &str = "Rename map source";
 pub const RENAME_LAYER: &str = "Rename map";
 pub const RENAME: &str = "Rename";
-pub const MOVE_TO: &str = "Move to...";
 pub const MOVE_TITLE: &str = "Move map to another source";
 pub const LOCATE: &str = "Locate file";
 pub const MOVE_UP: &str = "Move up";
 pub const MOVE_DOWN: &str = "Move down";
-pub const DELETE_SOURCE: &str = "Delete source...";
+pub const DELETE_SOURCE: &str = "Delete source…";
 pub const REMOVE_LAYER: &str = "Remove";
 pub const OPACITY: &str = "Opacity";
 pub const ZOOM_TO: &str = "Zoom to";
@@ -39,16 +37,16 @@ pub const HIDE_DETAILS: &str = "Hide details";
 pub const DELETE_HELD: &str =
     "Deleting this source also permanently deletes the saved maps Turnout couldn't load.";
 pub const DELETE_CONFIRM: &str = "Delete source";
-pub const DELETE_BODY: &str = "Its maps are removed and its link stops working. Remove the source in NIMBY Rails too (Map options > Sources, select it, Delete). Otherwise a map source you make later may show up there instead.";
+pub const DELETE_BODY: &str = "Its link stops working in NIMBY Rails. Remove the source there too.";
 
-pub const HELD_LAYER_ONE: &str =
-    "One map couldn't be loaded from your saved setup. Turnout kept it so nothing is lost.";
-pub const HELD_SOURCE_ONE: &str =
-    "One map source couldn't be loaded from your saved setup. Turnout kept it so nothing is lost.";
+pub const NOT_SAVED_TITLE: &str = "Couldn't save your map sources";
+pub const HELD_LAYER_ONE: &str = "1 map couldn't be loaded";
+pub const HELD_SOURCE_ONE: &str = "1 map source couldn't be loaded";
+pub const HELD_ONE: &str = "Turnout kept it so nothing is lost.";
+pub const HELD_MANY: &str = "Turnout kept them so nothing is lost.";
 
 pub const NIMBY_NOT_SEEN: &str = "Not seen yet";
 pub const NIMBY_OPENED: &str = "NIMBY Rails opened this link";
-pub const NIMBY_JUST_NOW: &str = "Loaded tiles just now";
 pub const NIMBY_FAILED: &str = "Some tiles failed: see the maps below";
 
 pub const ADD_TITLE_PREFIX: &str = "Add a map to";
@@ -56,7 +54,7 @@ pub const ADD_FOOTER: &str = "Maps from the internet need a connection while NIM
 pub const BACK: &str = "Back";
 pub const ADD: &str = "Add";
 pub const FIND_MAPS: &str = "Find maps";
-pub const LOADING: &str = "Loading...";
+pub const LOADING: &str = "Loading…";
 pub const PICK_A_MAP: &str = "Pick a map:";
 pub const PICK_A_CITY: &str = "Pick a city:";
 pub const NO_MAPS_FOUND: &str = "The server answered, but lists no maps Turnout can show.";
@@ -69,7 +67,8 @@ pub const CHOICE_XYZ: &str = "A link with {z}/{x}/{y} in it";
 pub const CHOICE_XYZ_HELP: &str =
     "A tile link like https://tiles.example.com/{z}/{x}/{y}.png. Links with {q} work too.";
 pub const CHOICE_WMS: &str = "A map server link (WMS)";
-pub const CHOICE_WMS_HELP: &str = "Often from a national mapping agency or a GIS portal. The link usually contains wms. Turnout lists the maps it offers.";
+pub const CHOICE_WMS_HELP: &str =
+    "The link usually contains wms. Pick a map from the server’s list.";
 pub const CHOICE_WMTS: &str = "A tiled map server link (WMTS)";
 pub const CHOICE_WMTS_HELP: &str =
     "The link usually contains wmts or ends in WMTSCapabilities.xml.";

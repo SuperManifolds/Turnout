@@ -15,7 +15,7 @@ use super::model::{self, ORM_VIEW};
 use super::seam::fake::FakeRailBackend;
 use super::seam::{OrmActivity, OrmLink, RailBackend};
 use super::{
-    COPIED_LINK_ID, COPY_ID, LINK_DETAIL_ID, LINK_NAME_ID, LINK_STATUS_ID, PRESET_ID, RailSection,
+    COPY_ID, LINK_COPY_ID, LINK_DETAIL_ID, LINK_NAME_ID, LINK_STATUS_ID, PRESET_ID, RailSection,
     indexed_id,
 };
 
@@ -85,11 +85,7 @@ fn copying_puts_the_exact_url_on_the_clipboard(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.click(indexed_id(PRESET_ID, SPEED_CARD), cx);
         window.click(COPY_ID, cx);
-        assert_eq!(
-            window.find(COPIED_LINK_ID).value(),
-            Some(expected.as_str()),
-            "the link shows in its selectable field"
-        );
+        assert_eq!(window.find(COPY_ID).label(), Some("Copied"));
         assert_eq!(
             window.find(indexed_id(LINK_NAME_ID, 0)).label(),
             Some("ORM Speed")
@@ -98,6 +94,17 @@ fn copying_puts_the_exact_url_on_the_clipboard(cx: &mut TestAppContext) {
     .expect("the window is open");
 
     assert_eq!(clipboard(cx), Some(expected.clone()));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(COPY_ID).label(),
+            Some("Copy link for NIMBY Rails")
+        );
+    })
+    .expect("the window is open");
     let links = backend.orm_links();
     assert_eq!(links.len(), 1, "the copy is recorded in orm_links");
     assert_eq!(model::link_url(&links[0].query), expected);
@@ -114,7 +121,15 @@ fn a_preset_picked_after_copying_leaves_the_copied_link_alone(cx: &mut TestAppCo
         window.click(indexed_id(PRESET_ID, SPEED_CARD), cx);
         window.click(COPY_ID, cx);
         window.click(indexed_id(PRESET_ID, SIGNALS_CARD), cx);
-        assert_eq!(window.find(COPIED_LINK_ID).value(), Some(speed.as_str()));
+        assert_eq!(
+            window.find(indexed_id(PRESET_ID, SPEED_CARD)).checked(),
+            Some(false)
+        );
+        assert_eq!(
+            window.find(indexed_id(PRESET_ID, SIGNALS_CARD)).checked(),
+            Some(true)
+        );
+        window.click(indexed_id(LINK_COPY_ID, 0), cx);
     })
     .expect("the window is open");
 
@@ -184,9 +199,9 @@ fn the_list_shows_each_link_and_what_nimby_rails_did(cx: &mut TestAppContext) {
         assert_eq!(row(LINK_NAME_ID, 0).as_deref(), Some("ORM Speed"));
         assert_eq!(
             row(LINK_STATUS_ID, 0).as_deref(),
-            Some("Loaded tiles 3 min ago")
+            Some("In NIMBY Rails · 3 min ago")
         );
-        assert_eq!(row(LINK_DETAIL_ID, 0).as_deref(), Some("Speed · 140 %"));
+        assert_eq!(row(LINK_DETAIL_ID, 0).as_deref(), Some("Speed · 140%"));
         assert_eq!(row(LINK_NAME_ID, 1).as_deref(), Some("ORM Signals"));
         assert_eq!(row(LINK_STATUS_ID, 1).as_deref(), Some("Not seen yet"));
         assert_eq!(row(LINK_NAME_ID, 2).as_deref(), Some("Old link"));
@@ -212,7 +227,7 @@ fn a_copy_is_refused_while_the_overlay_cannot_draw(cx: &mut TestAppContext) {
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click(COPY_ID, cx);
-        assert!(window.try_find(COPIED_LINK_ID).is_none());
+        assert!(window.try_find(indexed_id(LINK_COPY_ID, 0)).is_none());
     })
     .expect("the window is open");
 

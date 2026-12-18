@@ -138,6 +138,9 @@ fn slow_drawing_and_an_unreachable_server_say_what_to_do(cx: &mut TestAppContext
         upstream_failing: true,
     });
     let window = open(cx, Rc::clone(&notices), FakeRailBackend::new());
+    assert!(notice_text(cx, window, "notice-summary").is_some());
+    assert!(notice_text(cx, window, SLOW_ID).is_none());
+    click(cx, window, "notice-toggle");
     assert!(notice_text(cx, window, SLOW_ID).is_some_and(|text| text.starts_with(SLOW_TITLE)));
     assert!(
         notice_text(cx, window, UPSTREAM_ID).is_some_and(|text| text.starts_with(UPSTREAM_TITLE))

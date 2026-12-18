@@ -22,18 +22,17 @@ pub const CATEGORY_ID: &str = "settings-category";
 pub const SEARCH_ID: &str = "settings-search";
 /// The search field's hint.
 pub const SEARCH_PLACEHOLDER: &str = "Search settings";
-const NOTHING_FOUND: &str = "No settings match.";
 
 /// The list of pages under `search` (the window's search field), with
 /// `selected` marked. Only the pages `query` finds are listed. `on_select`
-/// hears the page picked.
+/// hears the page picked. The second element replaces the page if no results match.
 pub fn navigation<S: IntoElement, F: Fn(SettingsCategory, &mut Window, &mut App) + 'static>(
     selected: SettingsCategory,
     search: S,
     query: &str,
     on_select: F,
     cx: &App,
-) -> impl IntoElement + use<S, F> {
+) -> (impl IntoElement + use<S, F>, Option<gpui_kit::AnyElement>) {
     let on_select = Rc::new(on_select);
     let found: Vec<(usize, SettingsCategory)> = SettingsCategory::ALL
         .into_iter()
@@ -41,11 +40,15 @@ pub fn navigation<S: IntoElement, F: Fn(SettingsCategory, &mut Window, &mut App)
         .filter(|(_, category)| category.matches(query))
         .collect();
     let nothing = found.is_empty().then(|| {
-        style::secondary(NOTHING_FOUND, cx)
-            .px(px(style::SPACE_MD))
-            .py(px(style::SPACE_SM))
+        use gpui_kit::component::empty::{Empty, EmptyHeader, EmptyTitle};
+        Empty::new()
+            .header(
+                EmptyHeader::new()
+                    .title(EmptyTitle::new().child(format!("No settings match “{query}”"))),
+            )
+            .into_any_element()
     });
-    v_flex()
+    let navigation = v_flex()
         .id("settings-navigation")
         .w(px(NAVIGATION_WIDTH))
         .h_full()
@@ -60,8 +63,8 @@ pub fn navigation<S: IntoElement, F: Fn(SettingsCategory, &mut Window, &mut App)
             let on_select = Rc::clone(&on_select);
             entry(index, category, category == selected, cx)
                 .on_click(move |_, window, cx| on_select(category, window, cx))
-        }))
-        .children(nothing)
+        }));
+    (navigation, nothing)
 }
 
 fn entry(index: usize, category: SettingsCategory, selected: bool, cx: &App) -> Button {

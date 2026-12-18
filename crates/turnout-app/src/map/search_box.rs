@@ -8,14 +8,14 @@ use gpui::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
     Window, div, px,
 };
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
 use turnout_core::web_mercator::{LngLat, LngLatBounds};
 
 use super::search::{CREDIT, Geocoder, Place, Query, SearchError, parse_query};
 use crate::ui::style;
 
-pub const PLACEHOLDER: &str = "Search a place or paste an openrailwaymap link";
+pub const PLACEHOLDER: &str = "Find a place or paste an OpenRailwayMap link";
 const SEARCHING: &str = "Searching…";
 const UNREACHABLE: &str = "Couldn't reach the place search. Check your internet connection.";
 const TRY_AGAIN: &str = "Try again";
@@ -200,13 +200,15 @@ impl Render for SearchBox {
         div()
             .id("map-search")
             .occlude()
-            .w(px(WIDTH))
+            .w_full()
+            .max_w(px(WIDTH))
             .flex()
             .flex_col()
             .gap(px(style::SPACE_XS))
             .text_size(px(style::TEXT_SECONDARY))
             .child(
                 Input::new(&self.input)
+                    .prefix(Icon::new(IconName::Search).text_color(style::muted_text(cx)))
                     .bg(style::raised(cx))
                     .border_color(style::hairline(cx))
                     .rounded(px(style::RADIUS_CONTROL))

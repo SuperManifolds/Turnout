@@ -1,66 +1,59 @@
 //! Editing the source and layer shown in the Map sources inspector.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{Sizable as _, WindowExt as _, v_flex};
+use gpui_kit::component::{WindowExt as _, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, Entity, Window, px};
 
 use super::super::add_dialog::pick_map_file;
 use super::super::backend::NewLayer;
 use super::{SourcesPanel, copy, id, layer_of, style};
-use crate::assets::Lucide;
 use crate::ui::style::ButtonRole;
 
 const LIST_HEIGHT: f32 = 320.;
 
-pub(super) fn rename_button(
-    panel: Entity<SourcesPanel>,
+pub(super) fn rename_dialog(
+    panel: &Entity<SourcesPanel>,
     source: u32,
     layer: Option<u32>,
-) -> Button {
-    let (element, title) = if layer.is_some() {
-        ("inspector-rename".into(), copy::RENAME_LAYER)
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title = if layer.is_some() {
+        copy::RENAME_LAYER
     } else {
-        (id("source-rename", source), copy::RENAME_SOURCE)
+        copy::RENAME_SOURCE
     };
-    Button::new(element)
-        .ghost()
-        .small()
-        .icon(Lucide::Pencil)
-        .tooltip(title)
-        .on_click(move |_, window, cx| {
-            let snapshot = &panel.read(cx).snapshot;
-            let name = match layer {
-                Some(lid) => layer_of(snapshot, source, lid).map(|l| l.name.clone()),
-                None => snapshot.source(source).map(|s| s.name.clone()),
-            };
-            let Some(name) = name else { return };
-            let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
-            let panel = panel.downgrade();
-            window.open_alert_dialog(cx, move |dialog, _, _| {
-                let panel = panel.clone();
-                let input = input.clone();
-                dialog
-                    .title(title)
-                    .show_cancel(true)
-                    .ok_text(copy::RENAME)
-                    .child(Input::new(&input).id("rename-input"))
-                    .on_ok(move |_, _, cx| {
-                        let name = input.read(cx).value().trim().to_owned();
-                        if name.is_empty() {
-                            return false;
-                        }
-                        let _ = panel.update(cx, |panel, cx| {
-                            panel.change(cx, |backend| match layer {
-                                Some(lid) => backend.rename_layer(source, lid, name),
-                                None => backend.rename_source(source, name),
-                            });
-                        });
-                        true
-                    })
-            });
-        })
+    let snapshot = &panel.read(cx).snapshot;
+    let name = match layer {
+        Some(lid) => layer_of(snapshot, source, lid).map(|l| l.name.clone()),
+        None => snapshot.source(source).map(|s| s.name.clone()),
+    };
+    let Some(name) = name else { return };
+    let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
+    let panel = panel.downgrade();
+    window.open_alert_dialog(cx, move |dialog, _, _| {
+        let panel = panel.clone();
+        let input = input.clone();
+        dialog
+            .title(title)
+            .show_cancel(true)
+            .ok_text(copy::RENAME)
+            .child(Input::new(&input).id("rename-input"))
+            .on_ok(move |_, _, cx| {
+                let name = input.read(cx).value().trim().to_owned();
+                if name.is_empty() {
+                    return false;
+                }
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.change(cx, |backend| match layer {
+                        Some(lid) => backend.rename_layer(source, lid, name),
+                        None => backend.rename_source(source, name),
+                    });
+                });
+                true
+            })
+    });
 }
 
 pub(super) fn move_dialog(

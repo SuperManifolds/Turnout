@@ -24,7 +24,7 @@ const WINDOW_WIDTH: f32 = 360.0;
 const WINDOW_HEIGHT: f32 = 2400.0;
 const SPEED_CARD: usize = 1;
 /// Step 3's numbered line naming Data format.
-const DATA_FORMAT_LINE: usize = 7;
+const DATA_FORMAT_LINE: usize = 4;
 
 thread_local! {
     static MAIN_WINDOW_SHOWN: Cell<usize> = const { Cell::new(0) };
@@ -152,6 +152,25 @@ fn at_step_three(
 }
 
 #[gpui_kit::test]
+fn choosing_dark_colours_moves_the_selection(cx: &mut TestAppContext) {
+    let rail = FakeRailBackend::new();
+    let window = open(cx, FakeGetStarted::first_run(), Rc::clone(&rail));
+    click(cx, window, START_ID);
+    let selected = |cx: &mut TestAppContext, index| {
+        read(cx, window, |window| {
+            window
+                .find(indexed_id(super::view::COLOURS_ID, index))
+                .checked()
+        })
+    };
+    assert_eq!(selected(cx, 0), Some(true));
+    click(cx, window, indexed_id(super::view::COLOURS_ID, 1));
+    assert_eq!(selected(cx, 0), Some(false));
+    assert_eq!(selected(cx, 1), Some(true));
+    assert_eq!(rail.orm_options()[rail::model::THEME_KEY], "dark");
+}
+
+#[gpui_kit::test]
 fn a_first_run_shows_each_step(cx: &mut TestAppContext) {
     let guide = FakeGetStarted::first_run();
     let rail = FakeRailBackend::new();
@@ -185,7 +204,7 @@ fn a_first_run_shows_each_step(cx: &mut TestAppContext) {
     let copied = rail.orm_links();
     assert_eq!(copied.len(), 1, "the copy goes through the rail overlay");
     let url = rail::model::link_url(&copied[0].query);
-    assert!(present(cx, window, COPIED_ID));
+    assert_eq!(label(cx, window, COPY_ID).as_deref(), Some(copy::COPIED));
     assert_eq!(
         read(cx, window, |window| window
             .find(LINK_ID)
@@ -234,27 +253,17 @@ fn step_three_names_every_control_in_the_game(cx: &mut TestAppContext) {
     let line = |cx: &mut TestAppContext, number| {
         label(cx, window, indexed_id(ADD_LINE_ID, number)).unwrap_or_default()
     };
-    let expected = [
-        (
-            1,
-            "Click Map options, the first of the buttons at the top right of the screen.",
-        ),
-        (2, "Open the Sources tab."),
-        (3, "Click New source, under the list of sources."),
-        (4, "Name: type ORM Speed."),
-        (5, "Origin: choose HTTP."),
-        (6, "URL: paste the link."),
-        (8, "Click Create."),
-    ];
-    for (number, text) in expected {
-        assert_eq!(line(cx, number), text);
-    }
-    let data_format = line(cx, DATA_FORMAT_LINE);
-    assert!(
-        data_format.starts_with("Data format: choose Generic raster."),
-        "{data_format}"
+    assert_eq!(line(cx, 1), "Open Map options > Sources.");
+    assert_eq!(line(cx, 2), "New source: name it ORM Speed.");
+    assert_eq!(
+        line(cx, 3),
+        "Origin: choose HTTP, then paste the link in URL."
     );
-    assert!(line(cx, 9).contains("box next to the new source is ticked"));
+    assert_eq!(
+        line(cx, DATA_FORMAT_LINE),
+        "Data format: choose Generic raster."
+    );
+    assert_eq!(line(cx, 5), "Click Create and tick the new source.");
 }
 
 #[gpui_kit::test]
@@ -397,8 +406,8 @@ fn the_banner_shows_once(cx: &mut TestAppContext) {
         "an old install isn't sent through the guide"
     );
     assert_eq!(
-        label(cx, window, format!("{BANNER_ID}-text")).as_deref(),
-        Some(copy::BANNER_TEXT)
+        label(cx, window, BANNER_ID),
+        Some(format!("{}. {}", copy::BANNER_TITLE, copy::BANNER_TEXT))
     );
 
     click(cx, window, BANNER_DISMISS_ID);
@@ -500,7 +509,7 @@ fn a_copy_is_refused_while_the_overlay_cannot_draw(cx: &mut TestAppContext) {
     );
     click(cx, window, COPY_ID);
     assert_eq!(rail.orm_links(), Vec::new());
-    assert!(!present(cx, window, COPIED_ID));
+    assert_ne!(label(cx, window, COPY_ID).as_deref(), Some(copy::COPIED));
 }
 
 #[gpui_kit::test]
@@ -523,7 +532,7 @@ fn changing_presets_updates_the_link_before_copying(cx: &mut TestAppContext) {
     click(cx, window, indexed_id(PRESET_ID, 2));
     click(cx, window, NEXT_ID);
     assert_eq!(label(cx, window, NAME_ID).as_deref(), Some("ORM Signals"));
-    assert!(!present(cx, window, COPIED_ID));
+    assert_ne!(label(cx, window, COPY_ID).as_deref(), Some(copy::COPIED));
     let displayed = read(cx, window, |w| w.find(LINK_ID).value().map(str::to_owned));
     click(cx, window, COPY_ID);
     assert_eq!(displayed, cx.read_from_clipboard().and_then(|i| i.text()));

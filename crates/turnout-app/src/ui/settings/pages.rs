@@ -1,16 +1,17 @@
 //! How each settings page draws. State and saving live in `view.rs`.
 
+use gpui_kit::base::{Radio, RadioGroup};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::radio::{Radio, RadioGroup};
+use gpui_kit::component::select::Select;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable, IconName, v_flex};
+use gpui_kit::component::{Disableable, IconName, Sizable, v_flex};
 use gpui_kit::{
     AnyElement, App, Context, ElementId, InteractiveElement, IntoElement, ParentElement, Render,
     Styled, Window, div, px,
 };
 
 use super::layout;
-use super::model::{MapTheme, ServerCheck, automatic_gpu_label, missing_gpu};
+use super::model::{ServerCheck, automatic_gpu_label, missing_gpu};
 use super::view::{AppleRefresh, SaveState, SettingsPages};
 use super::{RestartTurnout, SettingsCategory};
 use crate::ui::alert::Alert;
@@ -27,17 +28,17 @@ const KEEP_RUNNING_TITLE: &str = if cfg!(target_os = "macos") {
     "Keep running in the system tray"
 };
 const KEEP_RUNNING_DESCRIPTION: &str = "Keep serving maps to NIMBY Rails when you close the main window. Turn this off to quit on close.";
+const THEME_WIDTH: f32 = 170.0;
+const THEME_STACK_WIDTH: f32 = 680.0;
 const THEME_TITLE: &str = "Map theme";
 const THEME_DESCRIPTION: &str = "The look of Turnout's own map. The rail overlay's colours in the game are set under Rail overlay > Customize.";
 
 const SERVER_TITLE: &str = "Server address";
 const SERVER_DESCRIPTION: &str = "Where Turnout gets OpenRailwayMap's railway data. Leave it empty to use orm.sorlie.io. Change it only if you run your own OpenRailwayMap server.";
-const SERVER_CHECKING: &str = "Checking the server...";
+const SERVER_CHECKING: &str = "Checking the server…";
 const SERVER_WORKS: &str = "This server works.";
 
-const GPU_TITLE: &str = "Graphics card";
-const GPU_DESCRIPTION: &str = "The graphics card Turnout draws the rail overlay with. Pick another one if the overlay is slow or won't draw.";
-const GPU_LOADING: &str = "Looking for graphics cards...";
+const GPU_LOADING: &str = "Looking for graphics cards…";
 const GPU_RESTART: &str = "Restart Turnout to use the new graphics card.";
 const RESTART_NOW: &str = "Restart now";
 
@@ -46,7 +47,7 @@ const APPLE_AUTO_DESCRIPTION: &str = "Apple Maps and Apple satellite photos need
 const APPLE_REFRESH_TITLE: &str = "Fetch a new key now";
 const APPLE_REFRESH_DESCRIPTION: &str = "Try this if Apple maps stop loading.";
 const APPLE_REFRESH_LABEL: &str = "Fetch now";
-const APPLE_REFRESHING: &str = "Fetching a new key...";
+const APPLE_REFRESHING: &str = "Fetching a new key…";
 const APPLE_REFRESHED: &str = "Turnout has a new key.";
 const APPLE_KEY_TITLE: &str = "Access key";
 const APPLE_KEY_DESCRIPTION: &str = "The accessKey value from Apple's map website.";
@@ -81,7 +82,7 @@ pub const PRIVACY_ID: &str = "settings-group-privacy";
 const INPUT_WIDTH: f32 = 420.0;
 
 impl Render for SettingsPages {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let category = self.category;
         let status = self.render_save_state(cx);
         let page = layout::page(category.title(), category.description(), status, cx);
@@ -90,7 +91,10 @@ impl Render for SettingsPages {
                 layout::group(
                     APPEARANCE_ID,
                     APPEARANCE_GROUP,
-                    vec![self.render_general(cx), self.render_keep_running(cx)],
+                    vec![
+                        self.render_general(window, cx),
+                        self.render_keep_running(cx),
+                    ],
                     cx,
                 ),
                 layout::group(UPDATES_ID, UPDATES_GROUP, self.render_updates(cx), cx),
@@ -101,7 +105,7 @@ impl Render for SettingsPages {
                 self.launch
                     .iter()
                     .cloned()
-                    .map(IntoElement::into_any_element)
+                    .map(|card| div().py(px(style::SPACE_LG)).child(card).into_any_element())
                     .collect(),
                 cx,
             )],
@@ -150,24 +154,18 @@ impl SettingsPages {
         }
     }
 
-    fn render_general(&self, cx: &mut Context<Self>) -> AnyElement {
-        let selected = MapTheme::ALL
-            .iter()
-            .position(|theme| *theme == self.settings.map_theme);
-        let themes = RadioGroup::horizontal("map-theme")
-            .selected_index(selected)
-            .children(
-                MapTheme::ALL
-                    .iter()
-                    .enumerate()
-                    .map(|(index, theme)| Radio::new(("map-theme", index)).label(theme.label())),
-            )
-            .on_click(cx.listener(|this, index: &usize, _, cx| {
-                if let Some(theme) = MapTheme::ALL.get(*index) {
-                    this.set_theme(*theme, cx);
-                }
-            }));
-        layout::stacked_row(THEME_TITLE, THEME_DESCRIPTION, themes, cx).into_any_element()
+    fn render_general(&self, window: &Window, cx: &App) -> AnyElement {
+        let themes = div().w(px(THEME_WIDTH)).child(
+            Select::new(&self.theme)
+                .id("map-theme")
+                .accessibility_label(THEME_TITLE)
+                .small(),
+        );
+        if window.viewport_size().width < px(THEME_STACK_WIDTH) {
+            layout::stacked_row(THEME_TITLE, THEME_DESCRIPTION, themes, cx).into_any_element()
+        } else {
+            layout::row(THEME_TITLE, THEME_DESCRIPTION, themes, cx).into_any_element()
+        }
     }
 
     fn render_keep_running(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -195,7 +193,8 @@ impl SettingsPages {
             .gap_2()
             .child(
                 div()
-                    .w(px(INPUT_WIDTH))
+                    .w_full()
+                    .max_w(px(INPUT_WIDTH))
                     .child(Input::new(&self.orm_base).id("orm-base-url")),
             )
             .children(check);
@@ -205,7 +204,10 @@ impl SettingsPages {
     fn render_gpu(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(adapters) = &self.gpus else {
             let loading = layout::status("gpu-loading", GPU_LOADING, cx);
-            return layout::stacked_row(GPU_TITLE, GPU_DESCRIPTION, loading, cx).into_any_element();
+            return div()
+                .py(px(style::SPACE_LG))
+                .child(loading)
+                .into_any_element();
         };
         let saved = self.settings.gpu_adapter.clone();
         let missing = missing_gpu(saved.as_deref(), adapters);
@@ -221,19 +223,28 @@ impl SettingsPages {
         if let Some(label) = missing {
             choices.push(("gpu-missing".into(), label, saved.clone()));
         }
-        let selected = choices.iter().position(|(_, _, name)| *name == saved);
-        let values: Vec<Option<String>> = choices.iter().map(|(_, _, name)| name.clone()).collect();
-        let group = RadioGroup::vertical("gpu-adapter")
-            .selected_index(selected)
-            .children(
-                choices
-                    .into_iter()
-                    .map(|(id, label, _)| Radio::new(id).label(label)),
-            )
-            .on_click(cx.listener(move |this, index: &usize, _, cx| {
-                if let Some(choice) = values.get(*index) {
-                    this.set_gpu(choice.clone(), cx);
-                }
+        let group = RadioGroup::new("gpu-adapter")
+            .flex()
+            .flex_col()
+            .gap(px(style::SPACE_SM))
+            .children(choices.into_iter().map(|(id, label, value)| {
+                let checked = value == saved;
+                let pages = cx.entity();
+                Radio::new(id)
+                    .accessibility_label(label.clone())
+                    .checked(checked)
+                    .flex()
+                    .items_center()
+                    .gap(px(style::SPACE_MD))
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .rounded(px(style::RADIUS_CONTROL))
+                    .focus(|s| s.border_color(style::selected_border(cx)))
+                    .child(style::radio_dot(checked, cx))
+                    .child(div().flex_1().min_w_0().child(label))
+                    .on_change(move |_, _, _, cx| {
+                        pages.update(cx, |pages, cx| pages.set_gpu(value.clone(), cx));
+                    })
             }));
         let restart = self.gpu_needs_restart().then(|| {
             Alert::info("gpu-restart", GPU_RESTART).action(
@@ -245,7 +256,7 @@ impl SettingsPages {
             )
         });
         let body = v_flex().gap_3().child(group).children(restart);
-        layout::stacked_row(GPU_TITLE, GPU_DESCRIPTION, body, cx).into_any_element()
+        body.py(px(style::SPACE_LG)).into_any_element()
     }
 
     fn render_apple(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -339,7 +350,7 @@ fn text_row(title: &'static str, description: &'static str, input: Input, cx: &A
     layout::stacked_row(
         title,
         description,
-        div().w(px(INPUT_WIDTH)).child(input),
+        div().w_full().max_w(px(INPUT_WIDTH)).child(input),
         cx,
     )
     .into_any_element()

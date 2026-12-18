@@ -33,11 +33,11 @@ use turnout_app::ui::notices::{self, FixedServer, OrmWarnings, PortProblem};
 use turnout_app::ui::rail::seam::fake::FakeRailBackend;
 use turnout_app::ui::rail::{self, OrmActivity, OrmLink};
 use turnout_app::ui::sources;
+use turnout_app::ui::style;
 use turnout_app::ui::workspace::{self, Page};
 
 const WINDOW_WIDTH: f32 = 1200.0;
 const WINDOW_HEIGHT: f32 = 800.0;
-const TITLE_GAP: f32 = 8.0;
 const BAR_PADDING: f32 = 12.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
 const APP_NAME: &str = "Turnout";
@@ -86,30 +86,27 @@ impl Layout {
 }
 
 impl Render for Layout {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let title = TitleBar::new()
-            .child(
-                h_flex()
-                    .gap(px(TITLE_GAP))
-                    .items_center()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(APP_NAME))
-                    .child(workspace::page_controls()),
-            )
-            .child(
-                h_flex()
-                    .px(px(BAR_PADDING))
-                    .gap_1()
-                    .items_center()
-                    .child(rail::NimbyChip)
-                    .child(turnout_app::ui::help::HelpMenu)
-                    .child(
-                        Button::new("settings")
-                            .icon(IconName::Settings)
-                            .small()
-                            .ghost(),
-                    ),
-            );
+        let title = TitleBar::new().child(workspace::page_controls(
+            div()
+                .text_size(px(style::TEXT_BODY))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(APP_NAME),
+            h_flex()
+                .min_w_0()
+                .px(px(BAR_PADDING))
+                .gap_1()
+                .items_center()
+                .child(rail::NimbyChip)
+                .child(turnout_app::ui::help::HelpMenu)
+                .child(
+                    Button::new("settings")
+                        .icon(IconName::Settings)
+                        .small()
+                        .ghost(),
+                ),
+        ));
         let map = div()
             .id("map-area")
             .size_full()
@@ -125,7 +122,12 @@ impl Render for Layout {
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
             .child(title)
-            .child(div().flex_1().min_h_0().child(workspace::body(map, cx)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(workspace::body(map, window, cx)),
+            )
             .child(
                 h_flex()
                     .h(px(STATUS_BAR_HEIGHT))

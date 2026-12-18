@@ -9,9 +9,10 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{IndexPath, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Div, Entity, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
     ParentElement, Render, RenderOnce, SharedString, Styled, Subscription, TestSupportExt, Window,
     div, px,
 };
@@ -32,7 +33,7 @@ const CARD_GAP: f32 = style::SPACE_LG;
 const ROW_GAP: f32 = style::SPACE_SM;
 const CONTROL_GAP: f32 = style::SPACE_LG;
 const LEVEL_INDENT: f32 = style::SPACE_2XL;
-const SELECT_WIDTH: f32 = 170.0;
+const SELECT_WIDTH: f32 = 150.0;
 /// Room for the slider's thumb at either end of its track.
 const SLIDER_INSET: f32 = style::SPACE_MD;
 /// Choices whose labels add up to more letters than this don't fit a
@@ -371,7 +372,7 @@ impl Customize {
                 beside(
                     row.label,
                     row.help,
-                    segmented(&self.state, target, &id, labels, selected),
+                    segmented(&self.state, target, &id, labels, selected, cx),
                     cx,
                 )
             }
@@ -388,7 +389,7 @@ impl Customize {
                 beside(row.label, row.help, switch, cx)
             }
             Pick::Many(choices) => {
-                let chips = chips(&self.state, row.key, &id, choices, options);
+                let chips = chips(&self.state, row.key, &id, choices, options, cx);
                 stacked(row.label, row.help, chips, cx)
             }
         }
@@ -402,7 +403,14 @@ impl Customize {
         let options = self.state.read(cx).options();
         let target = SelectTarget::Multi(row);
         let labels = row.choices.iter().map(|(label, _)| *label);
-        let control = segmented(&self.state, target, &id, labels, target.selected(options));
+        let control = segmented(
+            &self.state,
+            target,
+            &id,
+            labels,
+            target.selected(options),
+            cx,
+        );
         beside(row.label, row.help, control, cx)
     }
 
@@ -450,6 +458,7 @@ impl Customize {
         let checkbox = Checkbox::new(SharedString::from(format!(
             "{OPTION_ID}-{LEVELS_KEY}-{band}"
         )))
+        .small()
         .label(label)
         .checked(selection == BandSelection::All)
         .indeterminate(selection == BandSelection::Partial)
@@ -482,6 +491,7 @@ impl Customize {
                     Checkbox::new(SharedString::from(format!(
                         "{OPTION_ID}-{LEVELS_KEY}-{level}"
                     )))
+                    .small()
                     .label(format!("{label} {distance}"))
                     .checked(selected.contains(level))
                     .on_click(move |_, _, cx| {
@@ -525,7 +535,7 @@ impl Customize {
                         .px(px(SLIDER_INSET))
                         .child(Slider::new(&self.scale).accessibility_label(SIZE_LABEL)),
                 )
-                .child(div().text_sm().child(format!("{shown} %"))),
+                .child(div().text_sm().child(format!("{shown}%"))),
         )
     }
 
@@ -582,6 +592,20 @@ fn card(title: &str, rows: Vec<AnyElement>, cx: &App) -> Div {
         .child(style::card(cx).gap(px(CARD_GAP)).children(rows))
 }
 
+/// The same colour choice in Customize and the guide.
+pub(crate) fn colours(state: &Entity<RailState>, id: &str, cx: &App) -> impl IntoElement + use<> {
+    let target = SelectTarget::Multi(&COLOURS_ROW);
+    let labels = COLOURS_ROW.choices.iter().map(|(label, _)| *label);
+    segmented(
+        state,
+        target,
+        id,
+        labels,
+        target.selected(state.read(cx).options()),
+        cx,
+    )
+}
+
 /// A segmented control for an exclusive choice.
 fn segmented<'a>(
     state: &Entity<RailState>,
@@ -589,17 +613,18 @@ fn segmented<'a>(
     id: &str,
     labels: impl Iterator<Item = &'a str>,
     selected: Option<usize>,
-) -> impl IntoElement {
+    cx: &App,
+) -> ToggleGroup {
     let state = state.clone();
     ToggleGroup::new(SharedString::from(id.to_owned()))
         .segmented()
         .single()
         .outline()
-        .xsmall()
+        .small()
+        .rounded(px(style::RADIUS_CONTROL))
+        .bg(cx.theme().muted)
         .children(labels.enumerate().map(|(index, label)| {
-            Toggle::new(SharedString::from(format!("{id}-{index}")))
-                .label(label.to_owned())
-                .checked(selected == Some(index))
+            toggle(format!("{id}-{index}"), label, selected == Some(index), cx)
         }))
         .on_click(move |checks, _, cx| {
             // A click on the checked segment clears the group; the option keeps
@@ -613,6 +638,23 @@ fn segmented<'a>(
         })
 }
 
+fn toggle(id: String, label: &str, checked: bool, cx: &App) -> Toggle {
+    Toggle::new(SharedString::from(id))
+        .label(label.to_owned())
+        .outline()
+        .small()
+        .h(px(style::CONTROL_HEIGHT))
+        .text_size(px(style::TEXT_BODY))
+        .checked(checked)
+        .when(checked, |toggle| {
+            toggle
+                .bg(style::selected_fill(cx))
+                .border_color(style::selected_border(cx))
+                .text_color(cx.theme().primary)
+                .font_weight(FontWeight::MEDIUM)
+        })
+}
+
 /// Toggle chips for a set of values.
 fn chips(
     state: &Entity<RailState>,
@@ -620,6 +662,7 @@ fn chips(
     id: &str,
     choices: &'static [Choice],
     options: &Map<String, Value>,
+    cx: &App,
 ) -> impl IntoElement {
     let selected = model::list_values(options, key);
     h_flex()
@@ -627,17 +670,14 @@ fn chips(
         .gap(px(ROW_GAP))
         .children(choices.iter().map(|(value, label)| {
             let state = state.clone();
-            Toggle::new(SharedString::from(format!("{id}-{value}")))
-                .label(*label)
-                .outline()
-                .xsmall()
-                .checked(selected.contains(value))
-                .on_click(move |_, _, cx| {
+            toggle(format!("{id}-{value}"), label, selected.contains(value), cx).on_click(
+                move |_, _, cx| {
                     state.update(cx, |state, cx| {
                         let next = model::toggled(state.options(), key, value);
                         state.set(key, next, cx);
                     });
-                })
+                },
+            )
         }))
 }
 

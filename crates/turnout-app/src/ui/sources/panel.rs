@@ -1,15 +1,17 @@
-//! The "Your map sources" sidebar section: one card per NIMBY Rails map source,
+//! The "Map sources" sidebar section: one card per NIMBY Rails map source,
 //! with its link, NIMBY Rails status, visibility, order and layers.
 
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui_kit::component::button::{Button, ButtonVariant};
-use gpui_kit::component::empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle};
+use crate::assets::Lucide;
+use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex};
+use gpui_kit::component::{Disableable as _, Icon, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, Hsla, Role, SharedString,
@@ -35,6 +37,8 @@ pub use inspector::{
     INSPECTOR_ZOOM_ID, Inspector,
 };
 
+/// Page padding is outside the panel content measured here.
+const COMPACT_CONTENT_WIDTH: f32 = 360.0 - 2.0 * style::SPACE_XL;
 const SECTION_GAP: f32 = style::SPACE_LG;
 const ROW_GAP: f32 = style::SPACE_SM;
 const DOT_BORDER: f32 = 1.5;
@@ -63,6 +67,7 @@ pub enum SourcesEvent {
 /// The map sources section. It renders the backend's snapshot and sends each
 /// change through the [`SourcesBackend`] seam.
 pub struct SourcesPanel {
+    compact: bool,
     backend: Rc<dyn SourcesBackend>,
     pub(super) snapshot: SourcesSnapshot,
     /// The layer whose details are open, as `(source, layer)`.
@@ -97,6 +102,7 @@ impl SourcesPanel {
             selected: None,
             opacity,
             dragged_opacity: None,
+            compact: false,
             copied: None,
             open_details: HashSet::new(),
             error: None,
@@ -178,15 +184,20 @@ impl SourcesPanel {
         let panel = cx.entity().downgrade();
         let held = info.held_layers.len();
         let title = SharedString::from(format!("Delete “{}”?", info.name));
-        window.open_alert_dialog(cx, move |alert, _, _| {
+        window.open_alert_dialog(cx, move |alert, _, cx| {
             let panel = panel.clone();
             alert
                 .title(title.clone())
                 .description(copy::DELETE_BODY)
                 .when(held != 0, |alert| {
                     alert.child(
-                        Alert::warning("delete-held-warning", copy::DELETE_HELD)
-                            .body(model::held_message(HeldKind::Layer, held)),
+                        h_flex()
+                            .id("delete-held-warning")
+                            .test_support()
+                            .items_start()
+                            .gap(px(style::SPACE_SM))
+                            .child(style::tone_icon(Tone::Warning, style::ICON_SMALL, cx))
+                            .child(style::secondary(copy::DELETE_HELD, cx).flex_1().min_w_0()),
                     )
                 })
                 .show_cancel(true)
@@ -308,7 +319,22 @@ impl Render for SourcesPanel {
         let now = Instant::now();
         let sources: Vec<SourceInfo> = self.snapshot.sources.clone();
         let held = self.snapshot.held_sources.clone();
+        let panel = cx.weak_entity();
+        let compact = self.compact;
         div()
+            .on_children_prepainted(move |bounds, _, cx| {
+                let Some(header) = bounds.first() else { return };
+                let narrow = header.size.width < px(COMPACT_CONTENT_WIDTH);
+                if narrow != compact {
+                    let panel = panel.clone();
+                    cx.defer(move |cx| {
+                        let _ = panel.update(cx, |panel, cx| {
+                            panel.compact = narrow;
+                            cx.notify();
+                        });
+                    });
+                }
+            })
             .id("sources")
             .flex()
             .flex_col()
@@ -319,7 +345,7 @@ impl Render for SourcesPanel {
                 cx,
             ))
             .when_some(self.snapshot.save_error.clone(), |el, error| {
-                el.child(Alert::error("sources-not-saved", error))
+                el.child(Alert::error("sources-not-saved", copy::NOT_SAVED_TITLE).note(error))
             })
             .when_some(self.error.clone(), |el, error| {
                 el.child(Alert::error("sources-error", error))
@@ -345,20 +371,22 @@ impl Render for SourcesPanel {
 
 impl SourcesPanel {
     fn render_empty(cx: &Context<Self>) -> impl IntoElement {
-        Empty::new()
-            .header(
-                EmptyHeader::new()
-                    .title(EmptyTitle::new().child(copy::EMPTY_TITLE))
-                    .description(EmptyDescription::new().child(copy::EMPTY_DESCRIPTION)),
+        v_flex()
+            .items_start()
+            .gap(px(style::SPACE_MD))
+            .child(
+                Icon::new(Lucide::Layers)
+                    .size(px(style::ICON_EMPTY))
+                    .text_color(style::muted_text(cx)),
             )
-            .content(
-                EmptyContent::new().child(
-                    style::button("add-first-map", ButtonRole::Primary, copy::ADD_MAP, cx)
-                        .icon(IconName::Plus)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.new_source(true, window, cx);
-                        })),
-                ),
+            .child(style::label(copy::EMPTY_TITLE))
+            .child(style::secondary(copy::EMPTY_DESCRIPTION, cx))
+            .child(
+                style::button("add-first-map", ButtonRole::Primary, copy::NEW_SOURCE, cx)
+                    .icon(IconName::Plus)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.new_source(true, window, cx);
+                    })),
             )
     }
 
@@ -370,7 +398,8 @@ impl SourcesPanel {
     ) -> impl IntoElement {
         let sid = source.id;
         let status = model::nimby_status(source.nimby, now);
-        let any_visible = source.layers.iter().any(|l| l.visible);
+        let empty = source.layers.is_empty();
+        let any_visible = empty || source.layers.iter().any(|l| l.visible);
         style::card(cx)
             .id(id("source", sid))
             .test_support()
@@ -381,11 +410,11 @@ impl SourcesPanel {
                     .gap(px(style::SPACE_XS))
                     .child(
                         style::label(source.name.clone())
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .flex_1()
                             .min_w_0()
                             .truncate(),
                     )
-                    .child(edit::rename_button(cx.entity(), sid, None))
                     .child(
                         style::icon_button(
                             id("source-visible", sid),
@@ -394,30 +423,22 @@ impl SourcesPanel {
                             } else {
                                 IconName::EyeOff
                             },
-                            if any_visible {
+                            if empty {
+                                copy::EMPTY_SOURCE_TITLE
+                            } else if any_visible {
                                 copy::HIDE_ALL
                             } else {
                                 copy::SHOW_ALL
                             },
                         )
+                        .disabled(empty)
                         .on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
                                 this.change(cx, |b| b.set_source_visible(sid, !any_visible));
                             },
                         )),
                     )
-                    .child(Self::move_button(
-                        id("source-up", sid),
-                        Direction::Up,
-                        cx,
-                        move |b| b.move_source(sid, Direction::Up),
-                    ))
-                    .child(Self::move_button(
-                        id("source-down", sid),
-                        Direction::Down,
-                        cx,
-                        move |b| b.move_source(sid, Direction::Down),
-                    )),
+                    .child(self.source_menu(sid, cx)),
             )
             .child(self.render_status(source, &status, cx))
             .when(!source.held_layers.is_empty(), |el| {
@@ -429,43 +450,49 @@ impl SourcesPanel {
             )
             .children(source.layers.iter().map(|l| self.render_layer(sid, l, cx)))
             .child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        style::button(id("add-map", sid), ButtonRole::Ghost, copy::ADD_MAP, cx)
-                            .icon(IconName::Plus)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.open_add_dialog(sid, window, cx);
-                            })),
-                    )
-                    .child(
-                        style::button(
-                            id("delete-source", sid),
-                            ButtonRole::Destructive,
-                            copy::DELETE_SOURCE,
-                            cx,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, window, cx| {
-                                this.confirm_delete(sid, window, cx);
-                            },
-                        )),
-                    ),
+                h_flex().justify_between().child(
+                    style::button(id("add-map", sid), ButtonRole::Ghost, copy::ADD_MAP, cx)
+                        .icon(IconName::Plus)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.open_add_dialog(sid, window, cx);
+                        })),
+                ),
             )
     }
 
-    fn move_button(
-        element_id: SharedString,
-        direction: Direction,
-        cx: &Context<Self>,
-        change: impl Fn(&dyn SourcesBackend) -> Reply<SourcesSnapshot> + 'static,
-    ) -> Button {
-        let (icon, tooltip) = match direction {
-            Direction::Up => (IconName::ArrowUp, copy::MOVE_UP),
-            Direction::Down => (IconName::ArrowDown, copy::MOVE_DOWN),
-        };
-        style::icon_button(element_id, icon, tooltip)
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.change(cx, &change)))
+    fn source_menu(&self, sid: u32, cx: &Context<Self>) -> impl IntoElement {
+        let sources = &self.snapshot.sources;
+        let first = sources.first().is_some_and(|s| s.id == sid);
+        let last = sources.last().is_some_and(|s| s.id == sid);
+        let panel = cx.entity();
+        style::icon_button(id("source-more", sid), IconName::Ellipsis, "More")
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
+                let rename = panel.clone();
+                let delete = panel.clone();
+                let move_item = |label: &'static str, direction, disabled| {
+                    let panel = panel.clone();
+                    PopupMenuItem::new(label)
+                        .disabled(disabled)
+                        .on_click(move |_, _, cx| {
+                            panel.update(cx, |panel, cx| {
+                                panel.change(cx, |b| b.move_source(sid, direction));
+                            });
+                        })
+                };
+                menu.item(
+                    PopupMenuItem::new(copy::RENAME).on_click(move |_, window, cx| {
+                        edit::rename_dialog(&rename, sid, None, window, cx);
+                    }),
+                )
+                .item(move_item(copy::MOVE_UP, Direction::Up, first))
+                .item(move_item(copy::MOVE_DOWN, Direction::Down, last))
+                .separator()
+                .item(
+                    PopupMenuItem::new(copy::DELETE_SOURCE).on_click(move |_, window, cx| {
+                        delete.update(cx, |panel, cx| panel.confirm_delete(sid, window, cx));
+                    }),
+                )
+            })
     }
 
     /// What NIMBY Rails did with the source's link, and the button that
@@ -479,47 +506,53 @@ impl SourcesPanel {
     ) -> impl IntoElement {
         let sid = source.id;
         let copied = self.copied == Some(sid);
-        h_flex()
-            .id(id("source-status", sid))
+        let icon = if copied {
+            IconName::Check
+        } else {
+            IconName::Copy
+        };
+        let label = if copied {
+            copy::COPIED
+        } else {
+            copy::COPY_LINK
+        };
+        let copy = if self.compact {
+            style::icon_button(id("copy-link", sid), icon, label)
+        } else {
+            style::button(id("copy-link", sid), ButtonRole::Secondary, label, cx).icon(icon)
+        }
+        .tooltip(format!("{label}: {}", source.tilejson_url))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.copy_link(sid, cx)));
+        let words = h_flex()
+            .min_w_0()
             .gap(px(style::SPACE_MD))
             .child(status_dot(status.dot, cx))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .when(!self.compact, Styled::truncate)
                     .text_size(px(style::TEXT_SECONDARY))
                     .child(labelled(
                         id("source-status-text", sid),
                         status.text.clone(),
-                        cx.theme().muted_foreground,
+                        style::muted_text(cx),
                     )),
-            )
-            .child(
-                style::button(
-                    id("copy-link", sid),
-                    ButtonRole::Secondary,
-                    if copied {
-                        copy::COPIED
-                    } else {
-                        copy::COPY_LINK
-                    },
-                    cx,
-                )
-                .icon(if copied {
-                    IconName::Check
-                } else {
-                    IconName::Copy
-                })
-                .tooltip(SharedString::from(format!(
-                    "{} {}",
-                    copy::LINK_PREFIX,
-                    source.tilejson_url
-                )))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.copy_link(sid, cx);
-                })),
-            )
+            );
+        if self.compact {
+            v_flex()
+                .id(id("source-status", sid))
+                .child(words)
+                .child(h_flex().justify_end().child(copy))
+                .into_any_element()
+        } else {
+            h_flex()
+                .id(id("source-status", sid))
+                .gap(px(style::SPACE_MD))
+                .child(words.flex_1())
+                .child(copy)
+                .into_any_element()
+        }
     }
 
     fn render_layer(&self, sid: u32, layer: &LayerInfo, cx: &Context<Self>) -> impl IntoElement {
@@ -553,6 +586,14 @@ impl SourcesPanel {
             .child(
                 div()
                     .id(layer_id("layer-name", sid, lid))
+                    .role(Role::Button)
+                    .aria_label(layer.name.clone())
+                    .focusable()
+                    .tab_index(0)
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .rounded(px(style::RADIUS_CONTROL))
+                    .focus(|s| s.border_color(style::selected_border(cx)))
                     .test_support()
                     .flex_1()
                     .min_w_0()
@@ -566,7 +607,6 @@ impl SourcesPanel {
                         this.select_layer(sid, lid, window, cx);
                     })),
             )
-            .children(tone.map(|tone| style::tone_icon(tone, style::ICON_SMALL, cx)))
             .child(
                 div().w(px(TAG_WIDTH)).flex().justify_end().child(
                     Tag::secondary()
@@ -581,7 +621,13 @@ impl SourcesPanel {
             .gap(px(style::SPACE_XS))
             .child(row)
             .when_some(layer.problem.as_ref().zip(tone), |el, (problem, tone)| {
-                let note = model::problem_note(problem, layer.kind);
+                let mut note = model::problem_note(problem, layer.kind);
+                if let LayerProblem::FileMissing(path) = problem
+                    && let Some(file) = path.file_name()
+                {
+                    note.text.push_str(": ");
+                    note.text.push_str(&file.to_string_lossy());
+                }
                 el.child(
                     alert::inline(
                         layer_id("layer-problem-text", sid, lid),
@@ -625,11 +671,13 @@ impl SourcesPanel {
         notes
             .into_iter()
             .fold(
-                Alert::warning(
-                    SharedString::from(format!("{element}-message")),
-                    message.clone(),
-                )
-                .accessible_label(message),
+                Alert::warning(SharedString::from(format!("{element}-message")), message).body(
+                    if held.len() == 1 {
+                        copy::HELD_ONE
+                    } else {
+                        copy::HELD_MANY
+                    },
+                ),
                 Alert::note,
             )
             .action(
