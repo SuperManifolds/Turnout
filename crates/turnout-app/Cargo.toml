@@ -14,6 +14,30 @@ workspace = true
 name = "turnout-tauri"
 path = "src/main.rs"
 
+[features]
+# Headless GPUI windows and the `#[gpui_kit::test]` harness for the app's tests.
+test-support = ["gpui/test-support", "gpui-kit/test-support"]
+# gpui-kit's in-process driver (input, screenshots). It runs only in debug
+# builds with `GPUI_KIT_DRIVER` set; release builds never enable this feature.
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+gpui = "=0.3.0"
+# `gpui-pre` selects the crates.io `gpui =0.3.0` platform crates.
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+tracing = "0.1"
+turnout-updater = { path = "../turnout-updater" }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = { version = "0.25", default-features = false }
+
+# The ksni backend runs its own thread: GPUI runs no GTK loop on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
 # Linux packages built by `.github/scripts/package_linux.sh` (cargo-deb and
 # cargo-generate-rpm with `--no-build`). Names and paths match the v0.8.0
 # packages so `dpkg -i` and `rpm -U` upgrade them in place. Depends come from the
