@@ -28,12 +28,16 @@ pub const DEFAULT_ORM_BASE: &str = "https://orm.sorlie.io";
 /// Host baked into the tile, sprite and glyph URLs of the bundled `orm.json` by
 /// `scripts/build_orm_style.py`. The runtime replaces it with the configured base.
 pub const STYLE_SOURCE_BASE: &str = "https://openrailwaymap.app";
-const TILE_CACHE_CAPACITY: usize = 4096;
-/// Render worker threads, sized from the CPU at startup (half the logical cores,
-/// clamped). The floor is the historical default so typical 8-core machines never
-/// regress; the ceiling bounds per-worker GPU renderer memory on many-core hosts.
-const WORKER_COUNT_MIN: usize = 6;
-const WORKER_COUNT_MAX: usize = 12;
+/// Encoded PNG bytes the tile cache keeps, across every stripe. Preview `@2x`
+/// tiles are about four times the bytes of NIMBY Rails tiles, so the bound is on
+/// bytes, not entries.
+const PNG_CACHE_BYTES: usize = 48 * 1024 * 1024;
+/// Render worker threads, each with its own mbgl renderer. One renderer peaks at
+/// about 300-330 MiB footprint while rendering and keeps 90-135 MiB after (macOS,
+/// `scripts/measure_memory.py renderer`); a second adds about 120 MiB peak and
+/// 110-155 MiB held for 10-30% more tiles per second, which the app's 500 MB
+/// memory ceiling has no room for.
+const WORKER_COUNT: usize = 1;
 /// PNG encoder threads, sized from the CPU at startup. Encoding a tile is cheap
 /// (~1-2ms) next to a render, so a small pool keeps encode off the render path's
 /// critical path without oversubscribing.
@@ -46,10 +50,16 @@ const HTTP_WORKER_THREADS: usize = 4;
 /// dropped: with LIFO dispatch the front is the stalest, i.e. tiles panned away
 /// from, so this keeps the queue focused on the current viewport.
 const MAIN_QUEUE_CAP: usize = 64;
+/// Rendered tiles waiting for a PNG encoder. Each holds its raw pixels (1 MiB at
+/// 512 px, 4 MiB for an `@2x` tile); a full queue makes the render worker wait for
+/// an encoder instead of piling up images.
+const ENCODE_QUEUE_CAP: usize = 4;
 /// Max pending speculative neighbour renders. Drained only when the main queue is
 /// empty (a pan pause), so they never delay a real request.
 const PREFETCH_QUEUE_CAP: usize = 128;
 /// mbgl ambient cache size for fetched MVT tiles (online revisits avoid re-fetch).
+/// The cache is a SQLite file on disk: its size limit only decides when mbgl
+/// evicts rows, and renderer memory is the same at 16 and 512 MiB.
 const MBGL_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 const TILE_SIZE: u32 = 512;
 /// Tile URLs ending in `@1x.png` or `@2x.png` are for a screen (the preview map):
@@ -147,6 +157,9 @@ const MAX_REQUEST_ZOOM: u8 = 22;
 /// Per-worker memory of recently failed keys, granting each tile one transparent
 /// requeue before its waiters get a hard failure.
 const FAILED_KEY_MEMORY: usize = 64;
+/// Links whose NIMBY Rails activity is kept, least recently used dropped first.
+/// A player has a handful; the bound only stops made-up queries growing it.
+const NIMBY_LINKS_CAP: usize = 64;
 
 // One unified ORM overlay style. The view/coloring mode and every display option
 // are driven by `global-state` (the `tracks` key selects the mode), matching
@@ -178,8 +191,21 @@ enum TileResult {
 }
 
 /// The PNG tile cache: a hash-striped shared [`server_core::TileCache`] keyed by
-/// `(style, z, x, y)`, sized to `TILE_CACHE_CAPACITY` across `CACHE_STRIPES` shards.
+/// `(style, z, x, y)`, holding [`PNG_CACHE_BYTES`] across `CACHE_STRIPES` shards.
 type TileCache = server_core::TileCache<Key>;
+
+fn png_cache() -> TileCache {
+    TileCache::with_max_bytes(PNG_CACHE_BYTES, CACHE_STRIPES)
+}
+
+/// The queue from the render workers to the PNG encoders, holding at most
+/// [`ENCODE_QUEUE_CAP`] tiles.
+fn encode_channel() -> (
+    std::sync::mpsc::SyncSender<EncodeJob>,
+    std::sync::mpsc::Receiver<EncodeJob>,
+) {
+    std::sync::mpsc::sync_channel(ENCODE_QUEUE_CAP)
+}
 
 /// The per-mode URLs saved NIMBY Rails sources still use, each a view: the `orm`
 /// style with the named [`CLASSIC_PRESETS`] entry over the shared option state.
@@ -373,6 +399,8 @@ struct OrmShared {
     /// Set once any renderer has been built. After that a failed build is GPU
     /// memory pressure, not an unusable GPU, so it never disables ORM.
     renderer_built: AtomicBool,
+    /// When NIMBY Rails last used each link.
+    nimby: NimbyActivity,
 }
 
 impl OrmShared {
@@ -420,6 +448,70 @@ impl OrmShared {
     }
 }
 
+/// When NIMBY Rails last used one ORM link. NIMBY's tile URLs carry no `@1x`/`@2x`
+/// suffix and the preview never fetches `TileJSON`, so neither counts the preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkActivity {
+    /// The style or legacy view in the link's path (`orm`, `speed`, ...).
+    pub view: String,
+    /// The link's canonical ORM options (`tracks=maxspeed`), as
+    /// [`OrmHandle::tilejson_url`] writes them, or `None` for a link that follows
+    /// the app's settings.
+    pub query: Option<String>,
+    /// When the link's `TileJSON` was last served.
+    pub tilejson_at: Option<SystemTime>,
+    /// When a tile was last served through the link.
+    pub tile_at: Option<SystemTime>,
+}
+
+/// What NIMBY Rails fetched through a link.
+#[derive(Clone, Copy)]
+enum NimbyRequest {
+    TileJson,
+    Tile,
+}
+
+/// When each link was last served to NIMBY Rails, keyed by style key.
+#[derive(Clone, Copy, Default)]
+struct LinkUse {
+    tilejson_at: Option<SystemTime>,
+    tile_at: Option<SystemTime>,
+}
+
+struct NimbyActivity(Mutex<LruCache<Arc<str>, LinkUse>>);
+
+impl NimbyActivity {
+    fn new() -> Self {
+        Self(server_core::lru_cache(NIMBY_LINKS_CAP))
+    }
+
+    fn record(&self, style: &Arc<str>, request: NimbyRequest, at: SystemTime) {
+        let mut links = self.0.lock().unpoison();
+        let link = links.get_or_insert_mut(Arc::clone(style), LinkUse::default);
+        match request {
+            NimbyRequest::TileJson => link.tilejson_at = Some(at),
+            NimbyRequest::Tile => link.tile_at = Some(at),
+        }
+    }
+
+    fn snapshot(&self) -> Vec<LinkActivity> {
+        self.0
+            .lock()
+            .unpoison()
+            .iter()
+            .map(|(style, used)| {
+                let (view, query) = split_style_key(style);
+                LinkActivity {
+                    view: view.to_owned(),
+                    query: query.map(str::to_owned),
+                    tilejson_at: used.tilejson_at,
+                    tile_at: used.tile_at,
+                }
+            })
+            .collect()
+    }
+}
+
 /// A rendered tile on its way to a PNG encoder: its key, pixels, renderer
 /// generation, and the timing so far.
 type EncodeJob = (Key, RawImage, u64, RenderTiming);
@@ -429,7 +521,7 @@ struct WorkerCtx {
     dispatch: Arc<Dispatch>,
     cache: Arc<TileCache>,
     cache_path: PathBuf,
-    encode_tx: std::sync::mpsc::Sender<EncodeJob>,
+    encode_tx: std::sync::mpsc::SyncSender<EncodeJob>,
     shared: Arc<OrmShared>,
     parent_cache: Arc<ParentCache>,
     watch: Arc<RenderWatch<Key>>,
@@ -512,6 +604,12 @@ impl OrmHandle {
     pub fn orm_options(&self) -> serde_json::Map<String, serde_json::Value> {
         self.shared.orm_state.read().unpoison().clone()
     }
+
+    /// When NIMBY Rails last used each ORM link this run, one entry per link.
+    #[must_use]
+    pub fn nimby_activity(&self) -> Vec<LinkActivity> {
+        self.shared.nimby.snapshot()
+    }
 }
 
 /// Whether ORM tile rendering started, and if not, why — so the UI can tell the
@@ -585,6 +683,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
         slow_render_reported: AtomicBool::new(false),
         renderer_built: AtomicBool::new(false),
         trim_requested_at: Mutex::new(None),
+        nimby: NimbyActivity::new(),
     });
 
     let shared_cache_path = cache_dir.join("shared.db");
@@ -608,7 +707,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
         tracing::warn!("shared network source unavailable ({e}); using mbgl default");
     }
 
-    let cache: Arc<TileCache> = Arc::new(TileCache::new(TILE_CACHE_CAPACITY, CACHE_STRIPES));
+    let cache: Arc<TileCache> = Arc::new(png_cache());
 
     // Shared across all workers so a sibling rendered by any worker reuses the
     // parent instead of re-rendering it. Generation-tagged entries make clearing
@@ -618,10 +717,10 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
     )));
 
     let cores = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
-    let worker_count = (cores / 2).clamp(WORKER_COUNT_MIN, WORKER_COUNT_MAX);
+    let worker_count = WORKER_COUNT;
     let encoder_count = (cores / 4).clamp(ENCODER_COUNT_MIN, ENCODER_COUNT_MAX);
 
-    let (encode_tx, encode_rx) = std::sync::mpsc::channel::<EncodeJob>();
+    let (encode_tx, encode_rx) = encode_channel();
     let encode_rx = Arc::new(Mutex::new(encode_rx));
 
     for _ in 0..encoder_count {
@@ -1393,7 +1492,12 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
 }
 
 async fn serve_tilejson(State(state): State<Arc<OrmTileState>>) -> impl IntoResponse {
-    serve_tilejson_for("orm", state.shared.bound_port.load(Ordering::SeqCst))
+    let key = canonical_style("orm");
+    state
+        .shared
+        .nimby
+        .record(&key, NimbyRequest::TileJson, SystemTime::now());
+    serve_tilejson_for(&key, state.shared.bound_port.load(Ordering::SeqCst))
 }
 
 async fn serve_style_tilejson(
@@ -1402,6 +1506,10 @@ async fn serve_style_tilejson(
     State(state): State<Arc<OrmTileState>>,
 ) -> impl IntoResponse {
     let key = style_key(&style, query.as_deref());
+    state
+        .shared
+        .nimby
+        .record(&key, NimbyRequest::TileJson, SystemTime::now());
     serve_tilejson_for(&key, state.shared.bound_port.load(Ordering::SeqCst))
 }
 
@@ -1446,7 +1554,7 @@ async fn serve_tile(
     // Fast path: check cache before acquiring the waiters lock.
     if let Some(png) = state.cache.get(&key) {
         crate::telemetry::count_cache_hit();
-        return ok_tile(png);
+        return served_tile(&state, &style, screen, png);
     }
     let (render_z, render_x, render_y) = parent_coords(z, x, y);
     let generation = state.shared.generation.load(Ordering::SeqCst);
@@ -1463,7 +1571,7 @@ async fn serve_tile(
         // Double-check under the waiters lock to close the race with a just-finished encoder.
         if let Some(png) = state.cache.get(&key) {
             crate::telemetry::count_cache_hit();
-            return ok_tile(png);
+            return served_tile(&state, &style, screen, png);
         }
         if let Some(senders) = waiters.get_mut(&key) {
             senders.push(tx);
@@ -1505,7 +1613,7 @@ async fn serve_tile(
         Ok(Ok(TileResult::Png(png, timing))) => {
             crate::telemetry::note_first_tile();
             trace.finish(TileOutcome::Ok, timing.as_ref());
-            ok_tile(png)
+            served_tile(&state, &style, screen, png)
         }
         Ok(Ok(TileResult::Evicted)) => {
             trace.finish(TileOutcome::Evicted, None);
@@ -1521,6 +1629,22 @@ async fn serve_tile(
             error_tile(StatusCode::GATEWAY_TIMEOUT, b"render timeout")
         }
     }
+}
+
+/// A tile response, noted as served to NIMBY Rails unless it is a screen tile.
+fn served_tile(
+    state: &OrmTileState,
+    style: &Arc<str>,
+    screen: Option<f32>,
+    png: Bytes,
+) -> Response {
+    if screen.is_none() {
+        state
+            .shared
+            .nimby
+            .record(style, NimbyRequest::Tile, SystemTime::now());
+    }
+    ok_tile(png)
 }
 
 fn ok_tile(png: Bytes) -> Response {
@@ -1625,7 +1749,192 @@ mod tests {
             slow_render_reported: AtomicBool::new(false),
             renderer_built: AtomicBool::new(false),
             trim_requested_at: Mutex::new(None),
+            nimby: NimbyActivity::new(),
         }
+    }
+
+    #[test]
+    fn the_png_cache_is_bounded_by_bytes() {
+        const TILE_BYTES: usize = 100 * 1024;
+        let cache = png_cache();
+        let tiles = 2 * PNG_CACHE_BYTES / TILE_BYTES;
+        for x in 0..tiles {
+            cache.put(
+                (Arc::from("orm"), 14, x as u32, 0),
+                Bytes::from(vec![0u8; TILE_BYTES]),
+            );
+        }
+        assert!(
+            cache.bytes() <= PNG_CACHE_BYTES,
+            "{} bytes cached",
+            cache.bytes()
+        );
+        assert!(
+            cache.bytes() > PNG_CACHE_BYTES / 2,
+            "{} bytes cached",
+            cache.bytes()
+        );
+        assert!(
+            !cache.contains(&(Arc::from("orm"), 14, 0, 0)),
+            "the oldest tile is evicted"
+        );
+        assert!(
+            cache.contains(&(Arc::from("orm"), 14, tiles as u32 - 1, 0)),
+            "the newest tile stays"
+        );
+    }
+
+    #[test]
+    fn the_encode_queue_is_bounded() {
+        let (tx, _rx) = encode_channel();
+        let job = || {
+            let timing = RenderTiming {
+                render_start: SystemTime::UNIX_EPOCH,
+                render_end: SystemTime::UNIX_EPOCH,
+                encode_start: SystemTime::UNIX_EPOCH,
+                encode_end: SystemTime::UNIX_EPOCH,
+                parent_reuse: false,
+                fetches: 0,
+                fetch_degraded: false,
+            };
+            ((Arc::from("orm"), 0, 0, 0), RawImage::new(1, 1), 0, timing)
+        };
+        for _ in 0..ENCODE_QUEUE_CAP {
+            assert!(tx.try_send(job()).is_ok());
+        }
+        assert!(
+            matches!(
+                tx.try_send(job()),
+                Err(std::sync::mpsc::TrySendError::Full(_))
+            ),
+            "a full queue makes the render worker wait"
+        );
+    }
+
+    fn test_state() -> Arc<OrmTileState> {
+        Arc::new(OrmTileState {
+            cache: Arc::new(png_cache()),
+            dispatch: Arc::new(Dispatch {
+                queues: Mutex::new(Queues {
+                    main: VecDeque::new(),
+                    prefetch: VecDeque::new(),
+                }),
+                waiters: Mutex::new(HashMap::new()),
+                cv: Condvar::new(),
+            }),
+            shared: Arc::new(test_shared()),
+            watch: Arc::new(RenderWatch::new(WORKER_COUNT)),
+            worker_count: WORKER_COUNT,
+        })
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+            .block_on(future)
+    }
+
+    /// Serves a cached tile at `x_png` (`x.png` or `x@2x.png`) through `serve_tile`.
+    fn serve_cached_tile(state: &Arc<OrmTileState>, x_png: &str, query: &str) -> StatusCode {
+        let (x, screen) = tile_x(x_png);
+        let style = style_key("orm", Some(query));
+        let style = screen.map_or_else(|| Arc::clone(&style), |ratio| screen_key(&style, ratio));
+        state
+            .cache
+            .put((style, 14, x, 5), Bytes::from_static(b"png"));
+        let path = Path(("orm".to_owned(), 14, 5, x_png.to_owned()));
+        block_on(serve_tile(
+            path,
+            RawQuery(Some(query.to_owned())),
+            State(Arc::clone(state)),
+        ))
+        .status()
+    }
+
+    #[test]
+    fn a_nimby_tile_is_recorded_against_its_link_and_a_screen_tile_is_not() {
+        let state = test_state();
+        let activity = || state.shared.nimby.snapshot();
+
+        assert_eq!(
+            serve_cached_tile(&state, "8@2x.png", "tracks=maxspeed"),
+            StatusCode::OK
+        );
+        assert_eq!(
+            activity(),
+            [],
+            "the preview's screen tile is not NIMBY Rails"
+        );
+
+        assert_eq!(
+            serve_cached_tile(&state, "8.png", "tracks=maxspeed&unknown=1"),
+            StatusCode::OK
+        );
+        let links = activity();
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].view, "orm");
+        assert_eq!(
+            links[0].query.as_deref(),
+            Some("tracks=maxspeed"),
+            "keyed by the canonical query"
+        );
+        assert!(links[0].tile_at.is_some());
+        assert_eq!(links[0].tilejson_at, None);
+    }
+
+    #[test]
+    fn a_copied_links_tilejson_and_tiles_share_one_entry() {
+        use serde_json::json;
+        let state = test_state();
+        let handle = OrmHandle {
+            _shutdown_tx: watch::channel(false).0,
+            shared: Arc::clone(&state.shared),
+            cache: Arc::clone(&state.cache),
+        };
+        handle.set_orm_options(
+            json!({"tracks": "maxspeed", "theme": "dark"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        );
+        let url = handle.tilejson_url();
+        let (_, query) = url
+            .split_once('?')
+            .expect("a copied link carries its options");
+
+        let tilejson = block_on(serve_style_tilejson(
+            Path("orm".to_owned()),
+            RawQuery(Some(query.to_owned())),
+            State(Arc::clone(&state)),
+        ));
+        assert_eq!(tilejson.into_response().status(), StatusCode::OK);
+        assert_eq!(serve_cached_tile(&state, "8.png", query), StatusCode::OK);
+
+        let links = handle.nimby_activity();
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(
+            links[0].query.as_deref(),
+            Some(query),
+            "the entry matches the copied link's query"
+        );
+        assert!(links[0].tilejson_at.is_some() && links[0].tile_at.is_some());
+    }
+
+    #[test]
+    fn the_bare_tilejson_is_the_link_that_follows_the_app() {
+        let state = test_state();
+        let tilejson = block_on(serve_tilejson(State(Arc::clone(&state))));
+        assert_eq!(tilejson.into_response().status(), StatusCode::OK);
+        let links = state.shared.nimby.snapshot();
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(
+            (links[0].view.as_str(), links[0].query.as_deref()),
+            ("orm", None)
+        );
+        assert!(links[0].tilejson_at.is_some());
+        assert_eq!(links[0].tile_at, None);
     }
 
     #[test]
@@ -1634,7 +1943,7 @@ mod tests {
         let handle = OrmHandle {
             _shutdown_tx: watch::channel(false).0,
             shared: Arc::new(test_shared()),
-            cache: Arc::new(TileCache::new(TILE_CACHE_CAPACITY, CACHE_STRIPES)),
+            cache: Arc::new(png_cache()),
         };
         let generation = || handle.shared.generation.load(Ordering::SeqCst);
         let preset = json!({"tracks": "speed", "signals": ["main"], "platforms": "none"});
