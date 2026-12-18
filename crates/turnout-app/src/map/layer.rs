@@ -358,19 +358,23 @@ mod tests {
         assert_eq!(attribution_line(&[hidden]).as_ref(), "");
     }
 
-    /// The quality rung of the plan's reference screens with the CARTO base,
-    /// the rail overlay and one map source at `DECODED_BUDGET`.
     #[test]
     fn reference_screens_land_on_their_rungs() {
+        use crate::map::basemap::BaseMap;
+        use crate::map::view::DEFAULT_VIEW;
         use turnout_core::map_camera::Viewport;
-        use turnout_core::tile_budget::{DECODED_BUDGET, Rung, choose_rung};
+        use turnout_core::tile_budget::{Rung, VISIBLE_BUDGET, choose_rung};
 
-        let base = crate::map::basemap::BaseMap::Carto {
-            dark: false,
-            key: "k".into(),
-        }
-        .layer()
-        .expect("a keyed CARTO base map is a layer");
+        let bases = [
+            BaseMap::Carto {
+                dark: false,
+                key: "fixture".into(),
+            },
+            BaseMap::Rendered {
+                dark: false,
+                port: 17854,
+            },
+        ];
         let group = Layer::group(&GroupTiles {
             id: 1,
             tile_url: "http://127.0.0.1:17855/{z}/{x}/{y}".into(),
@@ -379,14 +383,27 @@ mod tests {
             visible: true,
         });
         let orm = Layer::orm(17854, "orm", "tracks=usage", true, ORM_OPACITY);
-        let demands = [base.demand(), group.demand(), orm.demand()];
-        let rung = |width, height, scale| {
-            choose_rung(Viewport { width, height }, scale, &demands, DECODED_BUDGET)
-        };
-        // At 24 MiB even floor levels exceed the visible share on every
-        // reference screen, so the view's edges are left empty.
-        assert_eq!(rung(1512.0, 982.0, 2.0), Rung::L4);
-        assert_eq!(rung(2560.0, 1440.0, 1.0), Rung::L4);
-        assert_eq!(rung(1920.0, 1080.0, 1.0), Rung::L4);
+        let camera = DEFAULT_VIEW.camera();
+        for base in bases {
+            let base = base.layer().expect("base map");
+            let demands = [base.demand(), group.demand(), group.demand(), orm.demand()];
+            // With the rendered base no layer serves sharp tiles, so L0
+            // already draws standard tiles on a high-DPI screen.
+            let retina = if base.sharp_px.is_some() {
+                Rung::L2
+            } else {
+                Rung::L0
+            };
+            for (width, height, scale, expected) in [
+                (1512.0, 982.0, 2.0, retina),
+                (1920.0, 1080.0, 1.0, Rung::Parent),
+                (2560.0, 1440.0, 1.0, Rung::Parent),
+            ] {
+                let vp = Viewport { width, height };
+                let rung = choose_rung(&camera, vp, scale, &demands);
+                assert_eq!(rung, expected);
+                assert!(rung.visible_bytes(&camera, vp, scale, &demands) <= VISIBLE_BUDGET);
+            }
+        }
     }
 }
