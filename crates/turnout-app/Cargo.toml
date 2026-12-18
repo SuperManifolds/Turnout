@@ -40,6 +40,9 @@ turnout-core = { path = "../../core" }
 turnout-updater = { path = "../turnout-updater" }
 
 [dev-dependencies]
+# Every unit test can use GPUI's test harness without `--features test-support`.
+gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11", "test-support"] }
 tempfile = "3.20"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 turnout-updater = { path = "../turnout-updater", features = ["test-support"] }
