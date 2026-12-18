@@ -92,6 +92,8 @@ fn run(
         lifecycle::init(crash_reporting, cx);
         window::init(cx);
         // P3b and P5: model entities and `events::start(cx)` go here.
+        #[cfg(feature = "driver")]
+        ui::sources::init(cx);
         menu::init(cx);
         start_tray(cx);
         if let Some(listener) = listener {
