@@ -14,6 +14,21 @@ workspace = true
 name = "turnout-tauri"
 path = "src/main.rs"
 
+[dependencies]
+gpui = "=0.3.0"
+gpui-kit = "=1.0.0"
+semver = "1"
+tokio = { version = "1", features = ["rt"] }
+tracing = "0.1"
+turnout-updater = { path = "../turnout-updater" }
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui-kit = { version = "=1.0.0", features = ["test-support"] }
+tempfile = "3.20"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+turnout-updater = { path = "../turnout-updater", features = ["test-support"] }
+
 # Linux packages built by `.github/scripts/package_linux.sh` (cargo-deb and
 # cargo-generate-rpm with `--no-build`). Names and paths match the v0.8.0
 # packages so `dpkg -i` and `rpm -U` upgrade them in place. Depends come from the

@@ -4,6 +4,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod bundle_kind;
+// Built for its tests until the app shell starts the updater.
+#[cfg(test)]
+mod updater;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const VERSION_FLAG: &str = "--version";
