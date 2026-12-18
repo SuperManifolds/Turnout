@@ -148,14 +148,23 @@ function Assert-Tiles {
     }
 }
 
-function Assert-StoreIntact([string] $Before, [string] $Ran) {
-    python (Join-Path $ScriptDir 'store_intact.py') $Before $settings --ran $Ran
+function Assert-StoreIntact([string] $Before) {
+    python (Join-Path $ScriptDir 'store_intact.py') $Before $settings --launched
     if ($LASTEXITCODE -ne 0) { Fail 'settings.json lost something' }
 }
 
+# The product codes Windows Installer has for Turnout's UpgradeCode, as strings.
 function Get-MsiProducts {
     $installer = New-Object -ComObject WindowsInstaller.Installer
-    return @($installer.RelatedProducts($UpgradeCode))
+    $codes = @()
+    foreach ($code in $installer.RelatedProducts($UpgradeCode)) { $codes += [string] $code }
+    return ,$codes
+}
+
+# The installed version of an MSI product, or empty while it isn't registered.
+function Get-MsiVersion([string] $ProductCode) {
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    try { return [string] $installer.ProductInfo($ProductCode, 'VersionString') } catch { return '' }
 }
 
 $UninstallRoots = @(
@@ -165,21 +174,13 @@ $UninstallRoots = @(
 )
 
 # Every Windows Installer uninstall entry named Turnout, in either registry view
-# and either install scope.
+# and either install scope, for the failure message.
 function Get-MsiEntries {
     foreach ($root in $UninstallRoots) {
         Get-ChildItem -Path $root -ErrorAction SilentlyContinue |
             Get-ItemProperty -ErrorAction SilentlyContinue |
             Where-Object { $_.DisplayName -eq 'Turnout' -and $_.WindowsInstaller -eq 1 }
     }
-}
-
-# The DisplayVersion of an installed MSI product, or empty while it isn't
-# registered.
-function Get-MsiVersion([string] $ProductCode) {
-    $entry = Get-MsiEntries | Where-Object { $_.PSChildName -eq $ProductCode } | Select-Object -First 1
-    if ($null -eq $entry) { return '' }
-    return [string] $entry.DisplayVersion
 }
 
 # Waits until the installer has replaced the exe with $Expected and finished
@@ -272,7 +273,7 @@ $relaunched = Wait-Instance $StartTimeoutSeconds
 if ($relaunched -eq 0) { Fail 'the installer did not relaunch the candidate' }
 Assert-Exe $relaunched $exe
 Assert-Tiles
-Assert-StoreIntact $Fixture $Version
+Assert-StoreIntact $Fixture
 Write-Output '::endgroup::'
 Write-Output "$Kind backward bridge passed: v0.8.0 -> $Version at $exe, relaunched as pid $relaunched"
 
@@ -297,6 +298,6 @@ Write-Output "after the update, pid $updated answers"
 Assert-Installed $NextVersion $NextMsiVersion
 Assert-Exe $updated $exe
 Assert-Tiles
-Assert-StoreIntact $beforeForward $NextVersion
+Assert-StoreIntact $beforeForward
 Write-Output '::endgroup::'
 Write-Output "$Kind forward bridge passed: $Version -> $NextVersion at $exe, running as pid $updated"

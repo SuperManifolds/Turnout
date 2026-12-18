@@ -625,9 +625,12 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          # The probe's WebKitGTK, FUSE for the AppImage runtime, and a Vulkan
-          # driver (lavapipe) for the GPUI window and the ORM renderer.
-          sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2 xvfb libvulkan1 mesa-vulkan-drivers
+          # The probe's WebKitGTK, FUSE for the AppImage runtime, and the desktop
+          # the AppImage expects: a Vulkan driver (lavapipe) for the GPUI window and
+          # the ORM renderer, and libxkbcommon-x11 with libxcb-xkb, which the image
+          # leaves to the host like every libxcb (RELEASING.md, known limits).
+          sudo apt-get install -y libwebkit2gtk-4.1-0 libgtk-3-0 libfuse2 xvfb libvulkan1 mesa-vulkan-drivers \
+            libxkbcommon-x11-0 libxcb-xkb1
           python3 .github/scripts/patch_bundle_kind.py probe/turnout-tauri appimage --out probe/turnout-tauri.patched
           python3 .github/scripts/patch_bundle_kind.py forward/turnout-tauri appimage --out forward/turnout-tauri.patched
           TILE_URLS=tile-urls.txt FORWARD_BIN=forward/turnout-tauri.patched NEXT_APPIMAGE="next/${{ matrix.new }}" \

@@ -78,7 +78,7 @@ wait_instance "$START_TIMEOUT" || { cat "$app_log"; fail "the candidate didn't s
 relaunched="$INSTANCE"
 check_exe "$relaunched" "$bin"
 check_tiles "$TILE_URLS"
-python3 "$here/store_intact.py" "$fixture" "$store" --ran "$version"
+python3 "$here/store_intact.py" "$fixture" "$store" --launched
 echo "::endgroup::"
 echo "macOS backward bridge passed: v0.8.0 -> $version at $app, relaunched as pid $relaunched"
 
@@ -91,6 +91,6 @@ run_forward_update "$bin" "$FORWARD_ENDPOINT" "$FORWARD_PUBKEY" "$work/forward.l
 check_exe "$INSTANCE" "$bin"
 check_installed "$NEXT_VERSION"
 check_tiles "$TILE_URLS"
-python3 "$here/store_intact.py" "$work/store-before-forward.json" "$store" --ran "$NEXT_VERSION"
+python3 "$here/store_intact.py" "$work/store-before-forward.json" "$store" --launched
 echo "::endgroup::"
 echo "macOS forward bridge passed: $version -> $NEXT_VERSION at $app, running as pid $INSTANCE"

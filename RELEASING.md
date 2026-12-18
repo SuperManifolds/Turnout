@@ -63,3 +63,25 @@ A suggested order: `darwin-aarch64,darwin-aarch64-app`, then add
 
 To stop a stage, upload the previous stage's `latest.json` again. Installs that
 already updated stay updated: an update never goes backwards.
+
+## Known limits
+
+- deb: the package depends on `libxkbcommon-x11-0` (GPUI's X11 backend), which
+  v0.8.0's package didn't need. v0.8.x updates with `dpkg -i`, which doesn't
+  fetch dependencies, so on a desktop without that library the update leaves
+  `turnout` unconfigured; `sudo apt -f install` repairs it. GNOME (mutter) and
+  Qt depend on it, so most Ubuntu desktops have it. The bridge container counts
+  it as part of the desktop and refuses any other new dependency.
+- AppImage: the image leaves every `libxcb*` library to the host, since a
+  bundled copy breaks the host's Vulkan driver, so it needs the host's
+  `libxcb-xkb1` and `libxkbcommon-x11-0` (the same desktops as the deb above).
+- rpm: the Linux binaries are built on Ubuntu 22.04 and link its ICU 70,
+  libjpeg 8 and libuv, which Fedora doesn't ship, so neither v0.8.x nor 1.0
+  starts on Fedora. The rpm declares no library Requires (as v0.8.0's didn't),
+  so `rpm -U` still takes the update. The rpm bridge checks the update and the
+  package only.
+  Fedora 45 and later also refuse unsigned packages, so v0.8.x rpm installs
+  there can't update at all; the rpm lanes run on Fedora 44.
+- Windows: mbgl renders through Vulkan and the CI runners have no Vulkan
+  driver, so the Windows bridge lanes skip the ORM tile; the group and
+  CartoMetro tiles are checked.

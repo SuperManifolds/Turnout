@@ -29,7 +29,7 @@ fail() { echo "::error::$kind bridge: $*"; exit 1; }
 # The pid the running Turnout announces on the instance port, or nothing.
 instance_pid() {
   local line
-  exec 3<>"/dev/tcp/127.0.0.1/$INSTANCE_PORT" 2>/dev/null || return 0
+  { exec 3<>"/dev/tcp/127.0.0.1/$INSTANCE_PORT"; } 2>/dev/null || return 0
   IFS= read -r -t 2 line <&3 || true
   exec 3<&- 3>&-
   line="${line%$'\r'}"

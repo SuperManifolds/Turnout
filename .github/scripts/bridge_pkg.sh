@@ -43,6 +43,10 @@ pkg_version="${version//-/\~}"
 # desktop that runs v0.8.0 has them; the clean container gets them here, so the
 # baseline is a v0.8.0 install that starts.
 V080_RUNTIME_DEB=(libcurl4 libuv1)
+# Libraries an Ubuntu desktop session has that a container doesn't: GPUI's X11
+# backend links libxkbcommon-x11, which GNOME's mutter and Qt depend on. A
+# desktop without it can't take the update (RELEASING.md, known limits).
+DESKTOP_BASELINE_DEB=(libxkbcommon-x11-0 libxcb-xkb1)
 # What a desktop has and a container doesn't: a Vulkan driver (lavapipe here)
 # for the GPUI window and the ORM renderer. The test tools come along.
 DESKTOP_DEB=(libvulkan1 mesa-vulkan-drivers curl python3)
@@ -62,7 +66,7 @@ case "$kind" in
     # start without one. The base image has none.
     apt-get install -y -qq ca-certificates >/dev/null
     apt-get install -y -qq "$old" >/dev/null
-    apt-get install -y -qq "${V080_RUNTIME_DEB[@]}" >/dev/null
+    apt-get install -y -qq "${V080_RUNTIME_DEB[@]}" "${DESKTOP_BASELINE_DEB[@]}" >/dev/null
     dpkg-query -W -f '${Package} ${Version}\n' turnout
     missing="$(ldd "$bin" | grep 'not found' || true)"
     [ -z "$missing" ] || fail "v0.8.0 can't start here: $missing"
@@ -144,11 +148,15 @@ relaunched="$INSTANCE"
 check_exe "$relaunched" "$bin"
 grep -q "Turnout $version ($kind_name)" "$app_log" || { cat "$app_log"; fail "the relaunched app didn't log Turnout $version ($kind_name)"; }
 check_tiles "$TILE_URLS"
-python3 "$here/store_intact.py" "$fixture" "$store" --ran "$version"
+python3 "$here/store_intact.py" "$fixture" "$store" --launched
 echo "::endgroup::"
 echo "$kind backward bridge passed: v0.8.0 -> $version at $bin, relaunched as pid $relaunched"
 
 echo "::group::forward: $version -> $NEXT_VERSION"
+# The GPUI updater installs with `pkexec` only. The container has no polkit
+# agent, so `pkexec` runs the command as is: the user approves the prompt.
+printf '#!/bin/sh\nexec "$@"\n' > /usr/local/bin/pkexec
+chmod +x /usr/local/bin/pkexec
 stop_instance "$relaunched"
 cp "$store" /tmp/store-before-forward.json
 install -m 755 "$FORWARD_BIN" "$bin"
@@ -159,6 +167,6 @@ installed="$(dpkg-query -W -f '${Version}' turnout)"
 [ "$installed" = "${NEXT_VERSION//-/\~}" ] || fail "dpkg has turnout $installed, expected ${NEXT_VERSION//-/\~}"
 [ "$(markers_of "$bin")" = "$marker" ] || fail "$bin carries $(markers_of "$bin") after the update"
 check_tiles "$TILE_URLS"
-python3 "$here/store_intact.py" /tmp/store-before-forward.json "$store" --ran "$NEXT_VERSION"
+python3 "$here/store_intact.py" /tmp/store-before-forward.json "$store" --launched
 echo "::endgroup::"
 echo "$kind forward bridge passed: $version -> $NEXT_VERSION at $bin, running as pid $INSTANCE"

@@ -78,7 +78,7 @@ relaunched="$INSTANCE"
 check_mounted "$relaunched"
 grep -q "Turnout $version (AppImage)" "$app_log" || { cat "$app_log"; fail "the relaunched app didn't log Turnout $version (AppImage)"; }
 check_tiles "$TILE_URLS"
-python3 "$here/store_intact.py" "$fixture" "$store" --ran "$version"
+python3 "$here/store_intact.py" "$fixture" "$store" --launched
 echo "::endgroup::"
 echo "AppImage backward bridge passed: v0.8.0 -> $version at $app, relaunched as pid $relaunched"
 
@@ -92,6 +92,6 @@ check_mounted "$INSTANCE"
 cmp -s "$app" "$NEXT_APPIMAGE" || fail "$app is not N+1's AppImage"
 check_installed "$NEXT_VERSION"
 check_tiles "$TILE_URLS"
-python3 "$here/store_intact.py" "$work/store-before-forward.json" "$store" --ran "$NEXT_VERSION"
+python3 "$here/store_intact.py" "$work/store-before-forward.json" "$store" --launched
 echo "::endgroup::"
 echo "AppImage forward bridge passed: $version -> $NEXT_VERSION at $app, running as pid $INSTANCE"
