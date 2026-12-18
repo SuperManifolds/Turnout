@@ -1,7 +1,5 @@
 //! Tile rasterization: composite the visible file layers' parsed geometry and
-//! ground overlays (and pre-fetched remote tiles) into a single PNG with `tiny-skia`.
-
-use std::collections::HashMap;
+//! ground overlays and raster tiles into a single PNG with `tiny-skia`.
 
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 use turnout_core::geo::{latlon_to_tile_pixel, tile_bounds};
@@ -9,8 +7,7 @@ use turnout_core::kml::{Geometry, OverlayData, Style};
 
 use crate::server_core::UnpoisonExt;
 
-use super::fetch::decode_remote_bytes;
-use super::{DecodedImage, LayerTile, RuntimeData, TileState, TILE_SIZE};
+use super::{DecodedImage, RuntimeData, TILE_SIZE, TileState};
 
 const DEFAULT_LINE_COLOR: [u8; 4] = [255, 100, 0, 200];
 const DEFAULT_LINE_WIDTH: f32 = 2.0;
@@ -44,63 +41,43 @@ impl TileCtx {
     }
 }
 
-/// A composited tile: its PNG, and the layers whose tile couldn't be decoded
-/// and so are missing from it.
+/// The in-progress composite. Each layer can be dropped as soon as it's drawn.
 pub(super) struct Composite {
-    pub(super) png: Vec<u8>,
-    pub(super) undecodable: Vec<u32>,
+    pixmap: Pixmap,
+    ctx: TileCtx,
 }
 
-/// Composites the visible layers into a PNG. Each encoded layer tile is decoded
-/// only while it is drawn, so one request holds at most one decoded layer tile.
-pub(super) fn render_tile(state: &TileState, layer_tiles: &HashMap<u32, LayerTile>, z: u32, x: u32, y: u32) -> Composite {
-    let mut pixmap = Pixmap::new(TILE_SIZE, TILE_SIZE).expect("256x256 pixmap");
-    let mut undecodable = Vec::new();
-    let ctx = TileCtx::new(z, x, y);
-
-    {
-        let layers = state.layers.read().unpoison();
-        let runtime = state.runtime.read().unpoison();
-        for layer in layers.iter() {
-            if !layer.visible {
-                continue;
-            }
-            let opacity = layer.opacity;
-            if layer.source.is_file() {
-                // Locally rendered from the layer's parsed geometry + overlays.
-                if let Some(RuntimeData::File { data, images }) = runtime.get(&layer.id) {
-                    render_ground_overlays(&mut pixmap, images, opacity, &ctx);
-                    render_geometry(&mut pixmap, data, opacity, &ctx);
-                }
-            } else if let Some(tile) = layer_tiles.get(&layer.id) {
-                let decoded;
-                let layer_pixmap = match tile {
-                    LayerTile::Decoded(local) => local,
-                    LayerTile::Encoded(bytes) => {
-                        let Some(remote) = decode_remote_bytes(bytes) else {
-                            undecodable.push(layer.id);
-                            continue;
-                        };
-                        decoded = remote;
-                        &decoded
-                    }
-                };
-                let paint = PixmapPaint { opacity, ..PixmapPaint::default() };
-                pixmap.draw_pixmap(
-                    0, 0,
-                    layer_pixmap.as_ref(),
-                    &paint,
-                    Transform::identity(),
-                    None,
-                );
-            }
+impl Composite {
+    pub(super) fn new(z: u8, x: u32, y: u32) -> Self {
+        Self {
+            pixmap: Pixmap::new(TILE_SIZE, TILE_SIZE).expect("256x256 pixmap"),
+            ctx: TileCtx::new(z.into(), x, y),
         }
     }
 
-    let mut png = pixmap.encode_png().unwrap_or_default();
-    // The encoder grows its buffer by doubling; a cached tile keeps only its bytes.
-    png.shrink_to_fit();
-    Composite { png, undecodable }
+    pub(super) fn draw_file(&mut self, state: &TileState, id: u32, opacity: f32) {
+        let runtime = state.runtime.read().unpoison();
+        if let Some(RuntimeData::File { data, images }) = runtime.get(&id) {
+            render_ground_overlays(&mut self.pixmap, images, opacity, &self.ctx);
+            render_geometry(&mut self.pixmap, data, opacity, &self.ctx);
+        }
+    }
+
+    pub(super) fn draw_raster(&mut self, tile: &Pixmap, opacity: f32) {
+        let paint = PixmapPaint {
+            opacity,
+            ..PixmapPaint::default()
+        };
+        self.pixmap
+            .draw_pixmap(0, 0, tile.as_ref(), &paint, Transform::identity(), None);
+    }
+
+    pub(super) fn into_png(self) -> Vec<u8> {
+        let mut png = self.pixmap.encode_png().unwrap_or_default();
+        // The encoder grows its buffer by doubling, a cached tile keeps only its bytes.
+        png.shrink_to_fit();
+        png
+    }
 }
 
 fn render_ground_overlays(
@@ -337,6 +314,7 @@ fn render_polygon(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use turnout_core::kml::{GroundOverlay, OverlayData};
 
     const DEPOT_NORTH: f64 = 51.633_150_5;

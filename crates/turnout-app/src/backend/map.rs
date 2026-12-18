@@ -130,7 +130,7 @@ fn group(group: &GroupInfo) -> GroupTiles {
         id: group.id,
         tile_url: group.tile_url.clone(),
         bounds: bounds(&visible),
-        revision: revision(&group.layers),
+        revision: revision(&group.layers, group.generation),
         visible: !visible.is_empty(),
     }
 }
@@ -156,8 +156,9 @@ fn bounds(layers: &[&LayerInfo]) -> Option<LngLatBounds> {
         })
 }
 
-fn revision(layers: &[LayerInfo]) -> u64 {
+fn revision(layers: &[LayerInfo], generation: u64) -> u64 {
     let mut hasher = DefaultHasher::new();
+    generation.hash(&mut hasher);
     for layer in layers {
         layer.id.hash(&mut hasher);
         layer.visible.hash(&mut hasher);
@@ -203,14 +204,16 @@ mod tests {
         file.problem = Some(turnout_backend::tile_server::LayerProblem::FileMissing(
             "stations.geojson".into(),
         ));
-        let missing = revision(std::slice::from_ref(&file));
+        let missing = revision(std::slice::from_ref(&file), 0);
         file.problem = None;
-        assert_ne!(missing, revision(&[file]));
+        assert_ne!(missing, revision(&[file], 0));
     }
 
     fn info(layers: Vec<LayerInfo>) -> GroupInfo {
         GroupInfo {
             id: 1,
+            held_layer_count: 0,
+            generation: 0,
             name: "Tracing".to_owned(),
             tile_url: "http://127.0.0.1:18854/{z}/{x}/{y}".to_owned(),
             tilejson_url: "http://127.0.0.1:18854/tilejson.json".to_owned(),
@@ -238,6 +241,17 @@ mod tests {
         let hidden = group(&info(vec![layer(1, false, [5.0, 50.0, 6.0, 51.0])]));
         assert!(!hidden.visible);
         assert_eq!(hidden.bounds, None);
+    }
+
+    #[test]
+    fn a_runtime_apple_refresh_invalidates_the_group_preview() {
+        let mut apple = layer(1, true, [5.0, 50.0, 6.0, 51.0]);
+        apple.kind = LayerKind::Apple;
+        apple.source_url = None;
+        let mut source = info(vec![apple]);
+        let first = group(&source).revision;
+        source.generation += 1;
+        assert_ne!(group(&source).revision, first);
     }
 
     #[test]

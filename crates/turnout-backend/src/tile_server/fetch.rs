@@ -1,6 +1,7 @@
 //! Fetching remote raster tiles (WMS / XYZ / `ArcGIS`) and reading local `MBTiles`,
 //! plus the decode/cache helpers that turn fetched bytes into pixmaps.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
@@ -14,6 +15,12 @@ use super::cache::layer_key;
 use super::health::LayerProblem;
 use super::{TileState, TILE_SIZE};
 
+/// Room for an uncompressed 512 px WMS image plus PNG overhead.
+pub(super) const MAX_TILE_BYTES: usize = 2 * 1024 * 1024;
+/// A high-DPI upstream can send a larger tile than requested.
+const MAX_TILE_EDGE: u32 = 1024;
+const MAX_DECODE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// How a remote layer's tile is fetched over HTTP, resolved once per request.
 pub(super) enum RemoteReq {
     /// Base URL, layer name and the projection the layer is requested in.
@@ -22,10 +29,20 @@ pub(super) enum RemoteReq {
     Xyz(String),
 }
 
+fn decode_image(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_TILE_EDGE);
+    limits.max_image_height = Some(MAX_TILE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    reader.decode()
+}
+
 /// An encoded tile's pixels as a tile-sized pixmap, resized when the server
 /// sent another size; `None` when the bytes aren't an image.
 pub(super) fn decode_remote_bytes(bytes: &[u8]) -> Option<Pixmap> {
-    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let dyn_img = decode_image(bytes).ok()?;
     let resized = if dyn_img.width() != TILE_SIZE || dyn_img.height() != TILE_SIZE {
         dyn_img.resize_exact(TILE_SIZE, TILE_SIZE, image::imageops::FilterType::Triangle)
     } else {
@@ -96,9 +113,19 @@ pub(super) fn get_remote_cached(state: &TileState, layer_id: u32, z: u8, x: u32,
     cache.get(&(layer_key(state.server_key, layer_id), z, x, y)).cloned()
 }
 
-pub(super) fn put_remote_cached(state: &TileState, layer_id: u32, z: u8, x: u32, y: u32, encoded: Bytes) {
+pub(super) fn put_remote_cached(
+    state: &TileState,
+    generation: u64,
+    layer_id: u32,
+    z: u8,
+    x: u32,
+    y: u32,
+    encoded: Bytes,
+) {
     let mut cache = state.remote_cache.lock().unpoison();
-    cache.put((layer_key(state.server_key, layer_id), z, x, y), encoded);
+    if state.generation.load(Ordering::Acquire) == generation {
+        cache.put((layer_key(state.server_key, layer_id), z, x, y), encoded);
+    }
 }
 
 /// A WMS layer's tile. Web Mercator layers are requested as the tile itself; any
@@ -123,7 +150,7 @@ pub(super) async fn fetch_wms_tile(
     // A tile partly outside the projection's area is outside the layer's coverage.
     let plan = projection.plan(z, x, y).ok_or(LayerProblem::NoTilesHere)?;
     let bytes = get_map(client, base_url, layer_name, crs, plan.bbox, (plan.width, plan.height)).await?;
-    let source = image::load_from_memory(&bytes)
+    let source = decode_image(&bytes)
         .map_err(|e| {
             tracing::warn!("WMS layer={layer_name}: undecodable image: {e}");
             LayerProblem::ServerMessage(format!("an image Turnout can't read ({e})"))
@@ -177,9 +204,10 @@ async fn get_map(
         .unwrap_or("");
 
     if content_type.contains("xml") || content_type.contains("text") {
-        let body = resp.text().await.ok().unwrap_or_default();
-        tracing::warn!("WMS error for layer={layer_name}: {}", &body[..body.len().min(500)]);
-        return Err(LayerProblem::server_message(&body));
+        let bytes = read_body(resp).await?;
+        let problem = LayerProblem::server_message(&String::from_utf8_lossy(&bytes));
+        tracing::warn!("WMS error for layer={layer_name}: {problem:?}");
+        return Err(problem);
     }
 
     read_body(resp).await
@@ -187,11 +215,23 @@ async fn get_map(
 
 /// The body of a successful tile response; a connection that drops mid-body is
 /// a network problem.
-async fn read_body(resp: reqwest::Response) -> Result<Vec<u8>, LayerProblem> {
-    resp.bytes().await.map(|b| b.to_vec()).map_err(|e| {
+async fn read_body(mut resp: reqwest::Response) -> Result<Vec<u8>, LayerProblem> {
+    let oversized = || LayerProblem::ServerMessage("Tile exceeds the size limit".into());
+    let length = resp.content_length().unwrap_or_default();
+    if length > MAX_TILE_BYTES as u64 {
+        return Err(oversized());
+    }
+    let mut body = Vec::with_capacity(length as usize);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
         tracing::warn!("tile body read failed: {e}");
         LayerProblem::Network
-    })
+    })? {
+        if chunk.len() > MAX_TILE_BYTES - body.len() {
+            return Err(oversized());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 pub(crate) fn xyz_to_quadkey(z: u32, x: u32, y: u32) -> String {

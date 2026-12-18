@@ -181,6 +181,7 @@ fn a_group_keeps_its_encoded_remote_tiles_within_the_byte_budget() {
     for x in 0..u32::try_from(tiles).expect("tile count") {
         put_remote_cached(
             &group.state,
+            group.generation(),
             1,
             12,
             x,
@@ -258,4 +259,100 @@ fn a_layer_leaving_a_group_takes_its_health_with_it() {
     let moved = group.add_unavailable_layer(source(), "Moved".into(), missing);
     assert!(group.take_layer(moved).is_some());
     assert_eq!(group.layer_health(moved), LayerHealth::default());
+}
+
+#[test]
+fn a_source_edit_during_fetch_rejects_stale_cache_inserts() {
+    runtime().block_on(async {
+        let group = Arc::new(group_server().await);
+        let edit = Arc::clone(&group);
+        let (upstream, _running) = serve(Router::new().route(
+            "/tile",
+            get(move || async move {
+                edit.update_apple_url(0, "https://tiles.example.org/{z}/{x}/{y}.png".into());
+                png_tile()
+            }),
+        ))
+        .await;
+        let url = format!("http://127.0.0.1:{upstream}/tile");
+        let id = group.add_xyz_layer_with_kind(url, "Imagery".into(), LayerKind::Apple);
+        assert_eq!(id, 0);
+        get_tile(&group, IMAGE_X).await;
+        assert!(!group.state.render_cache.contains(&(TEST_Z, IMAGE_X, 0)));
+        assert!(get_remote_cached(&group.state, id, TEST_Z, IMAGE_X, 0).is_none());
+    });
+}
+
+#[test]
+fn only_the_preview_retries_an_incomplete_composite() {
+    runtime().block_on(async {
+        let (upstream, _running) = upstream().await;
+        let group = group_server().await;
+        for x in [IMAGE_X, REFUSED_X] {
+            let url = format!("http://127.0.0.1:{upstream}/{TEST_Z}/{x}/0");
+            group.add_xyz_layer_with_kind(url, "Imagery".into(), LayerKind::Xyz);
+        }
+        let url = format!("http://127.0.0.1:{}/{TEST_Z}/0/0", group.port);
+        let client = reqwest::Client::new();
+        let nimby = client.get(&url).send().await.expect("NIMBY");
+        assert_eq!(nimby.status(), StatusCode::OK);
+        let bytes = nimby.bytes().await.expect("partial composite");
+        assert_eq!(
+            image::load_from_memory(&bytes)
+                .expect("png")
+                .to_rgba8()
+                .get_pixel(0, 0)[3],
+            255
+        );
+        let preview = client
+            .get(url)
+            .header(PREVIEW_HEADER, PREVIEW_HEADER_VALUE)
+            .send()
+            .await
+            .expect("preview");
+        assert_eq!(preview.status(), StatusCode::BAD_GATEWAY);
+    });
+}
+
+#[test]
+fn a_sign_in_page_is_not_a_successful_tile() {
+    runtime().block_on(async {
+        let (upstream, _running) = upstream().await;
+        let group = group_server().await;
+        let url = format!("http://127.0.0.1:{upstream}/{{z}}/{{x}}/{{y}}");
+        let id = group.add_xyz_layer_with_kind(url, "Topo".into(), LayerKind::Xyz);
+        get_path(&group, &format!("/{TEST_Z}/0/{NOT_AN_IMAGE_Y}"), false).await;
+        assert!(matches!(
+            group.layer_health(id).problem,
+            Some(LayerProblem::ServerMessage(_))
+        ));
+        get_tile(&group, MISSING_X).await;
+        assert_eq!(
+            group.layer_health(id).problem,
+            Some(LayerProblem::NoTilesHere)
+        );
+    });
+}
+
+#[test]
+fn parallel_oversized_chunked_responses_are_rejected() {
+    runtime().block_on(async {
+        let (port, _running) = serve(Router::new().route(
+            "/large",
+            get(|| async {
+                const CHUNK_SIZE: usize = 64 * 1024;
+                let chunk = Bytes::from(vec![0; CHUNK_SIZE]);
+                let chunks = (0..=fetch::MAX_TILE_BYTES / CHUNK_SIZE)
+                    .map(move |_| Ok::<_, std::io::Error>(chunk.clone()));
+                axum::body::Body::from_stream(futures::stream::iter(chunks))
+            }),
+        ))
+        .await;
+        let client = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{port}/large");
+        let requests = (0..=RENDER_SLOTS).map(|_| fetch_xyz_tile(&client, &url, 0, 0, 0));
+        for result in futures::future::join_all(requests).await {
+            assert!(matches!(result, Err(LayerProblem::ServerMessage(_))));
+        }
+    });
 }

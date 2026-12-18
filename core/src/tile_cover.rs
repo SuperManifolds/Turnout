@@ -187,10 +187,17 @@ struct TileRange {
 }
 
 impl TileRange {
-    /// Whether the tile's cell overlaps the range with positive area.
+    /// A point or line on a tile edge draws into both adjacent cells.
     fn contains(&self, id: TileId) -> bool {
         let (x, y) = (f64::from(id.x), f64::from(id.y));
-        x < self.east && x + 1.0 > self.west && y < self.south && y + 1.0 > self.north
+        let overlaps = |cell: f64, start: f64, end: f64| {
+            if start == end {
+                cell <= start && start <= cell + 1.0
+            } else {
+                cell < end && cell + 1.0 > start
+            }
+        };
+        overlaps(x, self.west, self.east) && overlaps(y, self.north, self.south)
     }
 }
 
@@ -553,6 +560,29 @@ mod tests {
             placed
                 .iter()
                 .all(|p| p.id.y < 8 && p.rect.y >= SCREENS[0].height / 2.0)
+        );
+    }
+
+    #[test]
+    fn a_point_at_zero_longitude_and_latitude_covers_all_touching_tiles() {
+        let grid = TileGrid {
+            bounds: Some(LngLatBounds {
+                west: 0.,
+                south: 0.,
+                east: 0.,
+                north: 0.,
+            }),
+            ..RASTER_256
+        };
+        let placed = cover(
+            &camera_at(0., 0., 2.),
+            SCREENS[0],
+            &grid,
+            LevelPolicy::Round,
+        );
+        assert_eq!(
+            ids(&placed),
+            HashSet::from([(3, 3), (3, 4), (4, 3), (4, 4)].map(|(x, y)| TileId { z: 3, x, y }))
         );
     }
 

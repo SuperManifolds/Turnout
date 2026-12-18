@@ -104,7 +104,8 @@ fn linux_launch_options(script: &Path) -> String {
 /// The wrapper script: start Turnout detached, then exec the game command.
 #[cfg(any(target_os = "linux", test))]
 fn linux_wrapper(exe: &str) -> String {
-    format!("#!/bin/sh\n\"{exe}\" &\nexec \"$@\"\n")
+    let quoted = exe.replace('\'', "'\\''");
+    format!("#!/bin/sh\n'{quoted}' &\nexec \"$@\"\n")
 }
 
 /// The program Steam should start. Run from an `AppImage`, `current_exe()` is a
@@ -230,7 +231,16 @@ mod tests {
         );
         assert_eq!(
             linux_wrapper("/usr/bin/turnout-tauri"),
-            "#!/bin/sh\n\"/usr/bin/turnout-tauri\" &\nexec \"$@\"\n"
+            "#!/bin/sh\n'/usr/bin/turnout-tauri' &\nexec \"$@\"\n"
+        );
+    }
+
+    #[test]
+    fn linux_wrapper_quotes_the_entire_appimage_path() {
+        let script = linux_wrapper(r#"/home/jameson/Turnout's "$HOME" `date`.AppImage"#);
+        assert_eq!(
+            script.lines().nth(1),
+            Some(r#"'/home/jameson/Turnout'\''s "$HOME" `date`.AppImage' &"#)
         );
     }
 

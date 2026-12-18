@@ -92,7 +92,7 @@ pub(super) struct SavedGroup {
     layers: Vec<SavedLayer>,
     /// The layers it can't, each at its stored index.
     pub(super) held_layers: Vec<HeldEntry>,
-    /// The entry as stored, written back unchanged when the group can't be served.
+    /// Raw fields to preserve alongside the assigned id when the port is blocked.
     pub(super) raw: Value,
 }
 
@@ -470,13 +470,21 @@ pub(super) fn snapshot(state: &OverlayState) -> (Vec<Value>, u32) {
     (interleave(live, &held), next)
 }
 
-pub(super) fn save_groups(state: &OverlayState, store: &dyn SettingsStore) {
+/// Serialize snapshot through publication, without holding the live groups
+/// lock over disk I/O. Every edit retries the entire current snapshot.
+pub(super) fn save_groups(state: &OverlayState, store: &dyn SettingsStore) -> super::OverlayStatus {
+    let _saving = state.saving.lock().unpoison();
     let (groups, next_id) = snapshot(state);
-    store.set(STORE_KEY, Value::Array(groups));
-    store.set(NEXT_ID_KEY, serde_json::json!(next_id));
-    if let Err(e) = store.save() {
-        tracing::error!("failed to persist overlays: {e}");
-    }
+    store.set_pair([
+        (STORE_KEY, Value::Array(groups)),
+        (NEXT_ID_KEY, Value::from(next_id)),
+    ]);
+    let error = store.save().err().map(|reason| {
+        tracing::error!("failed to persist overlays: {reason}");
+        format!("Map changes are active but not saved: {reason}. Edit a source to retry.")
+    });
+    *state.save_error.lock().unpoison() = error;
+    super::get_overlay_status(state)
 }
 
 pub(super) fn load_saved(store: &dyn SettingsStore) -> StoredOverlays {

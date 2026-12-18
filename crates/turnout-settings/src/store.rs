@@ -1,8 +1,9 @@
 //! The one store over `settings.json`: a flat JSON object kept in memory, with
 //! set-then-save semantics, written atomically and with every key preserved.
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Map, Value};
@@ -19,6 +20,7 @@ const UNREADABLE_SUFFIX: &str = "unreadable";
 /// kept and written back unchanged.
 pub struct Store {
     path: PathBuf,
+    read_only_reason: Option<String>,
     values: Mutex<Map<String, Value>>,
     /// Serializes saves, so an older snapshot never lands after a newer one.
     writing: Mutex<()>,
@@ -26,20 +28,30 @@ pub struct Store {
 
 impl Store {
     /// Opens the store at `path` and applies the migrations, saving when one
-    /// changes something. A missing file is an empty store. A file that can't
-    /// be read is copied aside (`settings.json.unreadable`) and the store starts
-    /// empty, so the next save can't destroy what it held.
+    /// changes something. A malformed file must be backed up before writing.
+    /// Read or backup errors leave the store read-only for this session.
     #[must_use]
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let mut values = read_values(&path);
+        let (mut values, read_only_reason) = match read_values(&path) {
+            Ok(values) => (values, None),
+            Err(error) => {
+                let reason = format!("Settings at {} are read-only: {error}", path.display());
+                tracing::warn!("{reason}");
+                (Map::new(), Some(reason))
+            }
+        };
         let migrated = migrate::apply(&mut values);
         let store = Self {
             path,
+            read_only_reason,
             values: Mutex::new(values),
             writing: Mutex::new(()),
         };
-        if migrated && let Err(e) = store.save() {
+        if migrated
+            && store.read_only_reason.is_none()
+            && let Err(e) = store.save()
+        {
             tracing::warn!("could not save the migrated settings: {e}");
         }
         store
@@ -62,6 +74,11 @@ impl Store {
         self.values().insert(key.to_owned(), value);
     }
 
+    /// Publishes related values together so every snapshot and save sees a complete update.
+    pub fn set_many(&self, entries: impl IntoIterator<Item = (String, Value)>) {
+        self.values().extend(entries);
+    }
+
     /// Every key and value, as the next save would write them.
     #[must_use]
     pub fn snapshot(&self) -> Map<String, Value> {
@@ -71,6 +88,9 @@ impl Store {
     /// Writes every key to the file: a temporary file beside it, flushed to
     /// disk, then renamed over it, so a crash mid-save leaves the old file.
     pub fn save(&self) -> std::io::Result<()> {
+        if let Some(reason) = &self.read_only_reason {
+            return Err(io::Error::other(reason.clone()));
+        }
         let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         let bytes = serde_json::to_vec_pretty(&*self.values()).map_err(std::io::Error::other)?;
         write_atomically(&self.path, &bytes)
@@ -81,35 +101,27 @@ impl Store {
     }
 }
 
-/// The settings object at `path`. Empty when there is no file, and empty with
-/// the file copied aside when it isn't a JSON object.
-fn read_values(path: &Path) -> Map<String, Value> {
+fn read_values(path: &Path) -> io::Result<Map<String, Value>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Map::new(),
-        Err(e) => {
-            tracing::warn!("could not read the settings at {}: {e}", path.display());
-            keep_unreadable(path);
-            return Map::new();
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(e),
     };
     if let Ok(Value::Object(values)) = serde_json::from_slice::<Value>(&bytes) {
-        return values;
+        return Ok(values);
     }
-    tracing::warn!(
-        "the settings at {} are not a JSON object; starting empty",
-        path.display()
-    );
-    keep_unreadable(path);
-    Map::new()
-}
-
-/// Copies an unreadable settings file aside before anything overwrites it.
-fn keep_unreadable(path: &Path) {
     let copy = with_suffix(path, UNREADABLE_SUFFIX);
-    if let Err(e) = std::fs::copy(path, &copy) {
-        tracing::warn!("could not keep a copy of the unreadable settings: {e}");
-    }
+    write_new(&copy, &bytes).map_err(|e| {
+        io::Error::other(format!(
+            "can't back up malformed settings to {}: {e}",
+            copy.display()
+        ))
+    })?;
+    tracing::warn!(
+        "malformed settings saved to {}, starting empty",
+        copy.display()
+    );
+    Ok(Map::new())
 }
 
 /// `path` with `.suffix` appended to its file name.
@@ -120,16 +132,39 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Create a private file without following links or replacing an earlier backup.
+fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if result.is_err() {
+        remove_partial(path);
+    }
+    result
+}
+
+fn remove_partial(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) {
+        tracing::warn!("could not clean up {}: {e}", path.display());
+    }
+}
+
+fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let temp = with_suffix(path, TEMP_SUFFIX);
-    let mut file = std::fs::File::create(&temp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&temp, path)
+    let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let temp = with_suffix(path, &format!("{TEMP_SUFFIX}.{}.{id}", std::process::id()));
+    write_new(&temp, bytes)?;
+    std::fs::rename(&temp, path).inspect_err(|_| remove_partial(&temp))
 }
 
 #[cfg(test)]
@@ -148,6 +183,57 @@ mod tests {
 
     fn on_disk(path: &Path) -> Value {
         serde_json::from_slice(&std::fs::read(path).expect("read back")).expect("valid JSON")
+    }
+
+    #[test]
+    fn failed_backup_keeps_malformed_settings_read_only() {
+        let (_dir, path) = seeded("{\"map_theme\":");
+        std::fs::create_dir(with_suffix(&path, UNREADABLE_SUFFIX)).expect("block backup");
+        let store = Store::open(&path);
+        store.set("map_theme", json!("light"));
+        assert!(store.save().is_err());
+        assert_eq!(
+            std::fs::read_to_string(path).expect("original"),
+            "{\"map_theme\":"
+        );
+    }
+
+    #[test]
+    fn malformed_settings_never_overwrite_an_earlier_backup() {
+        let (_dir, path) = seeded("{");
+        let backup = with_suffix(&path, UNREADABLE_SUFFIX);
+        std::fs::write(&backup, "[1]").expect("previous backup");
+        let store = Store::open(&path);
+        assert_eq!(std::fs::read_to_string(backup).expect("backup"), "[1]");
+        assert!(store.save().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_saves_keep_settings_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, path) = seeded(FIXTURE);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("private");
+        let store = Store::open(&path);
+        for _ in 0..2 {
+            store.save().expect("save");
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saves_do_not_follow_temporary_symlinks() {
+        let (dir, path) = seeded(FIXTURE);
+        let other = dir.path().join("sources.json");
+        std::fs::write(&other, "[]").expect("other file");
+        std::os::unix::fs::symlink(&other, with_suffix(&path, TEMP_SUFFIX)).expect("symlink");
+        Store::open(&path).save().expect("save");
+        assert_eq!(std::fs::read_to_string(other).expect("other"), "[]");
     }
 
     #[test]

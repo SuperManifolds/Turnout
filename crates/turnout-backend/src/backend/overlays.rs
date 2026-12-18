@@ -275,7 +275,7 @@ impl Backend {
         )
     }
 
-    /// Removes a layer, and its group when that leaves the group empty.
+    /// Removes a layer, keeping its group and port even when the group is empty.
     pub fn remove_layer(&self, group_id: u32, layer_id: u32) -> OverlayStatus {
         overlay::remove_overlay(
             &self.inner.overlays,
