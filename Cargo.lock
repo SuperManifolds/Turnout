@@ -11646,10 +11646,12 @@ dependencies = [
  "gpui",
  "gpui-kit",
  "semver",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "tray-icon",
+ "turnout-core",
  "turnout-updater",
  "windows-sys 0.61.2",
 ]
