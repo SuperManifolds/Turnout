@@ -10,11 +10,11 @@ use turnout_app::ui::sources::backend::{
     AppleAvailability, CartoMetroCity, Direction, HeldEntry, LayerInfo, LayerKind, LayerProblem,
     NewLayer, NimbyActivity, ServiceKind, ServiceMap, SourceInfo, SourcesBackend, SourcesSnapshot,
 };
+use turnout_backend::TemplateKind;
 use turnout_backend::activity::{SourceActivity, SourceKey};
 use turnout_backend::error::CommandResult;
 use turnout_backend::overlay::{GroupInfo, OverlayStatus};
 use turnout_backend::tile_server;
-use turnout_backend::{Server, TemplateKind};
 
 use super::Facade;
 
@@ -224,20 +224,17 @@ fn direction_of(direction: Direction) -> turnout_backend::Direction {
 /// added.
 fn snapshot(facade: &Facade, status: &OverlayStatus) -> SourcesSnapshot {
     let activity = facade.nimby_activity();
-    let sources = status
+    let mut sources: Vec<_> = status
         .groups
         .iter()
         .map(|group| source(group, &activity))
         .collect();
-    let held_sources = facade
-        .server_problems()
-        .into_iter()
-        .filter(|problem| matches!(problem.server, Server::Group(_)))
-        .map(|problem| HeldEntry {
-            summary: format!("Port {} isn't free: {}", problem.port, problem.reason),
-        })
-        .chain(held_entries("Map source", status.held_group_count))
-        .collect();
+    for waiting in &status.waiting {
+        let mut card = source(&waiting.group, &activity);
+        card.nimby = NimbyActivity::WaitingForPort(waiting.port);
+        sources.insert(waiting.index, card);
+    }
+    let held_sources = held_entries("Map source", status.held_group_count).collect();
     SourcesSnapshot {
         sources,
         held_sources,
@@ -276,6 +273,10 @@ fn layer(layer: &turnout_backend::overlay::LayerInfo) -> LayerInfo {
         visible: layer.visible,
         opacity: layer.opacity,
         bbox: layer.bbox,
+        city_view: layer
+            .source_url
+            .as_deref()
+            .and_then(turnout_backend::cartometro::city_view),
         problem: layer
             .problem
             .clone()
@@ -395,5 +396,24 @@ mod tests {
         let then = SystemTime::now() - Duration::from_secs(90);
         assert_eq!(instant(then), instant(then));
         assert!(instant(then) < Instant::now());
+    }
+
+    #[test]
+    fn a_saved_paris_link_zooms_to_the_city() {
+        let mut map = turnout_backend::overlay::LayerInfo {
+            id: 1,
+            name: "My metro".into(),
+            kind: tile_server::LayerKind::Xyz,
+            visible: true,
+            opacity: 1.0,
+            bbox: [-180., -85., 180., 85.],
+            problem: None,
+            source_url: Some("http://127.0.0.1:17972/metro-paris/{z}/{x}/{y}.png".into()),
+        };
+        let (center, zoom) = layer(&map).city_view.expect("Paris camera");
+        assert!((center[0] - 2.3476).abs() < 0.001 && (center[1] - 48.858).abs() < 0.001);
+        assert_eq!(zoom, 18);
+        map.source_url = Some("https://tiles.example.org/metro-paris/{z}/{x}/{y}.png".into());
+        assert!(layer(&map).city_view.is_none());
     }
 }

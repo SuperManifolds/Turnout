@@ -452,6 +452,18 @@ pub(super) fn saved_layer(layer: &tile_server::Layer) -> Option<SavedLayer> {
     })
 }
 
+pub(super) fn layer_values(handle: &tile_server::ServerHandle) -> Vec<Value> {
+    handle
+        .state
+        .layers
+        .read()
+        .unpoison()
+        .iter()
+        .filter_map(saved_layer)
+        .map(|layer| serde_json::json!(layer))
+        .collect()
+}
+
 /// `overlay_groups` as it is saved: every live group with its held layers back in
 /// place, and the held groups back in theirs; plus the id high-water mark.
 pub(super) fn snapshot(state: &OverlayState) -> (Vec<Value>, u32) {
@@ -459,9 +471,17 @@ pub(super) fn snapshot(state: &OverlayState) -> (Vec<Value>, u32) {
     let live: Vec<Value> = groups
         .iter()
         .map(|g| {
-            let layers = g.handle.state.layers.read().unpoison();
-            let saved: Vec<Value> = layers.iter().filter_map(saved_layer).map(|l| serde_json::json!(l)).collect();
-            serde_json::json!({ "id": g.id, "name": g.name, "layers": interleave(saved, &g.held_layers) })
+            let saved = layer_values(&g.handle);
+            let mut entry = g.waiting.as_ref().map_or(Value::Null, |w| w.raw.clone());
+            entry["id"] = g.id.into();
+            entry["name"] = g.name.clone().into();
+            if g.waiting
+                .as_ref()
+                .is_none_or(|w| w.restored_layers != saved)
+            {
+                entry["layers"] = Value::Array(interleave(saved, &g.held_layers));
+            }
+            entry
         })
         .collect();
     drop(groups);

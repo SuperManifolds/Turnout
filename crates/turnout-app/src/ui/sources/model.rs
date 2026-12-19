@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::backend::{
     AppleAvailability, CartoMetroCity, LayerKind, LayerProblem, NewLayer, NimbyActivity,
-    ServiceKind, SourcesSnapshot,
+    ServiceKind, ServiceMap, SourcesSnapshot,
 };
 use super::copy;
 
@@ -28,7 +28,7 @@ const RECENT: Duration = Duration::from_mins(10);
 #[must_use]
 pub fn kind_label(kind: LayerKind) -> &'static str {
     match kind {
-        LayerKind::Kmz => "KMZ",
+        LayerKind::Kmz => "KML/KMZ",
         LayerKind::Shp => "Shapefile",
         LayerKind::GeoJson => "GeoJSON",
         LayerKind::Wms => "WMS",
@@ -159,6 +159,10 @@ pub fn nimby_status(activity: NimbyActivity, now: Instant) -> NimbyStatus {
         text: text.to_owned(),
     };
     match activity {
+        NimbyActivity::WaitingForPort(port) => status(
+            StatusDot::Amber,
+            &format!("Not served. Port {port} is busy. Retrying."),
+        ),
         NimbyActivity::NotSeen => status(StatusDot::Hollow, copy::NIMBY_NOT_SEEN),
         NimbyActivity::OpenedLink => status(StatusDot::Half, copy::NIMBY_OPENED),
         NimbyActivity::SomeFailed => status(StatusDot::Amber, copy::NIMBY_FAILED),
@@ -204,7 +208,8 @@ pub fn problem_count(snapshot: &SourcesSnapshot) -> usize {
         .sources
         .iter()
         .map(|source| {
-            source.held_layers.len()
+            usize::from(matches!(source.nimby, NimbyActivity::WaitingForPort(_)))
+                + source.held_layers.len()
                 + source
                     .layers
                     .iter()
@@ -371,6 +376,19 @@ pub fn cartometro_layer(city: &CartoMetroCity) -> NewLayer {
     }
 }
 
+/// A WMS may use short scale codes as ids and descriptive titles.
+pub fn filter_maps<'a>(
+    maps: &'a [ServiceMap],
+    query: &str,
+) -> impl Iterator<Item = &'a ServiceMap> {
+    let query = query.trim().to_lowercase();
+    maps.iter().filter(move |map| {
+        query.is_empty()
+            || map.title.to_lowercase().contains(&query)
+            || map.id.to_lowercase().contains(&query)
+    })
+}
+
 /// Cities whose name contains `query`, ignoring case.
 #[must_use]
 pub fn filter_cities<'a>(cities: &'a [CartoMetroCity], query: &str) -> Vec<&'a CartoMetroCity> {
@@ -436,6 +454,9 @@ pub fn file_layer(path: &Path) -> Result<NewLayer, String> {
         .extension()
         .and_then(|e| e.to_str())
         .map_or_else(String::new, str::to_ascii_lowercase);
+    if extension == "zip" {
+        return Err("Unzip the Shapefile and pick the .shp file.".into());
+    }
     if !FILE_EXTENSIONS.contains(&extension.as_str()) {
         return Err(format!(
             "{} {}. {}",
@@ -472,6 +493,7 @@ mod tests {
             visible: true,
             opacity: 1.0,
             bbox: [10.6, 59.8, 10.9, 60.0],
+            city_view: None,
             problem,
         }
     }
@@ -669,5 +691,39 @@ mod tests {
     fn percent_rounds() {
         assert_eq!(percent(0.456), "46%");
         assert_eq!(percent(1.2), "100%");
+    }
+
+    #[test]
+    fn kml_badge_covers_both_file_formats() {
+        assert_eq!(kind_label(LayerKind::Kmz), "KML/KMZ");
+    }
+
+    #[test]
+    fn zipped_shapefile_has_an_extraction_hint() {
+        let message = file_layer(Path::new("Oslo-shp.zip")).expect_err("unzip first");
+        assert!(message.contains("Unzip") && message.contains(".shp"));
+    }
+
+    #[test]
+    fn map_filter_matches_service_ids_and_titles() {
+        let maps = [
+            ServiceMap {
+                id: "N5000".into(),
+                title: "Railways".into(),
+            },
+            ServiceMap {
+                id: "N2000".into(),
+                title: "Roads".into(),
+            },
+        ];
+        assert_eq!(
+            filter_maps(&maps, " n5 ").next().expect("id").title,
+            "Railways"
+        );
+        assert_eq!(
+            filter_maps(&maps, "ROAD").next().expect("title").id,
+            "N2000"
+        );
+        assert_eq!(filter_maps(&maps, "boats").count(), 0);
     }
 }

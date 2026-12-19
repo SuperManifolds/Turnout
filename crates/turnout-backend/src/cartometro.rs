@@ -378,7 +378,30 @@ pub async fn autostart(state: &CartoMetroState) -> CommandResult<u16> {
 pub async fn start_cartometro(state: &CartoMetroState) -> CommandResult<CartoMetroInfo> {
     let port = ensure_running(state).await?;
 
-    let mut cities: Vec<CityInfo> = load_cities()
+    let mut cities = city_catalog(port);
+    cities.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(CartoMetroInfo {
+        base_url: format!("http://127.0.0.1:{port}"),
+        cities,
+    })
+}
+
+/// Match the persisted XYZ template, independent of the layer's display name.
+#[must_use]
+pub fn city_view(url: &str) -> Option<([f64; 2], u32)> {
+    static CITIES: std::sync::LazyLock<HashMap<String, CityInfo>> =
+        std::sync::LazyLock::new(|| {
+            city_catalog(PREFERRED_PORT)
+                .into_iter()
+                .map(|city| (city.tile_url.clone(), city))
+                .collect()
+        });
+    let city = CITIES.get(url)?;
+    Some((city.center, city.max_zoom))
+}
+
+fn city_catalog(port: u16) -> Vec<CityInfo> {
+    load_cities()
         .into_iter()
         .map(|(slug, c)| {
             let (min_zoom, max_zoom) = c.std_zoom_range();
@@ -392,10 +415,7 @@ pub async fn start_cartometro(state: &CartoMetroState) -> CommandResult<CartoMet
                 slug,
             }
         })
-        .collect();
-    cities.sort_by(|a, b| a.name.cmp(&b.name));
-
-    Ok(CartoMetroInfo { base_url: format!("http://127.0.0.1:{port}"), cities })
+        .collect()
 }
 
 /// Stops the proxy if it is running.

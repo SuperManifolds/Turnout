@@ -413,3 +413,130 @@ fn parallel_oversized_chunked_responses_are_rejected() {
         }
     });
 }
+
+fn oslo_area(group: &ServerHandle) {
+    let data = turnout_core::geojson_reader::parse_geojson(
+        r#"{"type":"Polygon","coordinates":[
+            [[10.74,59.905],[10.76,59.905],[10.76,59.915],[10.74,59.915],[10.74,59.905]],
+            [[10.748,59.908],[10.75,59.908],[10.75,59.91],[10.748,59.91],[10.748,59.908]]
+        ]}"#,
+    )
+    .expect("Oslo area");
+    group
+        .add_kmz_layer(data, None, LayerKind::GeoJson)
+        .expect("area layer");
+}
+
+#[test]
+fn polygon_interior_tiles_fill_and_keep_their_holes() {
+    runtime().block_on(async {
+        let group = group_server().await;
+        oslo_area(&group);
+        let url = format!("http://127.0.0.1:{}/16/34724/19064", group.port);
+        let bytes = reqwest::get(url)
+            .await
+            .expect("tile")
+            .bytes()
+            .await
+            .expect("PNG");
+        let tile = image::load_from_memory(&bytes).expect("image").into_rgba8();
+        assert!(tile.get_pixel(0, 0)[3] > 0);
+        let (x, y) = turnout_core::geo::latlon_to_tile_pixel(59.909, 10.749, 16, 34724, 19064);
+        assert_eq!(tile.get_pixel(x as u32, y as u32)[3], 0);
+    });
+}
+
+#[test]
+fn group_tilejson_covers_future_maps() {
+    runtime().block_on(async {
+        let group = group_server().await;
+        oslo_area(&group);
+        let url = format!("http://127.0.0.1:{}/tilejson.json", group.port);
+        let json = reqwest::get(url)
+            .await
+            .expect("metadata")
+            .text()
+            .await
+            .expect("JSON");
+        let metadata: serde_json::Value = serde_json::from_str(&json).expect("TileJSON");
+        assert_eq!(metadata["bounds"], serde_json::json!(WEB_MERCATOR_EXTENT));
+    });
+}
+
+#[test]
+fn no_content_outside_a_city_is_not_a_broken_layer() {
+    runtime().block_on(async {
+        let (port, _running) =
+            serve(Router::new().route("/metro", get(async || StatusCode::NO_CONTENT))).await;
+        let group = group_server().await;
+        let id = group.add_xyz_layer_with_kind(
+            format!("http://127.0.0.1:{port}/metro"),
+            "Paris".into(),
+            LayerKind::Xyz,
+        );
+        get_tile(&group, IMAGE_X).await;
+        assert_eq!(group.layer_health(id).problem, None);
+        get_path(&group, "/2/1/0", true).await;
+    });
+}
+
+#[test]
+fn unavailable_layer_does_not_retry_each_tile() {
+    runtime().block_on(async {
+        let requests = Arc::new(AtomicU32::new(0));
+        let count = requests.clone();
+        let (port, _running) = serve(Router::new().route(
+            "/map",
+            get(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                async { StatusCode::SERVICE_UNAVAILABLE }
+            }),
+        ))
+        .await;
+        let group = group_server().await;
+        let id = group.add_xyz_layer_with_kind(
+            format!("http://127.0.0.1:{port}/map"),
+            "Survey".into(),
+            LayerKind::Xyz,
+        );
+        get_tile(&group, IMAGE_X).await;
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert_eq!(group.layer_health(id).problem, Some(LayerProblem::Network));
+        get_tile(&group, MISSING_X).await;
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+    });
+}
+
+#[test]
+fn first_apple_tile_waits_for_refreshed_url() {
+    runtime().block_on(async {
+        let (port, _running) = upstream().await;
+        let group = group_server().await;
+        let (ready, pending) = watch::channel(false);
+        group.state.apple_ready.set(pending).expect("install gate");
+        let id = group.add_xyz_layer_with_kind(
+            format!("http://127.0.0.1:{port}/2/2/0"),
+            "Apple".into(),
+            LayerKind::Apple,
+        );
+        let mut tile = std::pin::pin!(serve_tile(
+            Path((2, 0, 0)),
+            State(group.state.clone()),
+            HeaderMap::new()
+        ));
+        assert!(futures::poll!(&mut tile).is_pending());
+        group.update_apple_url(id, format!("http://127.0.0.1:{port}/2/0/0"));
+        ready.send_replace(true);
+        let response = tile.await.into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), fetch::MAX_TILE_BYTES)
+            .await
+            .expect("PNG");
+        assert_eq!(
+            image::load_from_memory(&bytes)
+                .expect("image")
+                .into_rgba8()
+                .get_pixel(0, 0)[3],
+            255
+        );
+    });
+}

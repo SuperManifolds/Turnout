@@ -180,6 +180,15 @@ impl MainWindow {
                     map.update(cx, |map, cx| map.fit_bounds(bounds, cx));
                 }
             }
+            SourcesEvent::ZoomCity([lng, lat], zoom) => {
+                if let Some(map) = &self.map {
+                    let center = turnout_core::web_mercator::LngLat {
+                        lng: *lng,
+                        lat: *lat,
+                    };
+                    map.update(cx, |map, cx| map.fly_to(center, f64::from(*zoom), cx));
+                }
+            }
             SourcesEvent::OpenSettings => {
                 super::settings::show(SettingsCategory::MapData, cx);
             }

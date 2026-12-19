@@ -59,7 +59,8 @@ const LAYER_FETCHES: usize = 2;
 const MBTILES_CONN_CACHE: usize = 16;
 pub const PREFERRED_PORT: u16 = 17853;
 pub(crate) const MAX_ZOOM: u8 = 22;
-const HTTP_TIMEOUT_SECS: u64 = 15;
+const HTTP_TIMEOUT_SECS: u64 = 8;
+const TILE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Substring unique to Apple's satellite tile host, used to tell a satellite Apple
 /// layer from a standard-map one when a layer is added.
 pub const APPLE_SAT_MARKER: &str = "sat-cdn";
@@ -175,7 +176,11 @@ impl SourceDef {
 /// rebuild Apple's URL from credentials).
 pub enum RuntimeData {
     /// Parsed geometry + rasterized ground overlays for a file layer.
-    File { data: OverlayData, images: Vec<DecodedImage> },
+    File {
+        data: OverlayData,
+        images: Vec<DecodedImage>,
+        bounds: Vec<[f64; 4]>,
+    },
     /// The live tokenized Apple tile URL.
     Apple { url_template: String },
 }
@@ -212,6 +217,8 @@ enum LayerTile {
 }
 
 pub struct TileState {
+    /// Restored Apple groups wait for the initial refresh before snapshotting URLs.
+    pub(crate) apple_ready: std::sync::OnceLock<watch::Receiver<bool>>,
     pub(crate) layers: RwLock<Vec<Layer>>,
     /// Every source edit invalidates in-flight composites and upstream results.
     generation: AtomicU64,
@@ -247,6 +254,13 @@ pub struct ServerHandle {
 }
 
 impl ServerHandle {
+    /// Attach the listener to the same state, including edits made while waiting.
+    pub(crate) fn try_serve(&mut self) -> std::io::Result<()> {
+        let listener = server_core::bind_reusable(self.port)?;
+        self.shutdown_tx = server_core::spawn_with_shutdown(listener, router(self.state.clone()));
+        Ok(())
+    }
+
     /// Adds a KMZ/Shp/GeoJson layer, returning its new id, or `None` when the file
     /// carries no drawable geometry (no bounding box) and nothing was added.
     #[must_use]
@@ -513,14 +527,12 @@ fn router(state: Arc<TileState>) -> Router {
         .with_state(state)
 }
 
-/// A handle with layer state and no listener, for tests of the layer and
-/// persistence logic that must not bind ports.
-#[cfg(test)]
+/// A group whose fixed port is unavailable can still be edited and saved.
 pub(crate) fn detached(port: u16) -> ServerHandle {
     let (shutdown_tx, _) = watch::channel(false);
     ServerHandle {
         port,
-        state: new_state(port, own_remote_cache()),
+        state: new_state(port, Arc::clone(&REMOTE_CACHE)),
         shutdown_tx,
     }
 }
@@ -533,6 +545,7 @@ fn own_remote_cache() -> Arc<Mutex<RemoteCache>> {
 
 fn new_state(port: u16, remote_cache: Arc<Mutex<RemoteCache>>) -> Arc<TileState> {
     Arc::new(TileState {
+        apple_ready: std::sync::OnceLock::new(),
         layers: RwLock::new(Vec::new()),
         generation: AtomicU64::new(0),
         runtime: RwLock::new(HashMap::new()),
@@ -547,7 +560,7 @@ fn new_state(port: u16, remote_cache: Arc<Mutex<RemoteCache>>) -> Arc<TileState>
         http: reqwest::Client::builder()
             .user_agent(server_core::USER_AGENT)
             .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
-            .connect_timeout(server_core::CONNECT_TIMEOUT)
+            .connect_timeout(TILE_CONNECT_TIMEOUT)
             .build()
             .unwrap_or_default(),
         mbtiles_conns: server_core::lru_cache(MBTILES_CONN_CACHE),
@@ -631,7 +644,8 @@ async fn serve_tilejson(
         "tiles": [tile_url],
         "minzoom": min_zoom,
         "maxzoom": max_zoom,
-        "bounds": bounds,
+        // NIMBY reads this once per process. New layers can be anywhere.
+        "bounds": WEB_MERCATOR_EXTENT,
         "center": [center_lon, center_lat, 10],
         "format": "png",
         "scheme": "xyz",
@@ -661,6 +675,18 @@ async fn serve_tile(
         return (StatusCode::OK, [("content-type", "image/png")], png);
     }
 
+    if let Some(ready) = state.apple_ready.get()
+        && !*ready.borrow()
+        && state
+            .layers
+            .read()
+            .unpoison()
+            .iter()
+            .any(|l| l.visible && l.kind() == LayerKind::Apple)
+    {
+        // No render permit or layer lock is held while the key is fetched.
+        let _ = ready.clone().wait_for(|done| *done).await;
+    }
     let _slot = RENDER_PERMITS
         .acquire()
         .await
@@ -796,19 +822,27 @@ async fn remote_layer_tile(
     if let Some(cached) = get_remote_cached(state, id, z, x, y) {
         return decode(&cached);
     }
+    if let Some(health) = state.health.lock().unpoison().get_mut(&id) {
+        health.allow_fetch(std::time::Instant::now())?;
+    }
     let client = &state.http;
     let fetched = match req {
-        RemoteReq::Wms(url, layer, crs) => {
-            fetch_wms_tile(client, url, layer, crs, z.into(), x, y).await
-        }
-        RemoteReq::ArcGis(url, svc) => fetch_arcgis_tile(client, url, svc, z.into(), x, y).await,
+        RemoteReq::Wms(url, layer, crs) => fetch_wms_tile(client, url, layer, crs, z.into(), x, y)
+            .await
+            .map(Some),
+        RemoteReq::ArcGis(url, svc) => fetch_arcgis_tile(client, url, svc, z.into(), x, y)
+            .await
+            .map(Some),
         RemoteReq::Xyz(tpl, _) => fetch_xyz_tile(client, tpl, z.into(), x, y).await,
     };
-    let tile = fetched.and_then(|mut encoded| {
+    let tile = fetched.and_then(|encoded| {
+        let Some(mut encoded) = encoded else {
+            return Ok(None);
+        };
         let tile = decode(&encoded)?;
         encoded.shrink_to_fit();
         put_remote_cached(state, generation, id, z, x, y, Bytes::from(encoded));
-        Ok(tile)
+        Ok(Some(tile))
     });
     let mut health = state.health.lock().unpoison();
     if state.generation.load(Ordering::Acquire) == generation {
@@ -821,5 +855,6 @@ async fn remote_layer_tile(
             report.log(state.port, id, req);
         }
     }
-    tile
+    // A 204 is successful sparse coverage, including the first tile requested.
+    tile?.ok_or(LayerProblem::NoTilesHere)
 }

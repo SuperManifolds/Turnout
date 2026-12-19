@@ -57,9 +57,14 @@ impl Composite {
 
     pub(super) fn draw_file(&mut self, state: &TileState, id: u32, opacity: f32) {
         let runtime = state.runtime.read().unpoison();
-        if let Some(RuntimeData::File { data, images }) = runtime.get(&id) {
+        if let Some(RuntimeData::File {
+            data,
+            images,
+            bounds,
+        }) = runtime.get(&id)
+        {
             render_ground_overlays(&mut self.pixmap, images, opacity, &self.ctx);
-            render_geometry(&mut self.pixmap, data, opacity, &self.ctx);
+            render_geometry(&mut self.pixmap, data, bounds, opacity, &self.ctx);
         }
     }
 
@@ -129,6 +134,7 @@ fn apply_opacity(rgba: [u8; 4], opacity: f32) -> [u8; 4] {
 fn render_geometry(
     pixmap: &mut Pixmap,
     data: &OverlayData,
+    bounds: &[[f64; 4]],
     opacity: f32,
     ctx: &TileCtx,
 ) {
@@ -141,7 +147,10 @@ fn render_geometry(
         ..*ctx
     };
 
-    for pm in &data.placemarks {
+    for (pm, &[w, s, e, n]) in data.placemarks.iter().zip(bounds) {
+        if e < expanded.w || w > expanded.e || n < expanded.s || s > expanded.n {
+            continue;
+        }
         let style = data.resolve_style(pm);
         render_single_geometry(pixmap, &pm.geometry, opacity, &expanded, &style);
     }
@@ -178,9 +187,9 @@ fn render_geometry_depth(
             }
         }
         Geometry::Polygon { outer, inner } => {
-            if coords_intersect(outer, ctx.w, ctx.s, ctx.e, ctx.n) {
-                render_polygon(pixmap, outer, inner, opacity, ctx, style);
-            }
+            // The tile can be entirely inside a ring. Let the even-odd fill
+            // handle containment, including interior rings and partial holes.
+            render_polygon(pixmap, outer, inner, opacity, ctx, style);
         }
         Geometry::Multi(geoms) => {
             for g in geoms {
