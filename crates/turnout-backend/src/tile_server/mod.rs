@@ -42,13 +42,13 @@ use fetch::{
 use render::Composite;
 
 const TILE_SIZE: u32 = 256;
-/// Budget for one group server's composited PNG tiles, in encoded bytes: about
-/// 50 tiles, a screenful.
-const RENDER_CACHE_BYTES: usize = 4 * 1024 * 1024;
-/// Budget for the remote tiles of every group server together, in the bytes
-/// their servers sent: about 2000 imagery tiles, so panning back over an area
-/// doesn't fetch it again, however many groups there are.
-const REMOTE_CACHE_BYTES: usize = 40 * 1024 * 1024;
+/// A screenful of composited PNGs per group. Linux leaves more of the
+/// process budget for Vulkan and glibc arenas. Reserve more cache for ORM:
+/// a miss there costs a vector render, while an imagery tile can be refetched.
+const RENDER_CACHE_BYTES: usize = if cfg!(target_os = "linux") { 2 } else { 4 } * 1024 * 1024;
+/// Encoded tiles shared by all groups, about 400 imagery tiles on Linux
+/// and 2000 elsewhere.
+const REMOTE_CACHE_BYTES: usize = if cfg!(target_os = "linux") { 8 } else { 40 } * 1024 * 1024;
 /// Every group shares these slots, held from upstream fetch through PNG encoding.
 const RENDER_SLOTS: usize = 4;
 /// Ordered lookahead per composite. At most 8 upstream bodies (16 MiB total)
@@ -554,6 +554,44 @@ fn new_state(port: u16, remote_cache: Arc<Mutex<RemoteCache>>) -> Arc<TileState>
     })
 }
 
+/// Tracings can be almost entirely transparent. Leave blank runs on the
+/// allocator's shared zero pages, and store visible pixels premultiplied as
+/// required by `tiny-skia`, including along translucent edges.
+fn tracing_pixmap(bytes: &[u8]) -> Option<Pixmap> {
+    let rgba = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let mut pixmap = Pixmap::new(rgba.width(), rgba.height())?;
+    #[cfg(target_os = "linux")]
+    prefer_small_pages(pixmap.data_mut());
+    for (dst, src) in pixmap.pixels_mut().iter_mut().zip(rgba.pixels()) {
+        let [r, g, b, a] = src.0;
+        if a != 0 {
+            *dst = tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();
+        }
+    }
+    Some(pixmap)
+}
+
+/// With transparent huge pages a single ink pixel can commit 2 MiB of RAM.
+#[cfg(target_os = "linux")]
+fn prefer_small_pages(bytes: &mut [u8]) {
+    use std::ffi::{c_int, c_void};
+
+    const MADV_NOHUGEPAGE: c_int = 15;
+    unsafe extern "C" {
+        fn getpagesize() -> c_int;
+        fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+    }
+    // SAFETY: getpagesize has no preconditions and returns a power of two.
+    let page = unsafe { getpagesize() } as usize;
+    let offset = bytes.as_ptr().align_offset(page);
+    let len = bytes.len().saturating_sub(offset) / page * page;
+    if len > 0 {
+        // SAFETY: only whole pages within this exclusive buffer. The advice
+        // changes no data and is optional on kernels without huge pages.
+        unsafe { madvise(bytes[offset..].as_mut_ptr().cast(), len, MADV_NOHUGEPAGE) };
+    }
+}
+
 fn decode_images(data: &OverlayData) -> Vec<DecodedImage> {
     data.ground_overlays
         .iter()
@@ -566,13 +604,8 @@ fn decode_images(data: &OverlayData) -> Vec<DecodedImage> {
                     .map(|(_, v)| v)
             })?;
 
-            let dyn_img = image::load_from_memory(img_bytes).ok()?;
-            let rgba = dyn_img.to_rgba8();
-            let (w, h) = (rgba.width(), rgba.height());
-            let pixmap = Pixmap::from_vec(rgba.into_raw(), tiny_skia::IntSize::from_wh(w, h)?)?;
-
             Some(DecodedImage {
-                pixmap,
+                pixmap: tracing_pixmap(img_bytes)?,
                 north: go.north,
                 south: go.south,
                 east: go.east,

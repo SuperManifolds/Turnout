@@ -116,9 +116,32 @@ struct Services {
 
 impl Global for Services {}
 
+/// Keep glibc's large, short-lived tile buffers out of per-thread arenas.
+/// Otherwise the adaptive mmap threshold grows after a large image decode
+/// and every worker can retain a burst's worth of free pages.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_allocator() {
+    use std::ffi::c_int;
+
+    const M_ARENA_MAX: c_int = -8;
+    const M_MMAP_THRESHOLD: c_int = -3;
+    const ARENAS: c_int = 4;
+    const MMAP_BYTES: c_int = 128 * 1024;
+    unsafe extern "C" {
+        fn mallopt(param: c_int, value: c_int) -> c_int;
+    }
+    // SAFETY: glibc's malloc.h options take integers. Startup is single-threaded.
+    unsafe {
+        mallopt(M_ARENA_MAX, ARENAS);
+        mallopt(M_MMAP_THRESHOLD, MMAP_BYTES);
+    }
+}
+
 /// Single-threaded process setup that has to run before any thread starts:
-/// logging, then the renderer's environment.
+/// allocator limits, logging, then the renderer's environment.
 pub fn prepare_process() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    configure_allocator();
     turnout_backend::telemetry::uptime();
     logging::init();
     set_renderer_environment();
