@@ -21,6 +21,7 @@ pub mod seam;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
@@ -48,6 +49,7 @@ pub const BANNER_ID: &str = "notices-banner";
 pub const SOURCES_NOTICES_ID: &str = "notices-sources";
 /// A port notice, indexed in the order the backend reports them.
 pub const PORT_ID: &str = "notice-port";
+pub const PORT_DETAILS_ID: &str = "notice-port-details";
 pub const RESTART_ID: &str = "notice-restart";
 pub const SLOW_ID: &str = "notice-slow";
 pub const GRAPHICS_ID: &str = "notice-graphics-card";
@@ -56,9 +58,8 @@ pub const SERVER_SETTINGS_ID: &str = "notice-server-settings";
 pub const RETRY_ID: &str = "notice-retry";
 pub const OLD_LINK_ID: &str = "notice-old-link";
 
-const PORT_TITLE: &str = "Turnout couldn't use its usual port";
-const PORT_RAIL_BODY: &str = "Another program is using it. Links already in NIMBY Rails won't load until you close that program and restart Turnout.";
-const PORT_CARTOMETRO_BODY: &str = "Another program is using it, so CartoMetro maps won't load until you close that program and restart Turnout.";
+const PORT_RAIL_TITLE: &str = "Rail overlay links won't load";
+const PORT_CARTOMETRO_TITLE: &str = "CartoMetro maps won't load";
 const RESTART_LABEL: &str = "Restart Turnout";
 const SLOW_TITLE: &str = "Drawing is slow on this graphics card";
 const SLOW_BODY: &str = "Tiles take seconds each, which usually means a software renderer. If you have another graphics card, pick it in Settings.";
@@ -97,6 +98,7 @@ gpui_kit::actions!(
 pub struct NoticesState {
     backend: Rc<dyn NoticesBackend>,
     ports: Vec<PortProblem>,
+    expanded_ports: HashSet<u16>,
     warnings: OrmWarnings,
     expanded: bool,
     camera_error: Option<String>,
@@ -115,6 +117,7 @@ impl NoticesState {
         });
         Self {
             ports: backend.port_problems(),
+            expanded_ports: HashSet::new(),
             warnings: backend.orm_warnings(),
             expanded: false,
             camera_error: backend.camera_error(),
@@ -155,6 +158,19 @@ pub fn state(cx: &App) -> Option<Entity<NoticesState>> {
     cx.try_global::<Notices>().map(|notices| notices.0.clone())
 }
 
+/// A renderer failure belongs beside Copy. The app banner covers port failures.
+pub(super) fn rail_draw_error(rail: &rail::RailState, cx: &App) -> Option<String> {
+    let reason = rail.unavailable()?;
+    let in_banner = state(cx).is_some_and(|state| {
+        state
+            .read(cx)
+            .ports
+            .iter()
+            .any(|problem| problem.server == FixedServer::RailOverlay)
+    });
+    (!in_banner).then(|| reason.to_owned())
+}
+
 /// Whether closing the main window leaves the tile servers running.
 pub(super) fn keep_running(cx: &App) -> bool {
     state(cx).is_none_or(|state| state.read(cx).backend.keep_running())
@@ -181,7 +197,7 @@ impl RenderOnce for AppBanner {
                 .ports
                 .iter()
                 .enumerate()
-                .map(|(index, problem)| port_notice(index, problem, cx))
+                .map(|(index, problem)| port_notice(&state, index, problem, cx))
                 .chain(state.read(cx).camera_error.as_ref().map(|error| {
                     Alert::error("camera-save-error", "Couldn't save the map position")
                         .body(error.clone())
@@ -269,27 +285,59 @@ fn column(id: &'static str, notices: Vec<AnyElement>) -> gpui_kit::Stateful<gpui
         .children(notices)
 }
 
-fn port_notice(index: usize, problem: &PortProblem, cx: &App) -> AnyElement {
-    let body = match problem.server {
-        FixedServer::RailOverlay => PORT_RAIL_BODY,
-        FixedServer::CartoMetro => PORT_CARTOMETRO_BODY,
+fn port_notice(
+    state: &Entity<NoticesState>,
+    index: usize,
+    problem: &PortProblem,
+    cx: &App,
+) -> AnyElement {
+    let title = match problem.server {
+        FixedServer::RailOverlay => PORT_RAIL_TITLE,
+        FixedServer::CartoMetro => PORT_CARTOMETRO_TITLE,
     };
-    Alert::error(
-        indexed_id(PORT_ID, index),
-        format!("{PORT_TITLE} {}", problem.port),
-    )
-    .body(body)
-    .note(problem.reason.clone())
-    .action(
-        style::button(
-            indexed_id(RESTART_ID, index),
-            ButtonRole::Secondary,
-            RESTART_LABEL,
-            cx,
+    let port = problem.port;
+    let expanded = state.read(cx).expanded_ports.contains(&port);
+    let mut body = format!("Close the program using port {port}, then restart Turnout.");
+    if expanded {
+        body.push('\n');
+        body.push_str(&problem.reason);
+    }
+    let toggle = state.clone();
+    let label = if expanded {
+        "Hide details"
+    } else {
+        "Show details"
+    };
+    Alert::error(indexed_id(PORT_ID, index), title)
+        .body(body)
+        .action(
+            style::button(
+                indexed_id(RESTART_ID, index),
+                ButtonRole::Secondary,
+                RESTART_LABEL,
+                cx,
+            )
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(RestartTurnout), cx)),
         )
-        .on_click(|_, window, cx| window.dispatch_action(Box::new(RestartTurnout), cx)),
-    )
-    .into_any_element()
+        .action(
+            style::button(
+                indexed_id(PORT_DETAILS_ID, index),
+                ButtonRole::Ghost,
+                label,
+                cx,
+            )
+            .accessibility_label(format!("{label} for port {port}"))
+            .aria_expanded(expanded)
+            .on_click(move |_, _, cx| {
+                toggle.update(cx, |state, cx| {
+                    if !state.expanded_ports.insert(port) {
+                        state.expanded_ports.remove(&port);
+                    }
+                    cx.notify();
+                });
+            }),
+        )
+        .into_any_element()
 }
 
 fn slow_notice(cx: &App) -> AnyElement {

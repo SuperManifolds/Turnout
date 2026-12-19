@@ -275,7 +275,9 @@ async fn start() -> CommandResult<ServerHandle> {
         .await
         .map_err(|e| CommandError::Server(e.to_string()))?;
     let port = PREFERRED_PORT;
-    let client = server_core::http_client(HTTP_TIMEOUT).map_err(|e| CommandError::Server(e.to_string()))?;
+    let client = server_core::http_client(HTTP_TIMEOUT)
+        .inspect_err(|e| tracing::error!("CartoMetro HTTP client failed: {e}"))
+        .map_err(|e| CommandError::Server(e.to_string()))?;
 
     let data = Arc::new(ServerData {
         cities: load_cities(),
@@ -369,9 +371,7 @@ async fn ensure_running(state: &CartoMetroState) -> CommandResult<u16> {
 /// its stable port) resolve immediately, without waiting for the panel to open.
 /// Returns the bound port, or why it couldn't start (also logged).
 pub async fn autostart(state: &CartoMetroState) -> CommandResult<u16> {
-    ensure_running(state)
-        .await
-        .inspect_err(|e| tracing::error!("CartoMetro autostart failed: {e}"))
+    ensure_running(state).await
 }
 
 /// Ensures the proxy is running and returns the catalog of cities, each with the

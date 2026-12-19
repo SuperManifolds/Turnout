@@ -170,6 +170,26 @@ fn settings_round_trip_through_every_control(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn manual_apple_inputs_expose_their_row_titles(cx: &mut TestAppContext) {
+    let fixture = open(cx, AppSettings::default());
+    fixture.show(SettingsCategory::MapData, cx);
+    fixture.click("apple-auto-refresh", cx);
+    cx.update_window(fixture.window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for (id, title) in [
+            ("apple-access-key", "Access key"),
+            ("apple-map-version", "Map version"),
+            ("apple-satellite-version", "Satellite version"),
+        ] {
+            let input = window.find(id);
+            assert_eq!(input.role(), Some(gpui_kit::Role::TextInput));
+            assert_eq!(input.label(), Some(title));
+        }
+    })
+    .expect("the window is open");
+}
+
+#[gpui_kit::test]
 fn a_typed_setting_is_saved_after_a_pause(cx: &mut TestAppContext) {
     let original = sample_settings();
     let fixture = open(cx, original.clone());

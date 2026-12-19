@@ -144,9 +144,24 @@ fn a_held_port_fails_loudly_and_never_moves() {
         hold(CARTOMETRO_PORT),
         hold(GROUP_PORTS[0].1),
     ];
-    let (backend, mut events) = start(&path);
-
+    let log = tempfile::NamedTempFile::new().expect("temporary log");
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::ERROR)
+        .with_writer(log.reopen().expect("log writer"))
+        .finish();
+    let (backend, mut events) = tracing::subscriber::with_default(subscriber, || start(&path));
+    let errors = std::fs::read_to_string(log.path()).expect("startup errors");
     let problems = backend.server_problems();
+    for problem in &problems {
+        let port = problem.port.to_string();
+        assert_eq!(
+            errors.lines().filter(|line| line.contains(&port)).count(),
+            1,
+            "Sentry receives one error for port {port}: {errors}"
+        );
+    }
     for (server, port) in [
         (Server::CartoMetro, CARTOMETRO_PORT),
         (Server::Group(0), GROUP_PORTS[0].1),

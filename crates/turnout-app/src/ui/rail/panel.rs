@@ -144,7 +144,7 @@ impl RailPanel {
 
     fn copy_area(&self, cx: &mut Context<Self>) -> Div {
         let state = self.state.read(cx);
-        let unavailable = state.unavailable().map(str::to_owned);
+        let unavailable = crate::ui::notices::rail_draw_error(state, cx);
         let copied = self.copy_feedback.is_some();
         let error = state.error().map(str::to_owned);
         let copy = style::button(
@@ -159,7 +159,7 @@ impl RailPanel {
             IconName::Copy
         })
         .w_full()
-        .disabled(unavailable.is_some())
+        .disabled(state.unavailable().is_some())
         .when_some(unavailable.clone(), Button::tooltip)
         .on_click(cx.listener(|this, _, _, cx| this.copy_link(cx)));
         v_flex()

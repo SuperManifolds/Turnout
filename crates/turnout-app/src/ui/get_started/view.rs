@@ -417,7 +417,7 @@ impl GetStartedView {
         };
         let state = rail.read(cx);
         let (name, url) = state.next_link().unwrap_or_default();
-        let unavailable = state.unavailable().map(str::to_owned);
+        let unavailable = crate::ui::notices::rail_draw_error(state, cx);
         let copied = state
             .copied()
             .is_some_and(|link| rail_model::link_url(&link.query) == url);
@@ -441,7 +441,7 @@ impl GetStartedView {
         } else {
             IconName::Copy
         })
-        .disabled(unavailable.is_some())
+        .disabled(state.unavailable().is_some())
         .when_some(unavailable.clone(), Button::tooltip)
         .on_click(move |_, _, cx| {
             rail.update(cx, |rail, cx| {
@@ -497,7 +497,7 @@ impl GetStartedView {
             || model::link_check(None, waited),
             |rail| link_check(rail, waited),
         );
-        let unavailable = rail.and_then(RailState::unavailable).map(str::to_owned);
+        let unavailable = rail.and_then(|rail| crate::ui::notices::rail_draw_error(rail, cx));
         let next_label = if check.tiles_requested() {
             copy::NEXT_LABEL
         } else {

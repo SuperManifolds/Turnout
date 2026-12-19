@@ -191,9 +191,13 @@ fn start_orm(
             Ok(handle)
         }
         Err(e) => {
-            tracing::error!("ORM tiles failed: {e}");
             availability.set_disabled(e.to_string());
-            Err(e.downcast_ref::<BindError>().map(|bind| ServerProblem {
+            // bind_with_retry reports a failed bind to Sentry.
+            let Some(bind) = e.downcast_ref::<BindError>() else {
+                tracing::error!("ORM tiles failed: {e}");
+                return Err(None);
+            };
+            Err(Some(ServerProblem {
                 server: Server::Orm,
                 port: bind.port,
                 reason: bind.to_string(),

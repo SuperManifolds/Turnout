@@ -80,11 +80,21 @@ fn open(
     sources: Rc<FakeSources>,
     rail_backend: Rc<FakeRailBackend>,
 ) -> WindowHandle<Root> {
+    open_with_notices(cx, guide, sources, rail_backend, FakeNotices::new())
+}
+
+fn open_with_notices(
+    cx: &mut TestAppContext,
+    guide: Rc<FakeGetStarted>,
+    sources: Rc<FakeSources>,
+    rail_backend: Rc<FakeRailBackend>,
+    notices: Rc<FakeNotices>,
+) -> WindowHandle<Root> {
     cx.update(|cx| {
         gpui_kit::init(cx);
         rail::init(rail_backend, cx);
         crate::ui::sources::install(sources, cx);
-        notices::init(FakeNotices::new(), cx);
+        notices::init(notices, cx);
         get_started::init(guide, no_window, cx);
         init(no_window, cx);
     });
@@ -310,6 +320,42 @@ fn newly_created_sources_scroll_into_view(cx: &mut TestAppContext) {
             window.render_frame(cx);
             let card = window.find(format!("source-{i}")).bounds();
             assert!(card.bottom() <= px(WINDOW.1), "{card:?}");
+        })
+        .expect("open window");
+    }
+}
+
+#[gpui_kit::test]
+fn a_busy_rail_port_disables_copy_without_a_second_alert(cx: &mut TestAppContext) {
+    let rail = FakeRailBackend::new();
+    let reason = "Address already in use";
+    rail.set_unavailable(Some(reason.into()));
+    let notices = FakeNotices::new();
+    notices.set_ports(vec![notices::PortProblem {
+        server: notices::FixedServer::RailOverlay,
+        port: 17854,
+        reason: reason.into(),
+    }]);
+    let guide = FakeGetStarted::first_run();
+    guide.set_progress(Progress {
+        done: false,
+        step: 2,
+    });
+    let window = open_with_notices(cx, guide, no_sources(), rail, notices);
+    for (page, copy, duplicate) in [
+        (
+            Page::GetStarted,
+            get_started::COPY_ID,
+            get_started::UNAVAILABLE_ID,
+        ),
+        (Page::RailOverlay, rail::COPY_ID, "rail-unavailable"),
+    ] {
+        click_tab(cx, window, page);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("notice-port-0").is_some());
+            assert_eq!(window.find(copy).disabled(), Some(true));
+            assert!(window.try_find(duplicate).is_none());
         })
         .expect("open window");
     }

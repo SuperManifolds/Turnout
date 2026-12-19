@@ -351,7 +351,10 @@ fn text_row(title: &'static str, description: &'static str, input: Input, cx: &A
     layout::stacked_row(
         title,
         description,
-        div().w_full().max_w(px(INPUT_WIDTH)).child(input),
+        div()
+            .w_full()
+            .max_w(px(INPUT_WIDTH))
+            .child(input.aria_label(title)),
         cx,
     )
     .into_any_element()

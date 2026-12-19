@@ -110,20 +110,38 @@ fn nothing_shows_when_nothing_is_wrong(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_held_port_says_which_and_offers_a_restart(cx: &mut TestAppContext) {
+fn held_ports_have_separate_details_and_offer_a_restart(cx: &mut TestAppContext) {
     let notices = FakeNotices::new();
-    notices.set_ports(vec![PortProblem {
-        server: FixedServer::RailOverlay,
-        port: 17854,
-        reason: "Address already in use (os error 48)".to_owned(),
-    }]);
+    let reason = "Address already in use (os error 48)";
+    notices.set_ports(vec![
+        PortProblem {
+            server: FixedServer::RailOverlay,
+            port: 17854,
+            reason: reason.into(),
+        },
+        PortProblem {
+            server: FixedServer::CartoMetro,
+            port: 17972,
+            reason: reason.into(),
+        },
+    ]);
     let window = open(cx, notices, FakeRailBackend::new());
-    let text = notice_text(cx, window, indexed_id(PORT_ID, 0)).unwrap_or_default();
-    assert!(
-        text.starts_with("Turnout couldn't use its usual port 17854."),
-        "{text}"
-    );
-    assert!(text.contains("Links already in NIMBY Rails won't load"));
+    let banner = |cx: &mut TestAppContext, index| {
+        notice_text(cx, window, indexed_id(PORT_ID, index)).expect("port banner")
+    };
+    for (index, server, port) in [(0, "Rail overlay", "17854"), (1, "CartoMetro", "17972")] {
+        let text = banner(cx, index);
+        assert!(text.contains(server) && text.contains(port), "{text}");
+        assert!(!text.contains(reason));
+    }
+    assert_eq!(notice_text(cx, window, indexed_id(PORT_ID, 2)), None);
+    click(cx, window, "notice-port-details-1");
+    assert!(!banner(cx, 0).contains(reason));
+    assert!(banner(cx, 1).contains(reason));
+    click(cx, window, "notice-port-details-0");
+    click(cx, window, "notice-port-details-1");
+    assert!(banner(cx, 0).contains(reason));
+    assert!(!banner(cx, 1).contains(reason));
 
     let restarts = counter::<RestartTurnout>(cx);
     click(cx, window, indexed_id(RESTART_ID, 0));
