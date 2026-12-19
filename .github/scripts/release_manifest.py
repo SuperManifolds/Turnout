@@ -1,7 +1,7 @@
 """The updater manifest contract shared by make_latest_json.py and verify_release.py.
 
-Every install of Turnout asks `releases/latest/download/latest.json` for its
-platform key. The Tauri updater tries `{os}-{arch}-{bundle}` first, then the bare
+Turnout 1.x reads latest.json from updates.sorlie.io and 0.8.x reads it from
+GitHub. The Tauri updater tries `{os}-{arch}-{bundle}` first, then the bare
 `{os}-{arch}`, so the bare keys point at the asset installs without a bundle
 marker reach: the MSI on Windows, the AppImage on Linux and the app on macOS.
 A release without one of these keys strands the installs that ask for it.
@@ -54,10 +54,13 @@ def selected_assets(only: str | None) -> dict[str, str]:
     return {key: PLATFORM_ASSETS[key] for key in PLATFORM_ASSETS if key in keys}
 
 
-def release_base_url(repo: str, tag: str) -> str:
-    """Download URL prefix pinned to one tag. `releases/latest/download` would
-    serve a newer release's asset once one is published, and the signature in
-    this manifest would no longer match it."""
+def release_base_url(repo: str, tag: str | None, base_url: str | None = None) -> str:
+    """Use a versioned asset directory so later releases can't change the
+    bytes covered by this manifest's signatures. Default to the GitHub tag."""
+    if base_url:
+        return base_url
+    if not tag:
+        raise SystemExit("--tag is required without --base-url")
     return f"https://github.com/{repo}/releases/download/{tag}"
 
 

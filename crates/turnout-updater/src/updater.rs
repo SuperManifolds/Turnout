@@ -125,7 +125,14 @@ impl Updater {
     /// than the running one; a release that is not newer is never an error, even with no
     /// entry for this platform.
     pub async fn check(&self) -> Result<Option<Update>> {
-        let response = self.get(&self.config.endpoint, ACCEPT_JSON).await?;
+        let response = match self.get(&self.config.endpoint, ACCEPT_JSON).await {
+            Err(Error::Status(
+                StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::GONE,
+            )) => {
+                return Ok(None);
+            }
+            result => result?,
+        };
         if response.status() == StatusCode::NO_CONTENT {
             return Ok(None);
         }

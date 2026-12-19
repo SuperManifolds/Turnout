@@ -127,7 +127,7 @@ def check_manifest(data: dict, args: argparse.Namespace) -> list[str]:
     if extra:
         errors.append(f"unexpected platform keys: {', '.join(extra)}")
 
-    base_url = args.base_url or release_base_url(args.repo, args.tag)
+    base_url = release_base_url(args.repo, args.tag, args.base_url)
     pub = pubkey_line(args)
     for key in sorted(set(platforms) & set(expected)):
         errors += check_entry(key, platforms[key], version, base_url, args.dist, pub)
@@ -144,9 +144,8 @@ def main() -> None:
     parser.add_argument("--version", help="the version the manifest must announce")
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--only", help="the comma-separated platform keys the manifest must have")
-    url = parser.add_mutually_exclusive_group(required=True)
-    url.add_argument("--tag")
-    url.add_argument("--base-url")
+    parser.add_argument("--tag", help="GitHub release tag, required without --base-url")
+    parser.add_argument("--base-url", help="replaces the tag's GitHub download URL prefix")
     args = parser.parse_args()
 
     errors = check_manifest(json.loads(args.manifest.read_text()), args)

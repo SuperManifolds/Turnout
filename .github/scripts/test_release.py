@@ -1,9 +1,11 @@
 """Offline checks for release safeguards. Run on Unix with minisign on PATH."""
 import base64
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -20,6 +22,26 @@ class ReleaseTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_manifest_asset_base_url(self):
+        key = "linux-x86_64-deb"
+        asset = PLATFORM_ASSETS[key]
+        shutil.copyfile(FIXTURES / "Turnout.deb", self.root / asset)
+        shutil.copyfile(FIXTURES / "Turnout.deb.sig.b64", self.root / f"{asset}.sig")
+        manifest = self.root / "latest.json"
+        pub = (FIXTURES / "test.pub.b64").read_text().strip()
+        args = ["--version", "1.2.3", "--dist", self.root, "--only", key]
+        tag = ["--tag", "v1.2.3"]
+        base = "https://updates.sorlie.io/turnout/v1.2.3/"
+        override = ["--base-url", base]
+        for options, prefix in [(tag, BASE + "/"), (override, base), (tag + override, base)]:
+            with self.subTest(options=options):
+                subprocess.run([sys.executable, SCRIPTS / "make_latest_json.py", *args, *options,
+                                "-o", manifest], check=True)
+                entry = json.loads(manifest.read_text())["platforms"][key]
+                self.assertEqual(entry["url"], prefix + asset)
+                subprocess.run([sys.executable, SCRIPTS / "verify_release.py", manifest, *args,
+                                *options, "--pubkey", pub], check=True)
 
     def test_signed_payload_must_match_target_cpu(self):
         pub = base64.b64decode((FIXTURES / "test.pub.b64").read_bytes()).decode().splitlines()[-1]
@@ -125,3 +147,7 @@ exec "$REAL_MINISIGN" "$@"
                    FIXTURE_SIG=str(FIXTURES / (artifact + ".sig.b64")), REAL_MINISIGN=shutil.which("minisign"),
                    UPDATER_PUBKEY=(FIXTURES / "test.pub.b64").read_text())
         subprocess.run(["bash", SCRIPTS / "sign_artifacts.sh", self.root, "1.2.3"], env=env, check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -7,17 +7,17 @@ use semver::Version;
 use crate::error::Result;
 use crate::verify::TrustedKey;
 
-/// The static manifest every Turnout release publishes, the same endpoint the Tauri
-/// builds use.
-pub const TURNOUT_ENDPOINT: &str =
-    "https://github.com/SuperManifolds/Turnout/releases/latest/download/latest.json";
+/// Turnout 1.x reads its manifest from updates.sorlie.io. The GitHub latest.json
+/// URL is baked into 0.8.x installs, so every release also publishes a GitHub
+/// bridge release while those installs exist.
+pub const TURNOUT_ENDPOINT: &str = "https://updates.sorlie.io/turnout/latest.json";
 
 /// The release signing key in the `tauri.conf.json` format: base64 of the whole minisign
 /// `.pub` file (key id `9E7D6226D0F6808`). Every Turnout release since v0.1.0 is signed with it.
 pub const TURNOUT_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDlFN0Q2MjI2RDBGNjgwOApSV1FJYUE5dEl0Ym5DVWQ5S3UzN1JYVTczSXlsTlVEKzFUaElVemJpODh1S1B3VEN5bjV3ZC96ZAo=";
 
 /// Where users download a release by hand when the app can't update itself.
-pub const RELEASES_PAGE: &str = "https://github.com/SuperManifolds/Turnout/releases/latest";
+pub const RELEASES_PAGE: &str = "https://updates.sorlie.io/turnout/";
 
 /// Largest artifact the updater downloads. Turnout's biggest bundle is well under this.
 pub const MAX_DOWNLOAD_BYTES: u64 = 512 << 20;

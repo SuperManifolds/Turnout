@@ -217,29 +217,26 @@ async fn check_reports_a_missing_platform() {
 }
 
 #[tokio::test]
-async fn check_treats_no_content_as_up_to_date() {
+async fn check_treats_an_absent_manifest_as_up_to_date() {
     let harness = Harness::new();
-    harness.server.route(MANIFEST_PATH, Reply::Status(204));
-    assert!(
-        harness
-            .updater(BundleKind::Deb)
-            .check()
-            .await
-            .expect("check")
-            .is_none()
-    );
+    let updater = harness.updater(BundleKind::Deb);
+    for status in [204, 403, 404, 410] {
+        harness.server.route(MANIFEST_PATH, Reply::Status(status));
+        assert!(updater.check().await.expect("check").is_none(), "{status}");
+    }
 }
 
 #[tokio::test]
 async fn check_reports_http_errors() {
     let harness = Harness::new();
+    harness.server.route(MANIFEST_PATH, Reply::Status(400));
     let err = harness
         .updater(BundleKind::Deb)
         .check()
         .await
-        .expect_err("404");
+        .expect_err("400");
     assert!(
-        matches!(err, Error::Status(status) if status == StatusCode::NOT_FOUND),
+        matches!(err, Error::Status(status) if status == StatusCode::BAD_REQUEST),
         "{err}"
     );
     assert!(!err.is_transient());
@@ -272,9 +269,9 @@ async fn check_follows_a_redirect_to_the_manifest() {
     let harness = Harness::new();
     harness.publish_fixture(BundleKind::Deb);
     let mut config = harness.config();
-    config.endpoint = harness.server.url("/releases/latest/download/latest.json");
+    config.endpoint = harness.server.url("/turnout/latest.json");
     harness.server.route(
-        "/releases/latest/download/latest.json",
+        config.endpoint.path(),
         Reply::Redirect(MANIFEST_PATH.to_owned()),
     );
     let update = check_some(&harness.updater_with(BundleKind::Deb, config)).await;
@@ -381,6 +378,15 @@ async fn failed_download_of(harness: &Harness, updater: &Updater, update: &Updat
         "the failed download was deleted: {err}"
     );
     err
+}
+
+#[tokio::test]
+async fn a_missing_payload_is_a_download_error() {
+    let harness = Harness::new();
+    harness.publish_fixture(BundleKind::Deb);
+    harness.server.route(PAYLOAD_PATH, Reply::Status(404));
+    let err = failed_download(&harness, BundleKind::Deb).await;
+    assert!(matches!(err, Error::Status(StatusCode::NOT_FOUND)), "{err}");
 }
 
 #[tokio::test]

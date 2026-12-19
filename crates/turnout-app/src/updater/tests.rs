@@ -327,6 +327,31 @@ async fn checks_again_every_hour_and_stays_quiet_when_up_to_date(cx: &mut TestAp
 }
 
 #[gpui::test]
+async fn a_missing_manifest_stays_quiet_and_checks_again_next_hour(cx: &mut TestAppContext) {
+    allow_network(cx);
+    let harness = Harness::new(BundleKind::Deb);
+    harness.server.route(MANIFEST_PATH, Reply::Status(404));
+    let updater = harness.auto_updater(Schedule::default(), cx);
+    let events = record_events(&updater, cx);
+
+    cx.executor().advance_clock(FIRST_CHECK_DELAY);
+    wait_for(&updater, cx, is_idle).await;
+    assert_eq!(harness.manifest_requests(), 1);
+    assert!(events.borrow().is_empty());
+    assert_eq!(chip_label(&status(&updater, cx)), None);
+
+    poll(&updater, CheckType::Manual, cx);
+    wait_for(&updater, cx, |s| !matches!(s, UpdateStatus::Checking)).await;
+    assert_eq!(chip_label(&status(&updater, cx)), None);
+    assert_eq!(*events.borrow(), vec![UpdateEvent::UpToDate]);
+
+    harness.publish(&OFFERED);
+    cx.executor().advance_clock(CHECK_INTERVAL);
+    wait_for(&updater, cx, is_available).await;
+    assert_eq!(offered_version(&updater, cx), Some(OFFERED));
+}
+
+#[gpui::test]
 async fn an_offer_waits_for_the_user_instead_of_rechecking(cx: &mut TestAppContext) {
     allow_network(cx);
     let harness = Harness::new(BundleKind::Deb);
@@ -983,7 +1008,11 @@ async fn disabling_cancels_a_stalled_automatic_check_before_wake(cx: &mut TestAp
 #[gpui::test]
 async fn a_withdrawn_offer_never_starts_the_download(cx: &mut TestAppContext) {
     allow_network(cx);
-    for reply in [Reply::Status(204), Reply::Ok(manifest_json(&OFFERED, &[]))] {
+    for reply in [
+        Reply::Status(204),
+        Reply::Status(410),
+        Reply::Ok(manifest_json(&OFFERED, &[])),
+    ] {
         let harness = Harness::new(BundleKind::Deb);
         harness.publish(&OFFERED);
         let updater = harness.auto_updater(manual_only(), cx);
