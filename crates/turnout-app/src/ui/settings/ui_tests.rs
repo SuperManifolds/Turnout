@@ -4,9 +4,9 @@ use std::rc::Rc;
 
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AppContext, Entity, TestAppContext, WindowHandle, px, size};
+use gpui_kit::{px, size, AppContext, Entity, TestAppContext, WindowHandle};
 
-use super::fake::{FakeSettings, SERVER_PROBLEM, sample_settings};
+use super::fake::{sample_settings, FakeSettings, SERVER_PROBLEM};
 use super::model::{AppSettings, MapTheme};
 use super::{SettingsCategory, SettingsPages, TYPING_PAUSE};
 
@@ -224,7 +224,11 @@ fn the_server_address_is_checked_after_typing(cx: &mut TestAppContext) {
         "an edit clears the old result"
     );
     Fixture::pause_typing(cx);
-    assert!(fixture.backend.saves().is_empty());
+    assert_eq!(
+        fixture.backend.saves().len(),
+        0,
+        "an invalid address isn't saved"
+    );
     assert!(fixture.has("orm-base-problem", cx));
     let problem = fixture
         .pages
@@ -313,7 +317,7 @@ fn map_data_holds_the_server_and_apple_maps_groups(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_general_page_shows_the_updaters_section(cx: &mut TestAppContext) {
-    use super::updates::{CHECK_NOW_ID, ExampleUpdates, TOGGLE_ID};
+    use super::updates::{ExampleUpdates, CHECK_NOW_ID, TOGGLE_ID};
     let fixture = open(cx, sample_settings());
     fixture.show(SettingsCategory::General, cx);
     assert!(fixture.has(super::pages::UPDATES_ID, cx));
@@ -385,7 +389,7 @@ fn reopening_settings_still_requires_a_gpu_restart(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_theme_change_keeps_an_external_privacy_opt_out(cx: &mut TestAppContext) {
-    use crate::ui::get_started::{self, GetStarted, Progress, seam::fake::FakeGetStarted};
+    use crate::ui::get_started::{self, seam::fake::FakeGetStarted, GetStarted, Progress};
 
     struct Tour;
     impl gpui_kit::Render for Tour {
@@ -425,11 +429,9 @@ fn a_theme_change_keeps_an_external_privacy_opt_out(cx: &mut TestAppContext) {
     fixture.show(SettingsCategory::General, cx);
     fixture.pick_theme("up", cx);
     assert!(!fixture.backend.settings_for_reopen().crash_reporting);
-    assert!(
-        !fixture
-            .pages
-            .read_with(cx, |p, _| p.settings().crash_reporting)
-    );
+    assert!(!fixture
+        .pages
+        .read_with(cx, |p, _| p.settings().crash_reporting));
     fixture.show(SettingsCategory::Privacy, cx);
     fixture.click("crash-reporting", cx);
     assert!(cx.update(|cx| {

@@ -118,7 +118,7 @@ fn copied_feedback_expires_after_the_last_copy(cx: &mut TestAppContext) {
     };
     for _ in 0..2 {
         cx.update_window(window.into(), |_, window, cx| {
-            window.click("copy-link-1", cx)
+            window.click("copy-link-1", cx);
         })
         .expect("open window");
         cx.run_until_parked();
