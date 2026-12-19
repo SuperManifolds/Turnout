@@ -1,10 +1,10 @@
 //! The About window: what Turnout is, its version, credits and licence. The
 //! app menu's About Turnout and the Help menu open it.
 
-use gpui_kit::component::{ActiveTheme, TitleBar, v_flex};
+use gpui_kit::component::{ActiveTheme, v_flex};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Context, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, Styled, Task, Window, div, px, size,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Task, Window, div, px, size,
 };
 
 use super::Kind;
@@ -12,7 +12,7 @@ use crate::theme;
 use crate::ui::help::About;
 
 const WIDTH: f32 = 440.0;
-const HEIGHT: f32 = 300.0;
+const HEIGHT: f32 = 384.0;
 const PADDING: f32 = 24.0;
 
 /// Brings the About window forward, or opens it.
@@ -21,10 +21,13 @@ pub fn show(cx: &mut App) {
 }
 
 fn open(cx: &mut App) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<AboutWindow>)>> {
-    let options = super::options(size(px(WIDTH), px(HEIGHT)), size(px(WIDTH), px(HEIGHT)), cx);
-    gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| AboutWindow::new(window, cx))
-    })
+    theme::open_window(
+        "About Turnout",
+        size(px(WIDTH), px(HEIGHT)),
+        size(px(WIDTH), px(HEIGHT)),
+        cx,
+        |window, cx| cx.new(|cx| AboutWindow::new(window, cx)),
+    )
 }
 
 fn opened(result: gpui_kit::Result<()>, _: &mut App) {
@@ -50,17 +53,24 @@ impl AboutWindow {
 }
 
 impl Render for AboutWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let content = v_flex()
+        v_flex()
             .id("about-window")
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
-            .child(TitleBar::new())
-            .child(div().px(px(PADDING)).child(About));
-        super::frame(content)
+            .children(theme::title_bar(window))
+            .child(
+                div()
+                    .id("about-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(PADDING))
+                    .child(About),
+            )
     }
 }
 
@@ -85,6 +95,9 @@ mod tests {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("about-turnout").is_some());
+            let source = window.find("about-source");
+            assert!(source.visible());
+            assert!(source.bounds().bottom() <= window.viewport_size().height);
         })
         .expect("the About window is open");
     }

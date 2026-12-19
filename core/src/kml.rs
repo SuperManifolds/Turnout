@@ -69,9 +69,31 @@ pub struct Style {
     pub poly_outline: Option<bool>,
 }
 
+impl Geometry {
+    /// Bounds used to reject off-tile features before resolving styles or drawing paths.
+    fn bounds(&self) -> [f64; 4] {
+        let mut bounds = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        geometry_visit_coords(self, &mut |lon, lat| {
+            bounds[0] = bounds[0].min(lon);
+            bounds[1] = bounds[1].min(lat);
+            bounds[2] = bounds[2].max(lon);
+            bounds[3] = bounds[3].max(lat);
+        });
+        bounds
+    }
+}
+
 impl OverlayData {
     #[must_use]
     pub fn bbox(&self) -> Option<(f64, f64, f64, f64)> {
+        self.bbox_with_features(|_| {})
+    }
+
+    /// Visit each feature's bounds in draw order while computing the layer extent.
+    pub fn bbox_with_features(
+        &self,
+        mut visit: impl FnMut([f64; 4]),
+    ) -> Option<(f64, f64, f64, f64)> {
         let mut min_lon = f64::MAX;
         let mut min_lat = f64::MAX;
         let mut max_lon = f64::MIN;
@@ -79,13 +101,13 @@ impl OverlayData {
         let mut any = false;
 
         for pm in &self.placemarks {
-            geometry_visit_coords(&pm.geometry, &mut |lon, lat| {
-                min_lon = min_lon.min(lon);
-                min_lat = min_lat.min(lat);
-                max_lon = max_lon.max(lon);
-                max_lat = max_lat.max(lat);
-                any = true;
-            });
+            let [w, s, e, n] = pm.geometry.bounds();
+            visit([w, s, e, n]);
+            min_lon = min_lon.min(w);
+            min_lat = min_lat.min(s);
+            max_lon = max_lon.max(e);
+            max_lat = max_lat.max(n);
+            any |= w <= e && s <= n;
         }
         for go in &self.ground_overlays {
             let (west, south, east, north) = go.footprint();

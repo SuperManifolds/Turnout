@@ -127,16 +127,19 @@ fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'sta
     let Some(handle) = cx.active_window() else {
         return;
     };
-    cx.defer(move |cx| {
+    // A key equivalent can still deliver input to its native window after
+    // GPUI drains deferred actions. Keep the handle alive through dispatch.
+    cx.spawn(async move |cx| {
         if handle.update(cx, |_, window, cx| f(window, cx)).is_err() {
             tracing::debug!("the active window closed before its menu action ran");
         }
-    });
+    })
+    .detach();
 }
 
 /// The menu tree. The macOS-only items (Services, Hide) are left out elsewhere.
 pub fn app_menus() -> Vec<Menu> {
-    vec![
+    let mut menus = vec![
         Menu::new(APP_MENU).items(app_menu_items()),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", Undo, OsAction::Undo),
@@ -158,20 +161,31 @@ pub fn app_menus() -> Vec<Menu> {
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Close Window", CloseWindow),
         ]),
-        Menu::new("Help").items([
+    ];
+    // The in-window menu sits next to the full Help popover.
+    if cfg!(target_os = "macos") {
+        menus.push(Menu::new("Help").items([
             MenuItem::action("Get Started", ShowGetStarted),
             MenuItem::action("How to Add Turnout to NIMBY Rails", ShowAddInNimby),
             MenuItem::action("Turnout Wiki", OpenWiki),
             MenuItem::separator(),
             MenuItem::action("Report a Problem...", ReportProblem),
-        ]),
-    ]
+        ]));
+    }
+    menus
 }
 
 fn app_menu_items() -> Vec<MenuItem> {
     let mut items = vec![
         MenuItem::action("About Turnout", ShowAbout),
-        MenuItem::action("Check for Updates...", CheckForUpdates),
+        MenuItem::action(
+            if cfg!(target_os = "macos") {
+                "Check for Updates..."
+            } else {
+                "Check for updates…"
+            },
+            CheckForUpdates,
+        ),
         MenuItem::separator(),
         MenuItem::action("Settings...", OpenSettings),
         MenuItem::separator(),
@@ -205,6 +219,14 @@ mod tests {
     }
 
     #[test]
+    fn only_the_native_menu_bar_duplicates_the_help_button() {
+        assert_eq!(
+            app_menus().iter().any(|menu| menu.name == "Help"),
+            cfg!(target_os = "macos")
+        );
+    }
+
+    #[test]
     fn the_app_menu_ends_with_quit_and_reaches_settings() {
         let items = app_menu_items();
         let names = names(&items);
@@ -224,6 +246,37 @@ mod shortcuts {
     use turnout_app::ui::{notices, rail, workspace};
 
     use super::*;
+
+    #[gpui_kit::test]
+    fn close_shortcut_finishes_dispatch_before_removing_settings(cx: &mut TestAppContext) {
+        crate::testing::init_app(cx);
+        cx.update(|cx| window::settings::show(SettingsCategory::General, cx));
+        cx.run_until_parked();
+        let settings = cx.windows()[0];
+        cx.update_window(settings, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+            window.press("secondary-w", cx);
+        })
+        .expect("settings is open");
+        assert_eq!(cx.windows(), [settings]);
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 0);
+    }
+
+    fn keep_running(cx: &mut TestAppContext) {
+        if cfg!(target_os = "linux") {
+            cx.update_window(cx.windows()[0], |_, window, cx| {
+                window.render_frame(cx);
+                window.within("dialog").click("cancel", cx);
+            })
+            .expect("quit confirmation");
+        } else {
+            assert!(cx.has_pending_prompt());
+            cx.simulate_prompt_answer(notices::QUIT_ANSWERS[1]);
+        }
+        cx.run_until_parked();
+    }
 
     #[gpui_kit::test]
     fn main_window_shortcuts_reuse_the_window_and_confirm_quit(cx: &mut TestAppContext) {
@@ -255,13 +308,9 @@ mod shortcuts {
         );
         assert_eq!(cx.windows(), vec![main]);
         press(cx, "secondary-q");
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer(notices::QUIT_ANSWERS[1]);
-        cx.run_until_parked();
+        keep_running(cx);
         press(cx, "secondary-w");
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer(notices::QUIT_ANSWERS[1]);
-        cx.run_until_parked();
+        keep_running(cx);
         assert_eq!(cx.windows(), vec![main]);
         assert_eq!(backend.stops(), 0);
     }
@@ -276,9 +325,7 @@ mod shortcuts {
             lifecycle::request_quit(cx);
         });
         cx.run_until_parked();
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer(notices::QUIT_ANSWERS[1]);
-        cx.run_until_parked();
+        keep_running(cx);
         assert_eq!(backend.stops(), 0);
     }
 }

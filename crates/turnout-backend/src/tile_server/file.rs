@@ -20,12 +20,17 @@ impl FileLayer {
         path: Option<String>,
         kind: LayerKind,
     ) -> Option<Self> {
-        let bbox = data.bbox()?;
+        let mut bounds = Vec::with_capacity(data.placemarks.len());
+        let bbox = data.bbox_with_features(|extent| bounds.push(extent))?;
         let images = decode_images(&data);
         Some(Self {
             bbox,
             source: SourceDef::file(kind, path),
-            runtime: Some(RuntimeData::File { data, images }),
+            runtime: Some(RuntimeData::File {
+                data,
+                images,
+                bounds,
+            }),
         })
     }
 
@@ -71,7 +76,7 @@ impl FileLayer {
 }
 
 impl ServerHandle {
-    pub(super) fn add_file(&self, file: FileLayer, name: String) -> u32 {
+    pub(crate) fn add_file(&self, file: FileLayer, name: String) -> u32 {
         let id = self.next_id();
         if let Some(runtime) = file.runtime {
             self.state.runtime.write().unpoison().insert(id, runtime);

@@ -20,7 +20,7 @@ use gpui_kit::{
 
 use super::add_dialog::AddMapDialog;
 use super::backend::{
-    Direction, HeldEntry, LayerInfo, SourceInfo, SourcesBackend, SourcesSnapshot,
+    Direction, HeldEntry, LayerInfo, NimbyActivity, SourceInfo, SourcesBackend, SourcesSnapshot,
 };
 use super::backend::{LayerProblem, Reply};
 use super::copy;
@@ -59,6 +59,8 @@ pub enum SourcesEvent {
     Changed,
     /// Show this area, `[west, south, east, north]`, on the map.
     ZoomTo([f64; 4]),
+    /// The local metro map’s published centre and zoom.
+    ZoomCity([f64; 2], u32),
     /// Open Settings (Apple Maps lives there).
     OpenSettings,
     /// Open the Report a problem form.
@@ -455,7 +457,19 @@ impl SourcesPanel {
                     )
                     .child(self.source_menu(sid, cx)),
             )
-            .child(self.render_status(source, &status, cx))
+            .when(
+                matches!(source.nimby, NimbyActivity::WaitingForPort(_)),
+                |el| {
+                    el.child(Alert::warning(
+                        id("source-waiting", sid),
+                        format!("{}: {}", source.name, status.text),
+                    ))
+                },
+            )
+            .when(
+                !matches!(source.nimby, NimbyActivity::WaitingForPort(_)),
+                |el| el.child(self.render_status(source, &status, cx)),
+            )
             .when(!source.held_layers.is_empty(), |el| {
                 el.child(self.render_held(Some(sid), HeldKind::Layer, &source.held_layers, cx))
             })

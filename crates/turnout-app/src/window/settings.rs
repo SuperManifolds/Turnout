@@ -2,7 +2,7 @@
 //! right. Pages come from `ui::settings`.
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext, Context, Entity, FontWeight, Global,
     InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
@@ -45,14 +45,13 @@ pub fn selected(cx: &App) -> SettingsCategory {
 }
 
 fn open(cx: &mut App) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<SettingsWindow>)>> {
-    let options = super::options(
+    theme::open_window(
+        TITLE,
         size(px(WIDTH), px(HEIGHT)),
         size(px(MIN_WIDTH), px(MIN_HEIGHT)),
         cx,
-    );
-    gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| SettingsWindow::new(window, cx))
-    })
+        |window, cx| cx.new(|cx| SettingsWindow::new(window, cx)),
+    )
 }
 
 fn opened(result: gpui_kit::Result<()>, _: &mut App) {
@@ -137,7 +136,7 @@ fn open_pages(
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search.read(cx).value().to_string();
         let theme = cx.theme();
         let selected = selected(cx);
@@ -152,21 +151,21 @@ impl Render for SettingsWindow {
             |category, _, cx| select(category, cx),
             cx,
         );
-        let content = v_flex()
+        v_flex()
             .id("settings-window")
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
             .text_size(px(style::TEXT_BODY))
-            .child(
-                TitleBar::new().child(
+            .children(theme::title_bar(window).map(|bar| {
+                bar.child(
                     div()
                         .text_size(px(style::TEXT_BODY))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(TITLE),
-                ),
-            )
+                )
+            }))
             .child(
                 h_flex()
                     .flex_1()
@@ -183,8 +182,7 @@ impl Render for SettingsWindow {
                             .overflow_y_scroll()
                             .child(empty.unwrap_or_else(|| self.page(selected))),
                     ),
-            );
-        super::frame(content)
+            )
     }
 }
 

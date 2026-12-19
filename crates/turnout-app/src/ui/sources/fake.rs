@@ -236,6 +236,7 @@ impl SourcesBackend for FakeSources {
                 visible: true,
                 opacity: 1.0,
                 bbox: WORLD,
+                city_view: None,
                 problem: None,
             });
         }))
@@ -294,6 +295,7 @@ fn demo_layer(
         visible: true,
         opacity,
         bbox: OSLO,
+        city_view: None,
         problem,
     }
 }

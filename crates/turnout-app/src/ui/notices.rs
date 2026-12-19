@@ -9,7 +9,7 @@
 //! - [`SourcesNotices`], on the Map sources page: an old link to the first map
 //!   source that now reaches the rail overlay (F3).
 //!
-//! Two native prompts the shell asks for: [`install_close_notice`] on the main
+//! Two prompts the shell asks for: [`install_close_notice`] on the main
 //! window, which explains the tray the first time the window closes (F1), and
 //! [`confirm_quit`] before quitting while NIMBY Rails is using Turnout (F1).
 //!
@@ -408,6 +408,40 @@ pub fn confirm_quit(window: &mut Window, cx: &mut App) -> Task<bool> {
     if !active_game(cx) {
         return Task::ready(true);
     }
+    quit_prompt(window, cx)
+}
+
+#[cfg(target_os = "linux")]
+fn quit_prompt(window: &mut Window, cx: &mut App) -> Task<bool> {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::button::ButtonVariant;
+
+    // Only Quit sends a reply. Dismissing the dialog or closing its window
+    // drops the sender and keeps the servers running.
+    let (confirm, answer) = futures::channel::oneshot::channel();
+    let confirm = Rc::new(std::cell::Cell::new(Some(confirm)));
+    window.activate_window();
+    window.open_alert_dialog(cx, move |dialog, _, _| {
+        let confirm = Rc::clone(&confirm);
+        dialog
+            .title(QUIT_TITLE)
+            .description(QUIT_DETAIL)
+            .show_cancel(true)
+            .cancel_text(QUIT_ANSWERS[1])
+            .ok_text(QUIT_ANSWERS[0])
+            .ok_variant(ButtonVariant::Danger)
+            .on_ok(move |_, _, _| {
+                if let Some(confirm) = confirm.take() {
+                    let _ = confirm.send(());
+                }
+                true
+            })
+    });
+    cx.background_spawn(async move { answer.await.is_ok() })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn quit_prompt(window: &mut Window, cx: &mut App) -> Task<bool> {
     let answer = window.prompt(
         PromptLevel::Warning,
         QUIT_TITLE,

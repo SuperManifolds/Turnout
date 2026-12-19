@@ -78,6 +78,7 @@ pub struct AddMapDialog {
     step: Step,
     link: Entity<InputState>,
     filter: Entity<InputState>,
+    map_filter: Entity<InputState>,
     busy: bool,
     error: Option<String>,
 }
@@ -93,6 +94,9 @@ impl AddMapDialog {
     ) -> Self {
         let link = cx.new(|cx| InputState::new(window, cx));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(copy::FILTER_CITIES));
+        let map_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter maps"));
+        cx.subscribe(&map_filter, |_, _, _: &InputEvent, cx| cx.notify())
+            .detach();
         cx.subscribe_in(&link, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.submit_link(window, cx);
@@ -109,6 +113,7 @@ impl AddMapDialog {
             step: Step::Choose,
             link,
             filter,
+            map_filter,
             busy: false,
             error: None,
         }
@@ -149,7 +154,14 @@ impl AddMapDialog {
         if self.busy {
             return;
         }
-        self.step = Step::Choose;
+        self.step = match self.step {
+            Step::Maps { kind, .. } => Step::Link(match kind {
+                ServiceKind::Wms => AddChoice::Wms,
+                ServiceKind::Wmts => AddChoice::Wmts,
+                ServiceKind::ArcGis => AddChoice::ArcGis,
+            }),
+            _ => Step::Choose,
+        };
         self.error = None;
         cx.notify();
     }
@@ -183,6 +195,8 @@ impl AddMapDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.map_filter
+            .update(cx, |input, cx| input.set_value("", window, cx));
         let reply = self.backend.list_service_maps(kind, url.clone());
         self.set_busy(cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -272,7 +286,7 @@ impl Render for AddMapDialog {
             Step::Choose => self.render_choices(cx).into_any_element(),
             Step::Link(choice) => self.render_link(*choice, cx).into_any_element(),
             Step::Maps { kind, url, maps } => {
-                Self::render_maps(*kind, url, maps, cx).into_any_element()
+                self.render_maps(*kind, url, maps, cx).into_any_element()
             }
             Step::Cities(cities) => self.render_cities(cities, cx).into_any_element(),
         };
@@ -420,27 +434,33 @@ impl AddMapDialog {
     }
 
     fn render_maps(
+        &self,
         kind: ServiceKind,
         url: &str,
         maps: &[ServiceMap],
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        div()
-            .id("service-maps")
-            .flex()
-            .flex_col()
+        let query = self.map_filter.read(cx).value();
+        let mut matches = model::filter_maps(maps, &query).peekable();
+        v_flex()
             .gap(px(LIST_GAP))
-            .max_h(px(LIST_MAX_HEIGHT))
-            .overflow_y_scroll()
-            .child(div().text_sm().child(if maps.is_empty() {
-                copy::NO_MAPS_FOUND
-            } else {
+            .child(Input::new(&self.map_filter).id("map-filter"))
+            .child(div().text_sm().child(if matches.peek().is_some() {
                 copy::PICK_A_MAP
+            } else {
+                copy::NO_MAPS_FOUND
             }))
-            .children(maps.iter().enumerate().map(|(index, map)| {
-                let layer = model::service_layer(kind, url, &map.id, &map.title);
-                pick_row(format!("service-map-{index}").into(), &map.title, layer, cx)
-            }))
+            .child(
+                v_flex()
+                    .id("service-maps")
+                    .gap(px(LIST_GAP))
+                    .max_h(px(LIST_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .children(matches.enumerate().map(|(index, map)| {
+                        let layer = model::service_layer(kind, url, &map.id, &map.title);
+                        pick_row(format!("service-map-{index}").into(), &map.title, layer, cx)
+                    })),
+            )
     }
 
     fn render_cities(&self, cities: &[CartoMetroCity], cx: &Context<Self>) -> impl IntoElement {

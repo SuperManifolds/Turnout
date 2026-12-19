@@ -146,6 +146,13 @@ fn header(panel: &Entity<SourcesPanel>, sid: u32, layer: &LayerInfo, cx: &App) -
         .child(style::secondary(details, cx).truncate())
 }
 
+fn zoom_target(layer: &LayerInfo) -> SourcesEvent {
+    match layer.city_view {
+        Some((center, zoom)) => SourcesEvent::ZoomCity(center, zoom),
+        None => SourcesEvent::ZoomTo(layer.bbox),
+    }
+}
+
 /// The map's problem with the button that fixes it, when there is one.
 fn problem(
     panel: &Entity<SourcesPanel>,
@@ -156,7 +163,7 @@ fn problem(
     let problem = layer.problem.as_ref()?;
     let note = model::problem_note(problem, layer.kind);
     let lid = layer.id;
-    let bbox = layer.bbox;
+    let target = zoom_target(layer);
     let fix = note.action.map(|action| {
         let panel = panel.clone();
         let label = match action {
@@ -168,7 +175,7 @@ fn problem(
             move |_, _, cx| {
                 panel.update(cx, |panel, cx| match action {
                     ProblemAction::Locate => panel.locate(sid, lid, cx),
-                    ProblemAction::ZoomTo => cx.emit(SourcesEvent::ZoomTo(bbox)),
+                    ProblemAction::ZoomTo => cx.emit(target.clone()),
                     ProblemAction::OpenSettings => cx.emit(SourcesEvent::OpenSettings),
                 });
             },
@@ -233,7 +240,7 @@ fn actions(
     cx: &App,
 ) -> impl IntoElement {
     let lid = layer.id;
-    let bbox = layer.bbox;
+    let target = zoom_target(layer);
     let zoom = panel.clone();
     let remove = panel.clone();
     let rename = panel.clone();
@@ -244,7 +251,7 @@ fn actions(
             style::button(INSPECTOR_ZOOM_ID, ButtonRole::Ghost, copy::ZOOM_TO, cx)
                 .icon(Lucide::Scan)
                 .on_click(move |_, _, cx| {
-                    zoom.update(cx, |_, cx| cx.emit(SourcesEvent::ZoomTo(bbox)));
+                    zoom.update(cx, |_, cx| cx.emit(target.clone()));
                 }),
         )
         .child(

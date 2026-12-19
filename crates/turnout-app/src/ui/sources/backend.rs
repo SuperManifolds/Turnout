@@ -113,6 +113,8 @@ pub struct LayerInfo {
     pub opacity: f32,
     /// `[west, south, east, north]` in degrees.
     pub bbox: [f64; 4],
+    /// Centre and zoom of a bundled `CartoMetro` map, including restored links.
+    pub city_view: Option<([f64; 2], u32)>,
     /// Why the layer isn't drawing, if it isn't.
     pub problem: Option<LayerProblem>,
 }
@@ -154,6 +156,8 @@ pub enum LayerProblem {
 /// What Turnout has seen NIMBY Rails do with a source's link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NimbyActivity {
+    /// The source is editable but its fixed port is unavailable.
+    WaitingForPort(u16),
     /// Nothing this run.
     NotSeen,
     /// The link's `TileJSON` was fetched, but no tiles yet.

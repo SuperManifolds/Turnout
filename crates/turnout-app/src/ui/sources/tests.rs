@@ -30,6 +30,7 @@ fn layer(id: u32, name: &str, kind: LayerKind, problem: Option<LayerProblem>) ->
         visible: true,
         opacity: 1.0,
         bbox: [10.6, 59.8, 10.9, 60.0],
+        city_view: None,
         problem,
     }
 }
@@ -541,4 +542,67 @@ async fn delete_warns_about_unreadable_maps(cx: &mut TestAppContext) {
         assert!(window.try_find("delete-held-warning").is_some());
     })
     .expect("open");
+}
+
+#[gpui_kit::test]
+async fn wms_back_keeps_the_link_and_filter_selects_the_requested_layer(cx: &mut TestAppContext) {
+    use super::backend::ServiceMap;
+
+    let fake = FakeSources::new(two_sources()).with_service_maps(vec![
+        ServiceMap {
+            id: "roads".into(),
+            title: "Roads".into(),
+        },
+        ServiceMap {
+            id: "rail".into(),
+            title: "Stations".into(),
+        },
+    ]);
+    let (window, _, fake) = open(cx, fake);
+    let click = |cx: &mut TestAppContext, id: &'static str, text: Option<&str>| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+            if let Some(text) = text {
+                window.input(text, cx);
+            }
+        })
+        .expect("open dialog");
+        cx.run_until_parked();
+    };
+    click(cx, "add-map-2", None);
+    wait_for_dialog(cx, window).await;
+    click(cx, "choice-wms", None);
+    click(cx, "link-input", Some("https://wms.geonorge.no"));
+    click(cx, "link-submit", None);
+    click(cx, "add-back", None);
+    click(cx, "link-submit", None);
+    click(cx, "map-filter", Some("sta"));
+    click(cx, "service-map-0", None);
+    assert_eq!(
+        adds(&fake),
+        vec![(
+            2,
+            NewLayer::Wms {
+                url: "https://wms.geonorge.no".into(),
+                layer_name: "rail".into(),
+                name: "Stations".into(),
+            }
+        )]
+    );
+}
+
+#[gpui_kit::test]
+fn busy_source_keeps_edit_controls_without_a_copy_link(cx: &mut TestAppContext) {
+    let mut snapshot = two_sources();
+    snapshot.sources[0].nimby = NimbyActivity::WaitingForPort(17853);
+    let (window, _, _) = open(cx, FakeSources::new(snapshot));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("source-waiting-1").visible());
+        assert!(window.find("add-map-1").visible());
+        assert!(window.try_find("copy-link-1").is_none());
+        assert!(window.find("copy-link-2").visible());
+    })
+    .expect("source cards");
 }

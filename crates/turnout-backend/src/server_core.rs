@@ -121,7 +121,7 @@ pub async fn bind_with_retry(port: u16) -> Result<TcpListener, BindError> {
 /// Unix-only: on Windows `SO_REUSEADDR` lets an unrelated socket steal the port,
 /// and Windows frees a closed listener's port promptly anyway (the single-instance
 /// guard covers the duplicate-launch case there).
-fn bind_reusable(port: u16) -> std::io::Result<TcpListener> {
+pub(crate) fn bind_reusable(port: u16) -> std::io::Result<TcpListener> {
     let socket = tokio::net::TcpSocket::new_v4()?;
     #[cfg(unix)]
     socket.set_reuseaddr(true)?;
@@ -303,8 +303,23 @@ pub async fn send_with_retry<F>(build: F) -> Result<reqwest::Response, FetchErro
 where
     F: Fn() -> reqwest::RequestBuilder,
 {
+    send_with_budget(build, MAX_RETRIES).await
+}
+
+/// Group tiles share a per-layer backoff instead of sleeping in each request.
+pub(crate) async fn send_once<F>(build: F) -> Result<reqwest::Response, FetchError>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    send_with_budget(build, 0).await
+}
+
+async fn send_with_budget<F>(build: F, retries: u32) -> Result<reqwest::Response, FetchError>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
     let mut delay = INITIAL_RETRY_DELAY;
-    for attempt in 0..=MAX_RETRIES {
+    for attempt in 0..=retries {
         match build().send().await {
             Ok(resp) if resp.status().is_success() => return Ok(resp),
             Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
@@ -316,13 +331,13 @@ where
                 return Err(FetchError::Forbidden);
             }
             Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                if attempt == MAX_RETRIES {
+                if attempt == retries {
                     return Err(FetchError::Throttled);
                 }
                 let wait = parse_retry_after(resp.headers()).unwrap_or(DEFAULT_RETRY_AFTER);
                 tokio::time::sleep(wait).await;
             }
-            _ if attempt < MAX_RETRIES => {
+            _ if attempt < retries => {
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(MAX_RETRY_DELAY);
             }
