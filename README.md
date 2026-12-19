@@ -1,3 +1,7 @@
+> **Turnout is developed on Tangled:** https://tangled.org/alex.sorlie.io/Turnout
+> Issues and pull requests: https://tangled.org/alex.sorlie.io/Turnout/issues and https://tangled.org/alex.sorlie.io/Turnout/pulls
+> This GitHub repository is a mirror for releases only, so that existing installs keep updating. Its code is no longer updated here.
+
 <p align="center">
   <img src="src-tauri/icons/128x128@2x.png" width="128" height="128" alt="Turnout icon">
 </p>
