@@ -7,7 +7,7 @@ use gpui::{
     TestAppContext, VisualTestContext, point, px, size,
 };
 use turnout_core::map_camera::{Camera, Viewport};
-use turnout_core::tile_budget::{DECODED_BUDGET, Rung, decoded_budget};
+use turnout_core::tile_budget::{DECODED_BUDGET, Density, Rung, decoded_budget};
 use turnout_core::web_mercator::{LngLat, LngLatBounds, project};
 
 use super::basemap::BaseMap;
@@ -361,9 +361,30 @@ fn two_sources_and_rail_cover_both_reference_views(cx: &mut TestAppContext) {
     let mut h = open(cx, centre_view(12.0), keyed_base()).with_orm();
     h.map
         .update(h.cx, |map, cx| map.set_groups(&[source(1), source(2)], cx));
-    for (width, height, scale, rung, orm, raster) in [
-        (1512.0, 982.0, 2.0, Rung::L1, (13, 3, 2), (3, 2)),
-        (2560.0, 1440.0, 1.0, Rung::L2, (12, 3, 2), (5, 3)),
+    let retina = Rung::Floor {
+        rail: Density::Sharp,
+        sources: Density::Sharp,
+        base: Density::Half,
+    };
+    for (width, height, scale, rung, orm, source, base) in [
+        (
+            1512.0,
+            982.0,
+            2.0,
+            retina,
+            (13, 3, 2),
+            (14, 6, 4),
+            (12, 2, 1),
+        ),
+        (
+            2560.0,
+            1440.0,
+            1.0,
+            Rung::L2,
+            (12, 3, 2),
+            (13, 5, 3),
+            (13, 5, 3),
+        ),
     ] {
         h.cx.simulate_scale_factor_change(scale);
         h.cx.simulate_resize(size(px(width), px(height)));
@@ -382,8 +403,9 @@ fn two_sources_and_rail_cover_both_reference_views(cx: &mut TestAppContext) {
                 .collect::<BTreeSet<_>>()
         };
         assert_eq!(h.painted(LayerKey::Orm), expected(orm.0, orm.1, orm.2));
-        for key in [LayerKey::Base, LayerKey::Group(1), LayerKey::Group(2)] {
-            assert_eq!(h.painted(key), expected(13, raster.0, raster.1));
+        assert_eq!(h.painted(LayerKey::Base), expected(base.0, base.1, base.2));
+        for key in [LayerKey::Group(1), LayerKey::Group(2)] {
+            assert_eq!(h.painted(key), expected(source.0, source.1, source.2));
         }
     }
 }

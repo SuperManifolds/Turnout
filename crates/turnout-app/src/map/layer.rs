@@ -2,7 +2,7 @@
 //! (overlay groups) and the rail overlay (ORM), and the URL of each tile.
 
 use gpui::SharedString;
-use turnout_core::tile_budget::LayerDemand;
+use turnout_core::tile_budget::{LayerDemand, LayerPriority};
 use turnout_core::tile_cover::{TileGrid, TileId};
 
 /// ORM and the rendered base serve 512 px tiles. At high density the map
@@ -174,7 +174,11 @@ impl Layer {
             grid: self.grid,
             sharp_px: self.sharp_px,
             standard_px: self.standard_px,
-            priority: matches!(self.key, LayerKey::Base | LayerKey::Orm),
+            priority: match self.key {
+                LayerKey::Base => LayerPriority::Base,
+                LayerKey::Group(_) => LayerPriority::Source,
+                LayerKey::Orm => LayerPriority::Rail,
+            },
         }
     }
 
@@ -387,18 +391,43 @@ mod tests {
             let base = base.layer().expect("base map");
             let single = [base.demand(), group.demand(), orm.demand()];
             let double = [base.demand(), group.demand(), group.demand(), orm.demand()];
-            for (width, height, scale, one, two) in [
-                (1512.0, 982.0, 2.0, Rung::L0, Rung::L1),
-                (1920.0, 1080.0, 1.0, Rung::L2, Rung::L2),
-                (2560.0, 1440.0, 1.0, Rung::L2, Rung::L2),
-                (3008.0, 1692.0, 2.0, Rung::L2, Rung::ParentSources),
+            for (width, height, scale, one) in [
+                (1512.0, 982.0, 2.0, Rung::L0),
+                (1920.0, 1080.0, 1.0, Rung::L2),
+                (2560.0, 1440.0, 1.0, Rung::L2),
+                (3008.0, 1692.0, 2.0, Rung::L2),
             ] {
                 let vp = Viewport { width, height };
-                for (demands, expected) in [(&single[..], one), (&double[..], two)] {
-                    let rung = choose_rung(&camera, vp, scale, demands);
-                    assert_eq!(rung, expected);
-                    assert!(rung.visible_bytes(&camera, vp, demands) <= VISIBLE_BUDGET);
-                }
+                assert_eq!(choose_rung(&camera, vp, scale, &single), one);
+            }
+
+            // Logical viewport and scale, then texels per logical pixel for
+            // rail, each source and base. Include both meanings of 4K @2x.
+            for (width, height, scale, expected) in [
+                (1512.0, 982.0, 2.0, [2.0, 2.0, 0.5]),
+                (2560.0, 1440.0, 1.0, [1.0, 1.0, 1.0]),
+                (3840.0, 2160.0, 1.0, [1.0, 0.5, 0.5]),
+                (1920.0, 1080.0, 2.0, [2.0, 1.0, 1.0]),
+                (2560.0, 1440.0, 1.5, [2.0, 0.5, 0.5]),
+                (2560.0, 1440.0, 2.0, [2.0, 0.5, 0.5]),
+                (3008.0, 1692.0, 2.0, [1.0, 1.0, 0.5]),
+                (3840.0, 2160.0, 1.5, [1.0, 0.5, 0.5]),
+                (3840.0, 2160.0, 2.0, [1.0, 0.5, 0.5]),
+            ] {
+                let vp = Viewport { width, height };
+                let rung = choose_rung(&camera, vp, scale, &double);
+                assert_ne!(rung, Rung::L4);
+                assert!(rung.visible_bytes(&camera, vp, &double) <= VISIBLE_BUDGET);
+                let densities = [&orm, &group, &base].map(|layer| {
+                    let sample = rung.sampling(layer.demand());
+                    f64::from(sample.ratio) * f64::from(layer.standard_px)
+                        / sample.grid.logical_size
+                });
+                assert_eq!(
+                    densities, expected,
+                    "{vp:?} at {scale}x with {:?}",
+                    base.url
+                );
             }
         }
     }

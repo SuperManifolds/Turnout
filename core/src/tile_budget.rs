@@ -7,15 +7,15 @@ use std::hash::Hash;
 use crate::map_camera::{Camera, Viewport};
 use crate::tile_cover::{LevelPolicy, TileGrid, tile_level, worst_case_count};
 
-/// A 1512 x 982 Retina view needs up to 99.25 MiB for two sharp 512 px
-/// layers and one sharp 256 px source. At 3008 x 1692 the same layers at
-/// standard density need 96 MiB. Each tile also costs a GPU atlas copy.
+/// Each decoded tile also costs a GPU atlas copy.
 pub const DECODED_BUDGET: usize = 106 << 20;
 /// Keep small views at 24 MiB, growing only to fit larger covers plus room
 /// for fallbacks and recently seen tiles when panning back.
 const MIN_DECODED_BUDGET: usize = 24 << 20;
 const PAN_RESERVE: usize = 6 << 20;
-pub const VISIBLE_BUDGET: usize = DECODED_BUDGET - PAN_RESERVE;
+/// A 5K view needs up to 77 MiB for sharp rail and 24 MiB for a rendered
+/// base and two sources at 4x stretch. Leave at least 5 MiB for panning.
+pub const VISIBLE_BUDGET: usize = DECODED_BUDGET - (5 << 20);
 /// How many levels up the planner looks for a fallback tile.
 pub const MAX_ANCESTOR_DEPTH: u8 = 4;
 /// Display scale from which a screen counts as high-DPI.
@@ -23,25 +23,46 @@ pub const HIDPI_SCALE: f32 = 1.5;
 /// Bytes per decoded pixel (BGRA8).
 const BYTES_PER_PIXEL: usize = 4;
 
-/// Steps of the quality ladder, best first.
+/// Detail priority, independent of the order in which layers are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerPriority {
+    Rail,
+    Source,
+    Base,
+}
+
+/// Pixels per logical pixel at integer zoom, before native-level clamping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Density {
+    Sharp,
+    Standard,
+    Half,
+    Quarter,
+}
+
+/// Steps of the quality ladder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rung {
-    /// All layers sharp (high-DPI screens only).
+    /// All layers sharp at the nearest level (high-DPI screens only).
     L0,
-    /// All layers sharp at floor levels.
-    SharpFloor,
-    /// Keep the base and rail sharp, use standard density for map sources.
-    L1,
-    /// Standard tiles at the nearest level.
+    /// All layers standard at the nearest level.
     L2,
-    /// Standard tiles at floor levels.
-    L3,
-    /// Only lower-priority sources use parent tiles.
-    ParentSources,
-    /// Standard tiles one level coarser than floor, scaled to cover the view.
-    Parent,
-    /// As Parent, loaded centre-out until the budget is full.
+    /// Layer-specific densities at floor levels.
+    Floor {
+        rail: Density,
+        sources: Density,
+        base: Density,
+    },
+    /// Half density, loaded centre-out until the budget is full.
     L4,
+}
+
+const fn floor(rail: Density, sources: Density, base: Density) -> Rung {
+    Rung::Floor {
+        rail,
+        sources,
+        base,
+    }
 }
 
 /// What one visible layer costs, listed in draw order, bottom first.
@@ -51,8 +72,7 @@ pub struct LayerDemand {
     /// Pixel width of an `@2x` tile. Without one, use the next native level.
     pub sharp_px: Option<u32>,
     pub standard_px: u32,
-    /// Keep sharp at L1.
-    pub priority: bool,
+    pub priority: LayerPriority,
 }
 
 /// The same sampling decision drives the budget, cover and tile requests.
@@ -68,23 +88,31 @@ impl Rung {
     /// without a second renderer. `tile_level` clamps to the source's limit.
     #[must_use]
     pub fn sampling(self, layer: LayerDemand) -> Sampling {
-        let sharp =
-            matches!(self, Self::L0 | Self::SharpFloor) || (self == Self::L1 && layer.priority);
+        let density = match self {
+            Self::L0 => Density::Sharp,
+            Self::L2 => Density::Standard,
+            Self::L4 => Density::Half,
+            Self::Floor {
+                rail,
+                sources,
+                base,
+            } => match layer.priority {
+                LayerPriority::Rail => rail,
+                LayerPriority::Source => sources,
+                LayerPriority::Base => base,
+            },
+        };
         let mut grid = layer.grid;
-        let (ratio, px) = match (sharp, layer.sharp_px) {
-            (true, Some(px)) => (2, px),
-            (true, None) => {
-                grid.logical_size /= 2.0;
-                (1, layer.standard_px)
-            }
-            (false, _) => {
-                if matches!(self, Self::Parent | Self::L4)
-                    || (self == Self::ParentSources && !layer.priority)
-                {
-                    grid.logical_size *= 2.0;
-                }
-                (1, layer.standard_px)
-            }
+        let (ratio, px) = if let (Density::Sharp, Some(px)) = (density, layer.sharp_px) {
+            (2, px)
+        } else {
+            grid.logical_size *= match density {
+                Density::Sharp => 0.5,
+                Density::Standard => 1.0,
+                Density::Half => 2.0,
+                Density::Quarter => 4.0,
+            };
+            (1, layer.standard_px)
         };
         Sampling {
             grid,
@@ -124,22 +152,43 @@ impl Rung {
     }
 }
 
-/// The best rung that leaves room for the pan reserve. Standard-DPI screens
-/// start at L2 since sharp tiles are for high-DPI screens only.
+/// Price rail first, then map sources, then the background. Try the base
+/// at 2x and 4x stretch before lowering the sources, and restore as much
+/// background detail as fits at each step. Sources share a density.
 #[must_use]
 pub fn choose_rung(camera: &Camera, vp: Viewport, scale: f32, demands: &[LayerDemand]) -> Rung {
+    use Density::{Half, Quarter, Sharp, Standard};
+
+    // Each floor row lists rail, sources, base in priority order.
     let ladder: &[Rung] = if is_hidpi(scale) {
         &[
             Rung::L0,
-            Rung::SharpFloor,
-            Rung::L1,
+            floor(Sharp, Sharp, Sharp),
+            floor(Sharp, Sharp, Standard),
+            floor(Sharp, Sharp, Half),
+            floor(Sharp, Standard, Standard),
+            floor(Sharp, Standard, Half),
+            floor(Sharp, Half, Half),
             Rung::L2,
-            Rung::L3,
-            Rung::ParentSources,
-            Rung::Parent,
+            floor(Standard, Standard, Standard),
+            floor(Standard, Standard, Half),
+            floor(Standard, Half, Half),
+            floor(Half, Half, Half),
         ]
     } else {
-        &[Rung::L2, Rung::L3, Rung::ParentSources, Rung::Parent]
+        &[
+            Rung::L2,
+            floor(Standard, Standard, Standard),
+            floor(Standard, Standard, Half),
+            floor(Standard, Standard, Quarter),
+            floor(Standard, Half, Half),
+            floor(Standard, Half, Quarter),
+            floor(Standard, Quarter, Quarter),
+            floor(Half, Half, Half),
+            floor(Half, Half, Quarter),
+            floor(Half, Quarter, Quarter),
+            floor(Quarter, Quarter, Quarter),
+        ]
     };
     ladder
         .iter()
@@ -313,6 +362,7 @@ impl<K: Clone + Eq + Hash> ByteLru<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Density::{Half, Quarter, Sharp, Standard};
 
     const MIB: usize = 1 << 20;
 
@@ -330,7 +380,7 @@ mod tests {
             grid: grid(256.0, 20),
             sharp_px: Some(512),
             standard_px: 256,
-            priority: true,
+            priority: LayerPriority::Base,
         }
     }
 
@@ -339,7 +389,7 @@ mod tests {
             grid: grid(256.0, 22),
             sharp_px: None,
             standard_px: 256,
-            priority: false,
+            priority: LayerPriority::Source,
         }
     }
 
@@ -348,7 +398,7 @@ mod tests {
             grid: grid(512.0, 19),
             sharp_px: None,
             standard_px: 512,
-            priority: true,
+            priority: LayerPriority::Rail,
         }
     }
 
@@ -407,10 +457,20 @@ mod tests {
     /// Rung and visible MiB at integer zoom, for one and three groups.
     const TABLE: [(Rung, f64, Rung, f64); 5] = [
         (Rung::L2, 47.0, Rung::L2, 74.0),
-        (Rung::L0, 99.25, Rung::L1, 96.25),
-        (Rung::L2, 47.0, Rung::L2, 74.0),
-        (Rung::L2, 62.5, Rung::ParentSources, 61.25),
-        (Rung::L2, 62.5, Rung::ParentSources, 61.25),
+        (Rung::L0, 99.25, floor(Sharp, Standard, Standard), 70.0),
+        (
+            floor(Sharp, Sharp, Half),
+            99.0,
+            floor(Sharp, Standard, Half),
+            99.5,
+        ),
+        (Rung::L2, 62.5, Rung::L2, 101.0),
+        (
+            floor(Sharp, Half, Half),
+            89.0,
+            floor(Sharp, Half, Half),
+            101.0,
+        ),
     ];
 
     fn camera(zoom: f64) -> Camera {
@@ -444,10 +504,13 @@ mod tests {
     fn upper_rungs_match_the_memory_table_costs() {
         let demands = layers(1);
         let camera = camera(12.0);
-        for (screen, all, priority) in [(1, 99.25, 78.75), (2, 148.0, 121.5)] {
+        for (screen, all, priority) in [(1, 99.25, 73.0), (2, 148.0, 107.5)] {
             let (_, vp, _) = SCREENS[screen];
             assert_eq!(mib(Rung::L0.visible_bytes(&camera, vp, &demands)), all);
-            assert_eq!(mib(Rung::L1.visible_bytes(&camera, vp, &demands)), priority);
+            assert_eq!(
+                mib(floor(Sharp, Sharp, Standard).visible_bytes(&camera, vp, &demands)),
+                priority
+            );
         }
         let (_, vp, _) = SCREENS[0];
         let fractional = Camera {
@@ -469,27 +532,50 @@ mod tests {
         }
         assert_eq!(tile_level(19.0, &rail.grid, LevelPolicy::Floor), 19);
         assert_eq!(Rung::L0.sampling(group()).grid.logical_size, 128.0);
-        assert_eq!(Rung::L1.sampling(group()).grid.logical_size, 256.0);
-        assert_eq!(Rung::L1.sampling(orm()), rail);
-        assert_eq!(Rung::L1.sampling(base()), carto);
+        let mixed = floor(Sharp, Standard, Half);
+        assert_eq!(mixed.sampling(group()).grid.logical_size, 256.0);
+        assert_eq!(mixed.sampling(orm()), rail);
+        assert_eq!(mixed.sampling(base()).grid.logical_size, 512.0);
+        assert_eq!(mixed.sampling(base()).ratio, 1);
     }
 
     #[test]
     fn zoom_regains_detail_before_the_next_integer_level() {
         let (_, vp, scale) = SCREENS[3];
-        let demands = layers(3);
+        let demands = layers(4);
         assert_eq!(
             choose_rung(&camera(12.0), vp, scale, &demands),
-            Rung::ParentSources
+            floor(Standard, Half, Half)
         );
-        assert_eq!(choose_rung(&camera(12.9), vp, scale, &demands), Rung::L3);
-        assert_eq!(choose_rung(&camera(12.0), vp, scale, &layers(15)), Rung::L4);
+        assert_eq!(
+            choose_rung(&camera(12.9), vp, scale, &demands),
+            floor(Standard, Standard, Standard)
+        );
+        assert_eq!(choose_rung(&camera(12.0), vp, scale, &layers(32)), Rung::L4);
         let (_, vp, scale) = SCREENS[1];
         assert_eq!(
             choose_rung(&camera(12.6), vp, scale, &layers(1)),
-            Rung::SharpFloor
+            floor(Sharp, Sharp, Sharp)
         );
         assert_eq!(choose_rung(&camera(12.99), vp, scale, &layers(1)), Rung::L0);
+    }
+
+    #[test]
+    fn reduce_background_twice_before_sources_then_rail() {
+        let vp = Viewport {
+            width: 3840.0,
+            height: 2160.0,
+        };
+        let cam = camera(14.0);
+        let choose = |groups| choose_rung(&cam, vp, 1.0, &layers(groups));
+        assert_eq!(choose(1), floor(Standard, Standard, Quarter));
+        assert_eq!(choose(2), floor(Standard, Half, Half));
+        assert_eq!(choose(3), floor(Standard, Half, Quarter));
+        assert_eq!(choose(4), floor(Standard, Quarter, Quarter));
+        assert_eq!(choose(9), floor(Half, Quarter, Quarter));
+        assert_eq!(choose(16), floor(Quarter, Quarter, Quarter));
+        assert_eq!(choose(18), Rung::L4);
+        assert_eq!(choose(1).sampling(base()).grid.logical_size, 1024.0);
     }
 
     #[test]
@@ -498,6 +584,7 @@ mod tests {
         assert_eq!(decoded_budget(30 * MIB), 36 * MIB);
         assert_eq!(decoded_budget(42 * MIB), 48 * MIB);
         assert_eq!(decoded_budget(100 * MIB), 106 * MIB);
+        assert_eq!(decoded_budget(VISIBLE_BUDGET), DECODED_BUDGET);
         assert_eq!(decoded_budget(120 * MIB), 106 * MIB);
     }
 
