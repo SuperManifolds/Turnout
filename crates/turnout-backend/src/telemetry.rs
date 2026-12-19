@@ -14,26 +14,10 @@ use sentry::protocol::{SpanStatus, Unit, Value};
 
 use crate::server_core::UnpoisonExt;
 
-/// Share of cache-miss tile requests traced. A pan requests dozens of tiles, so
-/// 1% still traces a few per session.
-const TILE_TRACE_RATE: f32 = 0.01;
-/// Share of app starts traced.
-const START_TRACE_RATE: f32 = 1.0;
-/// Transaction operations, which [`traces_sampler`] samples by.
 const OP_TILE: &str = "orm.tile";
 const OP_START: &str = "app.start";
 /// How often counters and gauges are sent.
 const REPORT_INTERVAL: Duration = Duration::from_mins(1);
-
-/// Picks the sample rate for a transaction by its operation. Other operations
-/// (none today) are not traced.
-pub(crate) fn traces_sampler(ctx: &sentry::TransactionContext) -> f32 {
-    match ctx.operation() {
-        OP_TILE => TILE_TRACE_RATE,
-        OP_START => START_TRACE_RATE,
-        _ => 0.0,
-    }
-}
 
 /// The GPU mbgl renders with, set once from the crash-reporting scope so every
 /// render metric can be split by it.

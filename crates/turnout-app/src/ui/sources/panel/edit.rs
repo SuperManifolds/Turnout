@@ -32,14 +32,21 @@ pub(super) fn rename_dialog(
     let Some(name) = name else { return };
     let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
     let panel = panel.downgrade();
-    window.open_alert_dialog(cx, move |dialog, _, _| {
+    window.open_alert_dialog(cx, move |dialog, _, cx| {
         let panel = panel.clone();
         let input = input.clone();
         dialog
             .title(title)
             .show_cancel(true)
             .ok_text(copy::RENAME)
-            .child(Input::new(&input).id("rename-input"))
+            .child(Input::new(&input).id("rename-input").aria_label(title))
+            .when(input.read(cx).value().trim().is_empty(), |dialog| {
+                dialog.child(crate::ui::settings::layout::problem(
+                    "rename-required",
+                    "Enter a name.",
+                    cx,
+                ))
+            })
             .on_ok(move |_, _, cx| {
                 let name = input.read(cx).value().trim().to_owned();
                 if name.is_empty() {
@@ -80,6 +87,7 @@ pub(super) fn move_dialog(
                     s.name.clone(),
                     cx,
                 )
+                .accessibility_label(s.name.clone())
                 .tooltip(s.tilejson_url.clone())
                 .on_click(move |_, window, cx| {
                     window.close_dialog(cx);
@@ -139,7 +147,14 @@ impl SourcesPanel {
                 Err(error) => Err(error),
             };
             let _ = this.update(cx, |panel, cx| match result {
-                Ok(_) => panel.apply(backend.snapshot(), cx),
+                Ok(_) => {
+                    panel.locate_error = None;
+                    panel.apply(backend.snapshot(), cx);
+                }
+                Err(error) if panel.selected == Some((source, layer)) => {
+                    panel.locate_error = Some(error);
+                    cx.notify();
+                }
                 Err(error) => panel.show_error(error, cx),
             });
         })

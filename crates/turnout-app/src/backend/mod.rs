@@ -153,8 +153,6 @@ pub fn init_crash_reporting(release: &'static str) -> Option<CrashReporting> {
             options
         },
     )?;
-    turnout_backend::telemetry::start_app_trace();
-    turnout_backend::telemetry::spawn_reporter();
     Some(guard)
 }
 
@@ -280,8 +278,9 @@ pub fn stop(cx: &mut App) {
 
 impl Backend for Facade {
     fn status_line(&self) -> String {
+        let health = self.orm_health();
         status_text(
-            self.orm_health().disabled_reason.is_none(),
+            health.disabled_reason.is_none() && !health.upstream_failing,
             self.overlay_status().groups.len(),
         )
     }

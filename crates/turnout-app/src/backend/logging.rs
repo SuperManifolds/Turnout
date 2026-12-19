@@ -1,11 +1,8 @@
-//! Logging: leveled lines on stderr, the log tail kept for problem reports, and
-//! Sentry's layers. `error!` becomes a Sentry issue, info and above become
-//! structured logs and breadcrumbs (the trail before a crash). Noisy
-//! dependencies reach Sentry logs only at error and never become issues. The
-//! Sentry layers do nothing until a client is bound, and stay inert when crash
-//! reporting is off. `RUST_LOG` overrides the default level (info).
+//! Logging: leveled lines on stderr and a diagnostic tail for reports. Sentry
+//! receives errors with recent breadcrumbs when crash reporting is enabled.
+//! `RUST_LOG` overrides the default level (info).
 
-use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer, LogLayer};
+use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer};
 use tracing::Level;
 use tracing_subscriber::prelude::*;
 use turnout_backend::log_tail;
@@ -66,10 +63,6 @@ pub fn init() {
                 noisy_level: None,
             }),
         )
-        .with(LogLayer::new().with_filter(SentryFilter {
-            level: Level::INFO,
-            noisy_level: Some(Level::ERROR),
-        }))
         .with(BreadcrumbLayer::new().with_filter(SentryFilter {
             level: Level::INFO,
             noisy_level: Some(Level::INFO),
@@ -198,21 +191,18 @@ mod tests {
         use sentry::protocol::{EnvelopeItem, ItemContainer};
 
         let envelopes = sentry::test::with_captured_envelopes(|| {
-            let subscriber = tracing_subscriber::registry()
-                .with(LogLayer::new().with_filter(SentryFilter {
-                    level: Level::INFO,
-                    noisy_level: Some(Level::ERROR),
-                }))
-                .with(BreadcrumbLayer::new().with_filter(SentryFilter {
+            let subscriber = tracing_subscriber::registry().with(
+                BreadcrumbLayer::new().with_filter(SentryFilter {
                     level: Level::INFO,
                     noisy_level: Some(Level::INFO),
-                }));
+                }),
+            );
             tracing::subscriber::with_default(subscriber, || {
                 tracing::warn!(target: LAYER_HEALTH_TARGET, "Apple: Forbidden");
                 tracing::info!(target: LAYER_HEALTH_TARGET, "Apple: 24 failures so far: Forbidden");
                 tracing::info!(target: LAYER_HEALTH_TARGET, "Apple recovered after 24 failures");
                 // Inspect the breadcrumbs attached to a subsequent report.
-                sentry::capture_message("Map report", sentry::Level::Info);
+                sentry::capture_message("Map report", sentry::Level::Error);
             });
         });
         let mut logs = Vec::new();
@@ -233,7 +223,7 @@ mod tests {
                 _ => (),
             }
         }
-        assert_eq!(logs, ["Apple: Forbidden"]);
+        assert!(logs.is_empty(), "unexpected standalone logs: {logs:?}");
         assert_eq!(crumbs, [Some("Apple: Forbidden")]);
     }
 

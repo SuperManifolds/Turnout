@@ -188,6 +188,8 @@ pub struct Layer {
     pub name: String,
     pub bbox: (f64, f64, f64, f64),
     pub visible: bool,
+    /// Restore only these layers when the source is shown again.
+    pub(crate) hidden_by_group: bool,
     pub opacity: f32,
     pub source: SourceDef,
 }
@@ -259,8 +261,17 @@ impl ServerHandle {
     pub(crate) fn add_wms_layer(&self, base_url: String, layer_name: String, crs: String, display_name: String) -> u32 {
         let id = self.next_id();
         self.push_layer(Layer {
-            id, name: display_name, bbox: WEB_MERCATOR_EXTENT, visible: true, opacity: 1.0,
-            source: SourceDef::Wms { base_url, layer_name, crs },
+            id,
+            name: display_name,
+            bbox: WEB_MERCATOR_EXTENT,
+            visible: true,
+            hidden_by_group: false,
+            opacity: 1.0,
+            source: SourceDef::Wms {
+                base_url,
+                layer_name,
+                crs,
+            },
         });
         id
     }
@@ -278,7 +289,13 @@ impl ServerHandle {
             _ => SourceDef::Xyz { url_template },
         };
         self.push_layer(Layer {
-            id, name: display_name, bbox: WEB_MERCATOR_EXTENT, visible: true, opacity: 1.0, source,
+            id,
+            name: display_name,
+            bbox: WEB_MERCATOR_EXTENT,
+            visible: true,
+            hidden_by_group: false,
+            opacity: 1.0,
+            source,
         });
         id
     }
@@ -286,8 +303,16 @@ impl ServerHandle {
     pub(crate) fn add_arcgis_layer(&self, base_url: String, service_name: String, display_name: String) -> u32 {
         let id = self.next_id();
         self.push_layer(Layer {
-            id, name: display_name, bbox: WEB_MERCATOR_EXTENT, visible: true, opacity: 1.0,
-            source: SourceDef::ArcGis { base_url, service_name },
+            id,
+            name: display_name,
+            bbox: WEB_MERCATOR_EXTENT,
+            visible: true,
+            hidden_by_group: false,
+            opacity: 1.0,
+            source: SourceDef::ArcGis {
+                base_url,
+                service_name,
+            },
         });
         id
     }
@@ -313,6 +338,7 @@ impl ServerHandle {
             name: display_name,
             bbox: WEB_MERCATOR_EXTENT,
             visible: true,
+            hidden_by_group: false,
             opacity: 1.0,
             source,
         });
@@ -412,9 +438,14 @@ impl ServerHandle {
     }
 
     pub(crate) fn set_layer_visible(&self, id: u32, visible: bool) -> bool {
+        self.restore_visibility(id, visible, false)
+    }
+
+    pub(crate) fn restore_visibility(&self, id: u32, visible: bool, hidden_by_group: bool) -> bool {
         let mut layers = self.state.layers.write().unpoison();
         if let Some(layer) = layers.iter_mut().find(|l| l.id == id) {
             layer.visible = visible;
+            layer.hidden_by_group = !visible && hidden_by_group;
             drop(layers);
             self.clear_cache();
             true
@@ -425,8 +456,20 @@ impl ServerHandle {
 
     pub fn set_all_visible(&self, visible: bool) {
         let mut layers = self.state.layers.write().unpoison();
+        // An all-off legacy source has no remembered selection. Its eye
+        // still provides a way to show all maps.
+        let restore = visible
+            && layers
+                .iter()
+                .any(|layer| layer.hidden_by_group || layer.visible);
         for layer in layers.iter_mut() {
-            layer.visible = visible;
+            if visible {
+                layer.visible |= !restore || layer.hidden_by_group;
+                layer.hidden_by_group = false;
+            } else {
+                layer.hidden_by_group |= layer.visible;
+                layer.visible = false;
+            }
         }
         drop(layers);
         self.clear_cache();

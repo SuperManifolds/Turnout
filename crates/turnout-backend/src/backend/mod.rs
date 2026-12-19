@@ -262,11 +262,12 @@ impl Backend {
             },
             last_tilejson: link.tilejson_at,
             last_tile: link.tile_at,
-            last_outcome: None,
-            failed_tiles: 0,
+            last_outcome: link.last_outcome,
+            failed_tiles: link.failed_tiles,
         });
         let groups = crate::overlay::nimby_activity(&self.inner.overlays)
             .into_iter()
+            .filter(|(_, seen)| seen.tile.is_some())
             .map(|(id, seen)| SourceActivity {
                 source: SourceKey::Group { id },
                 last_tilejson: seen.tilejson,

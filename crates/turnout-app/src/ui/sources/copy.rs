@@ -50,7 +50,7 @@ pub const NIMBY_OPENED: &str = "NIMBY Rails opened this link";
 pub const NIMBY_FAILED: &str = "Some tiles failed: see the maps below";
 
 pub const ADD_TITLE_PREFIX: &str = "Add a map to";
-pub const ADD_FOOTER: &str = "Maps from the internet need a connection while NIMBY Rails loads them, because Turnout fetches them for the game.";
+pub const ADD_FOOTER: &str = "Online maps need an internet connection while you play.";
 pub const BACK: &str = "Back";
 pub const ADD: &str = "Add";
 pub const FIND_MAPS: &str = "Find maps";
@@ -58,6 +58,7 @@ pub const LOADING: &str = "Loading…";
 pub const PICK_A_MAP: &str = "Pick a map:";
 pub const PICK_A_CITY: &str = "Pick a city:";
 pub const NO_MAPS_FOUND: &str = "The server answered, but lists no maps Turnout can show.";
+pub const NO_CITIES: &str = "No cities match. Try a different name.";
 pub const FILTER_CITIES: &str = "Filter cities";
 pub const PICK_FILE_PROMPT: &str = "Add map";
 

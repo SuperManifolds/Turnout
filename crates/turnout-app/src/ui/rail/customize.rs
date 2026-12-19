@@ -13,8 +13,8 @@ use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, RenderOnce, SharedString, Styled, Subscription, TestSupportExt, Window,
-    div, px,
+    ParentElement, Render, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, TestSupportExt, Window, div, px,
 };
 use serde_json::{Map, Value};
 use turnout_core::orm_levels::{
@@ -531,6 +531,10 @@ impl Customize {
                 .child(
                     div()
                         .id(SIZE_ID)
+                        .role(gpui_kit::Role::Status)
+                        .aria_label(SIZE_LABEL)
+                        .aria_value(format!("{shown}%"))
+                        .test_support()
                         .flex_1()
                         .px(px(SLIDER_INSET))
                         .child(Slider::new(&self.scale).accessibility_label(SIZE_LABEL)),

@@ -289,7 +289,13 @@ fn follow_workspace(cx: &mut Context<MainWindow>) -> Vec<Subscription> {
         workspace::state(cx).map(|workspace| cx.observe(&workspace, |_, _, cx| cx.notify()));
     let guide = get_started::state(cx).map(|guide| cx.observe(&guide, |_, _, cx| cx.notify()));
     let rail = crate::ui::rail::state(cx).map(|rail| cx.observe(&rail, |_, _, cx| cx.notify()));
-    workspace.into_iter().chain(guide).chain(rail).collect()
+    let notices = notices::state(cx).map(|state| cx.observe(&state, |_, _, cx| cx.notify()));
+    workspace
+        .into_iter()
+        .chain(guide)
+        .chain(rail)
+        .chain(notices)
+        .collect()
 }
 
 fn system_dark(window: &Window) -> bool {

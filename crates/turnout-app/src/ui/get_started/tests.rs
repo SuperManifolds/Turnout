@@ -294,6 +294,18 @@ fn help_opens_step_three_and_the_main_window(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn skipping_the_live_check_does_not_confirm_a_connection(cx: &mut TestAppContext) {
+    let rail = FakeRailBackend::new();
+    let window = open(cx, FakeGetStarted::first_run(), Rc::clone(&rail));
+    at_step_three(cx, window, &rail);
+    click(cx, window, NEXT_ID);
+    assert_eq!(
+        label(cx, window, indexed_id("step-summary", 3)).as_deref(),
+        Some(copy::SKIPPED)
+    );
+}
+
+#[gpui_kit::test]
 fn the_live_check_reports_what_nimby_rails_did(cx: &mut TestAppContext) {
     let rail = FakeRailBackend::new();
     let window = open(cx, FakeGetStarted::first_run(), Rc::clone(&rail));

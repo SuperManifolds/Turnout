@@ -1086,6 +1086,20 @@ mod tests {
     }
 
     #[test]
+    fn showing_a_source_restores_its_layers_even_after_restart() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (state, db) = maps_store(&dir);
+        let hidden = set_group_visible(&state, &db, 2, false);
+        assert!(hidden.groups[0].layers.iter().all(|layer| !layer.visible));
+        let reopened = restore_detached(load_saved(&db));
+        let shown = set_group_visible(&reopened, &db, 2, true);
+        assert!(!shown.groups[0].layers[0].visible);
+        assert!(shown.groups[0].layers[1].visible);
+        let again = set_group_visible(&reopened, &db, 2, true);
+        assert!(!again.groups[0].layers[0].visible);
+    }
+
+    #[test]
     fn renaming_a_source_and_layer_preserves_the_link_and_siblings() {
         let dir = tempfile::tempdir().expect("temp dir");
         let (state, db) = maps_store(&dir);

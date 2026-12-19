@@ -5,7 +5,7 @@ use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Styled, TestSupportExt, div, px,
+    SharedString, StatefulInteractiveElement, Styled, TestSupportExt, div, px,
 };
 
 use crate::ui::style;
@@ -135,11 +135,14 @@ pub fn problem(
     text: impl Into<SharedString>,
     cx: &App,
 ) -> impl IntoElement {
+    let text = text.into();
     div()
         .id(id)
+        .role(gpui_kit::Role::Alert)
+        .aria_label(text.clone())
         .text_size(px(style::TEXT_SECONDARY))
         .text_color(cx.theme().danger)
-        .child(text.into())
+        .child(text)
         .test_support()
 }
 
@@ -149,11 +152,14 @@ pub fn confirmation(
     text: impl Into<SharedString>,
     cx: &App,
 ) -> impl IntoElement {
+    let text = text.into();
     div()
         .id(id)
+        .role(gpui_kit::Role::Status)
+        .aria_label(text.clone())
         .text_size(px(style::TEXT_SECONDARY))
         .text_color(cx.theme().success)
-        .child(text.into())
+        .child(text)
         .test_support()
 }
 
@@ -163,10 +169,13 @@ pub fn status(
     text: impl Into<SharedString>,
     cx: &App,
 ) -> impl IntoElement {
+    let text = text.into();
     div()
         .id(id)
+        .role(gpui_kit::Role::Status)
+        .aria_label(text.clone())
         .text_size(px(style::TEXT_SECONDARY))
         .text_color(cx.theme().muted_foreground)
-        .child(text.into())
+        .child(text)
         .test_support()
 }

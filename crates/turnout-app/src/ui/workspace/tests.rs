@@ -242,6 +242,15 @@ fn customize_is_a_sub_page_with_a_way_back(cx: &mut TestAppContext) {
     click(cx, window, rail::CUSTOMIZE_ID);
     assert_eq!(shown(cx, window).as_deref(), Some("Customize"));
     assert!(has(cx, window, rail::CUSTOMIZE_PAGE_ID));
+    cx.update_window(window.into(), |_, window, _| {
+        assert!(
+            window
+                .find("rail-option-nimby-scale")
+                .value()
+                .is_some_and(|v| v.ends_with('%'))
+        );
+    })
+    .expect("window open");
 
     click(cx, window, "rail-option-platforms-1");
     assert_eq!(
@@ -253,6 +262,68 @@ fn customize_is_a_sub_page_with_a_way_back(cx: &mut TestAppContext) {
     click(cx, window, BACK_ID);
     assert_eq!(shown(cx, window).as_deref(), Some("Rail overlay"));
     assert!(!has(cx, window, rail::CUSTOMIZE_PAGE_ID));
+}
+
+#[gpui_kit::test]
+fn newly_created_sources_scroll_into_view(cx: &mut TestAppContext) {
+    let window = open(
+        cx,
+        finished_guide(),
+        tracing_source(),
+        FakeRailBackend::new(),
+    );
+    click_tab(cx, window, Page::MapSources);
+    for i in 2..=6 {
+        click(cx, window, "new-source");
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let card = window.find(format!("source-{i}")).bounds();
+            assert!(card.bottom() <= px(WINDOW.1), "{card:?}");
+        })
+        .expect("open window");
+    }
+}
+
+#[gpui_kit::test]
+fn the_port_warning_scrolls_away_with_the_source_list(cx: &mut TestAppContext) {
+    use notices::seam::{FixedServer, PortProblem};
+    struct Panel;
+    impl Render for Panel {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            PagePanel
+        }
+    }
+    let ports = FakeNotices::new();
+    ports.set_ports(vec![PortProblem {
+        server: FixedServer::CartoMetro,
+        port: 17972,
+        reason: "Address already in use".into(),
+    }]);
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        rail::init(FakeRailBackend::new(), cx);
+        crate::ui::sources::install(tracing_source(), cx);
+        notices::init(ports, cx);
+        get_started::init(finished_guide(), no_window, cx);
+        init(no_window, cx);
+        select(Page::MapSources, cx);
+    });
+    let window = cx.open_window(size(px(PANEL_MIN_WIDTH), px(400.)), |window, cx| {
+        Root::new(cx.new(|_| Panel), window, cx)
+    });
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let id = "notice-port-0";
+        let before = window.find(id).bounds().top();
+        window.scroll(
+            id,
+            gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-600.))),
+            cx,
+        );
+        assert!(window.find(id).bounds().top() < before);
+    })
+    .expect("open window");
 }
 
 #[gpui_kit::test]
@@ -283,6 +354,10 @@ fn the_sources_tab_counts_problems_and_the_inspector_fixes_the_selected_map(
         label(cx, window, INSPECTOR_PROBLEM_ID).as_deref(),
         Some("File not found. Choose the file at its new location to keep this map’s settings.")
     );
+    cx.update_window(window.into(), |_, window, _| {
+        assert_eq!(window.find("inspector-opacity-2").value(), Some("80%"));
+    })
+    .expect("window open");
     click(cx, window, INSPECTOR_FIX_ID);
     assert!(cx.did_prompt_for_paths());
     cx.simulate_path_prompt_response(|_| None);
@@ -290,6 +365,14 @@ fn the_sources_tab_counts_problems_and_the_inspector_fixes_the_selected_map(
     assert_eq!(sources.calls(), Vec::<Call>::new());
     assert!(has(cx, window, INSPECTOR_PROBLEM_ID));
     let dir = tempfile::tempdir().expect("temporary map folder");
+    let wrong = dir.path().join("station-plans.pdf");
+    click(cx, window, INSPECTOR_FIX_ID);
+    cx.simulate_path_prompt_response(|_| Some(vec![wrong]));
+    cx.run_until_parked();
+    assert!(
+        label(cx, window, INSPECTOR_PROBLEM_ID)
+            .is_some_and(|message| message.contains("station-plans.pdf"))
+    );
     let path = dir.path().join("station-plans.geojson");
     std::fs::write(&path, r#"{"type":"Point","coordinates":[10.75,59.91]}"#).expect("write map");
     click(cx, window, INSPECTOR_FIX_ID);
@@ -342,6 +425,11 @@ fn renaming_a_source_and_a_layer_updates_the_inspector(cx: &mut TestAppContext) 
             window.render_frame(cx);
             window.click("rename-input", cx);
             window.press("secondary-a", cx);
+            window.press("backspace", cx);
+            window.within("dialog").click("ok", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("rename-required").is_some());
+            window.click("rename-input", cx);
             window.input(name, cx);
             window.within("dialog").click("ok", cx);
         })
@@ -376,6 +464,10 @@ fn moving_a_map_keeps_the_inspector_on_the_destination(cx: &mut TestAppContext) 
     cx.update(|cx| cx.set_reduce_motion(true));
     click(cx, window, "inspector-move-to");
     assert!(!has(cx, window, "move-to-1"));
+    assert_eq!(
+        label(cx, window, "move-to-2"),
+        Some(sources.snapshot().sources[1].name.clone())
+    );
     click(cx, window, "move-to-2");
     let snapshot = sources.snapshot();
     assert_eq!(snapshot.sources[0].layers.len(), 1);

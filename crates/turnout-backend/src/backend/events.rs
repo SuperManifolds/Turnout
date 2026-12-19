@@ -56,7 +56,7 @@ pub struct OrmHealth {
     pub disabled_reason: Option<String>,
     /// Renders are slow on this graphics card. Not measured yet: always `false`.
     pub slow: bool,
-    /// The railway data server keeps failing. Not measured yet: always `false`.
+    /// The last fresh tile failed to render or timed out.
     pub upstream_failing: bool,
 }
 

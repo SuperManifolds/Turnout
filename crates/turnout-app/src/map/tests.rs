@@ -475,6 +475,11 @@ fn a_search_fits_the_first_place(cx: &mut TestAppContext) {
     let search = h.map.read_with(h.cx, |map, _| map.search_box().clone());
     search.update(h.cx, |search, cx| search.submit("Leeds", cx));
     h.cx.run_until_parked();
+    assert!(
+        search
+            .read_with(h.cx, |search, _| search.status_text())
+            .is_none()
+    );
     let camera = h.camera();
     let centre = project(LngLat {
         lng: (-1.80 - 1.29) / 2.0,
@@ -486,6 +491,65 @@ fn a_search_fits_the_first_place(cx: &mut TestAppContext) {
         camera.zoom
     );
     assert!((camera.center.x - centre.x).abs() < 1e-4);
+}
+
+#[gpui_kit::test]
+fn alternate_results_can_be_reopened_chosen_or_dismissed(cx: &mut TestAppContext) {
+    use super::search_box::SearchBox;
+    use gpui::AppContext as _;
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt;
+    cx.update(gpui_kit::init);
+    let places = ["Oslo S", "Oslo Central Station"].map(|name| Place {
+        name: name.to_owned(),
+        center: LngLat {
+            lng: 10.75,
+            lat: 59.91,
+        },
+        bounds: None,
+    });
+    let geocoder = Arc::new(FixtureGeocoder::new(Ok(places.to_vec())));
+    let handle = cx.open_window(size(px(SIDE), px(SIDE)), |window, cx| {
+        Root::new(
+            cx.new(|cx| SearchBox::new(geocoder, window, cx)),
+            window,
+            cx,
+        )
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("map-query", cx);
+        window.input("Oslo S", cx);
+        window.press("enter", cx);
+    })
+    .expect("search box");
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let row = ("search-result", 1_usize);
+        assert!(window.try_find(row).is_none());
+        window.click("more-places", cx);
+        assert!(window.try_find(row).is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(row).is_none());
+        window.click("more-places", cx);
+        window.click(row, cx);
+        window.render_frame(cx);
+        assert!(window.try_find(row).is_none());
+    })
+    .expect("search box");
+}
+
+#[gpui::test]
+fn clicking_the_map_dismisses_a_search_message(cx: &mut TestAppContext) {
+    let mut h = open(cx, centre_view(3.0), BaseMap::None);
+    let search = h.map.read_with(h.cx, |map, _| map.search_box().clone());
+    search.update(h.cx, |search, cx| search.submit("Leeds", cx));
+    h.cx.run_until_parked();
+    assert!(search.read_with(h.cx, |s, _| s.status_text()).is_some());
+    h.drag((400., 400.), (400., 400.));
+    h.cx.run_until_parked();
+    assert!(search.read_with(h.cx, |s, _| s.status_text()).is_none());
 }
 
 #[gpui::test]

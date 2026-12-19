@@ -241,7 +241,12 @@ impl GetStartedView {
             .items_center()
             .justify_center()
             .text_xs();
-        let marker = if passed {
+        let summary = passed.then(|| self.summary(step, cx)).flatten();
+        let confirmed = !matches!(
+            summary.as_deref(),
+            Some(copy::SKIPPED | copy::CHECK_FAILING)
+        );
+        let marker = if passed && confirmed {
             marker
                 .bg(theme.success)
                 .text_color(theme.success_foreground)
@@ -258,7 +263,6 @@ impl GetStartedView {
                 .text_color(theme.muted_foreground)
                 .child(index.to_string())
         };
-        let summary = passed.then(|| self.summary(step, cx)).flatten();
         let state = self.state.clone();
         let header = h_flex()
             .id(indexed_id(STEP_ID, index))
@@ -276,7 +280,13 @@ impl GetStartedView {
                             .when(open, |title| title.font_weight(FontWeight::SEMIBOLD))
                             .child(title(step)),
                     )
-                    .children(summary.map(|summary| muted(summary, cx))),
+                    .children(summary.map(|summary| {
+                        muted(summary.clone(), cx)
+                            .id(indexed_id("step-summary", index))
+                            .role(gpui_kit::Role::Label)
+                            .aria_label(summary)
+                            .test_support()
+                    })),
             )
             .when(passed, |header| {
                 header
@@ -312,10 +322,10 @@ impl GetStartedView {
                 |link| format!("“{}”", link.name),
             )),
             GetStartedStep::AddInNimby => Some(
-                if rail.is_some_and(|rail| link_check(rail, false).tiles_requested()) {
-                    copy::ADD_DONE
-                } else {
-                    copy::ADD_NOT_SEEN
+                match rail.map(|rail| link_check(rail, false)) {
+                    Some(LinkCheck::Loading) => copy::ADD_DONE,
+                    Some(LinkCheck::Failing) => copy::CHECK_FAILING,
+                    _ => copy::SKIPPED,
                 }
                 .to_owned(),
             ),
@@ -384,6 +394,10 @@ impl GetStartedView {
                     .child(
                         div()
                             .id(SIZE_ID)
+                            .role(gpui_kit::Role::Status)
+                            .aria_label(copy::SIZE_LABEL)
+                            .aria_value(format!("{shown}%"))
+                            .test_support()
                             .flex_1()
                             .px(px(SLIDER_INSET))
                             .child(Slider::new(&self.scale).accessibility_label(copy::SIZE_LABEL)),

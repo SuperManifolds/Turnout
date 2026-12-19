@@ -466,22 +466,30 @@ impl RenderOnce for PagePanel {
             .size_full()
             .bg(style::panel(cx))
             .text_color(theme.foreground)
-            .child(notices::AppBanner)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        v_flex()
-                            .id(PAGE_ID)
-                            .test_support()
-                            .aria_label(page_label(current, customizing))
-                            .p(px(PAGE_PADDING))
-                            .gap(px(PAGE_GAP))
-                            .children(body),
-                    )
-                    .overflow_y_scrollbar(),
-            )
+            .child({
+                let content = v_flex().flex_none().child(notices::AppBanner).child(
+                    v_flex()
+                        .id(PAGE_ID)
+                        .test_support()
+                        .aria_label(page_label(current, customizing))
+                        .p(px(PAGE_PADDING))
+                        .gap(px(PAGE_GAP))
+                        .children(body),
+                );
+                let area = v_flex().flex_1().min_h_0().child(content);
+                if current == Page::MapSources
+                    && let Some(panel) = sources::panel(cx)
+                {
+                    let scroll = &panel.read(cx).scroll;
+                    area.id("source-scroll")
+                        .overflow_y_scroll()
+                        .track_scroll(scroll)
+                        .vertical_scrollbar(scroll)
+                        .into_any_element()
+                } else {
+                    area.overflow_y_scrollbar().into_any_element()
+                }
+            })
             .children(footer)
     }
 }

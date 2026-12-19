@@ -118,7 +118,7 @@ pub const TRACK_CHOICES: &[Choice] = &[
     ("operator", "Operator"),
     ("owner", "Owner"),
     ("routes", "Routes"),
-    ("passenger_lines", "Number of tracks"),
+    ("passenger_lines", "Number of passenger lines"),
     ("radio", "Radio"),
     ("plain", "Plain"),
 ];
@@ -330,7 +330,7 @@ pub const COLOURS_ROW: MultiRow = MultiRow {
 pub const SPEED_UNIT_ROW: MultiRow = MultiRow {
     id: "speed-unit",
     label: "Speed numbers",
-    help: Some("NIMBY Rails works in km/h."),
+    help: Some("As mapped keeps the local units. Choose km/h to match NIMBY Rails."),
     choices: &[
         ("As mapped", &[(SPEED_UNIT_KEY, Literal::Str("tagged"))]),
         ("km/h", &[(SPEED_UNIT_KEY, Literal::Str(KMH))]),

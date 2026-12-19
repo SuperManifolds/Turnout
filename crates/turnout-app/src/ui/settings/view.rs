@@ -16,9 +16,9 @@ use super::launch::LaunchOptionsCard;
 use super::model::{AppSettings, GpuAdapter, MapTheme, ServerCheck, optional_text};
 use super::{CrashReporting, SettingsCategory};
 
-/// The pause after the last keystroke before a typed setting is saved and, for
-/// the server address, checked.
+/// Pause before saving a typed setting or checking a server address.
 pub const TYPING_PAUSE: Duration = Duration::from_millis(800);
+const SHOW_SAVED: Duration = Duration::from_secs(2);
 
 /// Whether the last change reached the store.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -91,6 +91,7 @@ pub struct SettingsPages {
     pub(super) updates: Option<AnyView>,
     baseline: AppSettings,
     pending_save: Option<Task<()>>,
+    saved_timer: Option<Task<()>>,
     server_check_task: Option<Task<()>>,
     background: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -196,6 +197,7 @@ impl SettingsPages {
             launch: None,
             updates: None,
             pending_save: None,
+            saved_timer: None,
             server_check_task: None,
             background: Vec::new(),
             _subscriptions: subscriptions,
@@ -216,6 +218,9 @@ impl SettingsPages {
         if category == SettingsCategory::StartWithNimby && self.launch.is_none() {
             self.launch =
                 Some(cx.new(|cx| LaunchOptionsCard::load(self.backend.launch_setup(), cx)));
+        }
+        if self.category != category && self.save_state == SaveState::Saved {
+            self.save_state = SaveState::Untouched;
         }
         self.category = category;
         cx.notify();
@@ -251,6 +256,7 @@ impl SettingsPages {
     }
 
     fn commit(&mut self, cx: &mut App) {
+        let category = self.category;
         let reply = self.backend.save_settings(&self.baseline, &self.settings);
         self.baseline.clone_from(&self.settings);
         let submitted = Rc::new(self.settings.clone());
@@ -269,18 +275,40 @@ impl SettingsPages {
                 edits.saving = None;
                 if let Some(pages) = edits.pages.clone() {
                     let _ = pages.update(cx, |pages, cx| {
-                        if pages.pending_save.is_none() {
-                            pages.save_state = match result {
-                                Ok(()) => SaveState::Saved,
-                                Err(error) => SaveState::Failed(error),
-                            };
-                            cx.notify();
-                        }
+                        pages.save_finished(result, category, cx);
                     });
                 }
             });
         })
         .detach();
+    }
+
+    fn save_finished(
+        &mut self,
+        result: Result<(), String>,
+        category: SettingsCategory,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_save.is_some() {
+            return;
+        }
+        self.save_state = match result {
+            Ok(()) if self.category == category => {
+                self.saved_timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SHOW_SAVED).await;
+                    let _ = this.update(cx, |pages, cx| {
+                        if pages.save_state == SaveState::Saved {
+                            pages.save_state = SaveState::Untouched;
+                            cx.notify();
+                        }
+                    });
+                }));
+                SaveState::Saved
+            }
+            Ok(()) => SaveState::Untouched,
+            Err(error) => SaveState::Failed(error),
+        };
+        cx.notify();
     }
 
     pub(super) fn set_keep_running(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -316,59 +344,79 @@ impl SettingsPages {
     }
 
     fn text_changed(&mut self, field: TextField, cx: &mut Context<Self>) {
-        let input = match field {
-            TextField::OrmBase => &self.orm_base,
-            TextField::AppleKey => &self.apple_key,
-            TextField::AppleMapVersion => &self.apple_map_version,
-            TextField::AppleSatelliteVersion => &self.apple_satellite_version,
+        let (input, slot) = match field {
+            TextField::OrmBase => {
+                // A pending server must never leak into an unrelated save or the close flush.
+                self.server_check = ServerCheck::Idle;
+                self.save_state = SaveState::Untouched;
+                self.server_check_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(TYPING_PAUSE).await;
+                    let _ = this.update(cx, SettingsPages::check_server);
+                }));
+                cx.notify();
+                return;
+            }
+            TextField::AppleKey => (&self.apple_key, &mut self.settings.apple.access_key),
+            TextField::AppleMapVersion => (
+                &self.apple_map_version,
+                &mut self.settings.apple.map_version,
+            ),
+            TextField::AppleSatelliteVersion => (
+                &self.apple_satellite_version,
+                &mut self.settings.apple.satellite_version,
+            ),
         };
         let value = optional_text(&input.read(cx).value());
-        let slot = match field {
-            TextField::OrmBase => &mut self.settings.orm_base_url,
-            TextField::AppleKey => &mut self.settings.apple.access_key,
-            TextField::AppleMapVersion => &mut self.settings.apple.map_version,
-            TextField::AppleSatelliteVersion => &mut self.settings.apple.satellite_version,
-        };
         if *slot == value {
             return;
         }
         *slot = value;
         self.save_state = SaveState::Untouched;
-        if field == TextField::OrmBase {
-            self.server_check = ServerCheck::Idle;
-            self.server_check_task = None;
-        }
         self.pending_save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(TYPING_PAUSE).await;
-            let _ = this.update(cx, |this, cx| {
-                this.save(cx);
-                if field == TextField::OrmBase {
-                    this.check_server(cx);
-                }
-            });
+            let _ = this.update(cx, SettingsPages::save);
         }));
         cx.notify();
     }
 
-    /// Runs the #165 check on the saved server address. An empty field uses
-    /// the default server, which needs no check.
+    /// Only a successful probe promotes a draft into the settings. Clearing
+    /// the address always restores the built-in default, even offline.
     fn check_server(&mut self, cx: &mut Context<Self>) {
-        let Some(url) = self.settings.orm_base_url.clone() else {
+        let Some(url) = optional_text(&self.orm_base.read(cx).value()) else {
             self.server_check = ServerCheck::Idle;
+            if self.settings.orm_base_url.take().is_some() {
+                self.save(cx);
+            }
             return;
         };
+        if !reqwest::Url::parse(&url).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        }) {
+            self.server_check = ServerCheck::Problem("Enter an http:// or https:// server address without a query or fragment, or leave it blank for the default.".into());
+            cx.notify();
+            return;
+        }
         self.server_check = ServerCheck::Checking;
         let check = self.backend.check_orm_base(&url);
         self.server_check_task = Some(cx.spawn(async move |this, cx| {
             let result = check.await;
             let _ = this.update(cx, |this, cx| {
-                if this.settings.orm_base_url.as_deref() != Some(url.as_str()) {
+                if optional_text(&this.orm_base.read(cx).value()).as_ref() != Some(&url) {
                     return;
                 }
-                this.server_check = match result {
-                    Ok(()) => ServerCheck::Works,
-                    Err(problem) => ServerCheck::Problem(problem),
-                };
+                match result {
+                    Ok(()) => {
+                        this.server_check = ServerCheck::Works;
+                        if this.settings.orm_base_url.as_ref() != Some(&url) {
+                            this.settings.orm_base_url = Some(url);
+                            this.save(cx);
+                        }
+                    }
+                    Err(problem) => this.server_check = ServerCheck::Problem(problem),
+                }
                 cx.notify();
             });
         }));

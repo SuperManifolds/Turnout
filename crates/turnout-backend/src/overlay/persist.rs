@@ -112,6 +112,8 @@ struct GroupFields {
 pub struct SavedLayer {
     name: String,
     visible: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hidden_by_group: bool,
     opacity: f32,
     #[serde(flatten)]
     source: SavedSource,
@@ -374,7 +376,7 @@ pub(super) fn restore_layer(
     };
 
     handle.rename_layer(id, layer.name.clone());
-    handle.set_layer_visible(id, layer.visible);
+    handle.restore_visibility(id, layer.visible, layer.hidden_by_group);
     handle.set_layer_opacity(id, layer.opacity);
 }
 
@@ -447,6 +449,7 @@ pub(super) fn saved_layer(layer: &tile_server::Layer) -> Option<SavedLayer> {
     Some(SavedLayer {
         name: layer.name.clone(),
         visible: layer.visible,
+        hidden_by_group: layer.hidden_by_group,
         opacity: layer.opacity,
         source,
     })
@@ -632,6 +635,38 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn source_visibility_is_compatible_in_both_directions() {
+        // v0.8.0 flattens the same tagged source into these three fields.
+        #[derive(Deserialize, Serialize)]
+        struct LegacyLayer {
+            name: String,
+            visible: bool,
+            opacity: f32,
+            #[serde(flatten)]
+            source: SavedSource,
+        }
+        let store = fixture();
+        let state = restore_detached(stored(&store));
+        let groups = state.groups.lock().unpoison();
+        groups[0].handle.set_all_visible(false);
+        drop(groups);
+        let saved = saved_store(&state, store);
+        let layer = &saved[STORE_KEY][0]["layers"][0];
+        assert_eq!(layer["hiddenByGroup"], true);
+        let legacy: LegacyLayer = serde_json::from_value(layer.clone()).expect("legacy reader");
+        assert!(!legacy.visible);
+        let reread: SavedLayer =
+            serde_json::from_value(serde_json::to_value(legacy).expect("serialize legacy layer"))
+                .expect("legacy save");
+        assert!(
+            serde_json::to_value(reread)
+                .expect("serialize layer")
+                .get("hiddenByGroup")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn fixture_reads_every_group_and_holds_only_the_unknown_layer() {
         let stored = stored(&fixture());
         assert_eq!(stored.groups.len(), 5);
@@ -780,6 +815,7 @@ pub(super) mod tests {
             SavedLayer {
                 name: "kmz".into(),
                 visible: true,
+                hidden_by_group: false,
                 opacity: 1.0,
                 source: SavedSource::Kmz {
                     path: "/a/b.kmz".into(),
@@ -788,6 +824,7 @@ pub(super) mod tests {
             SavedLayer {
                 name: "wms".into(),
                 visible: false,
+                hidden_by_group: false,
                 opacity: 0.5,
                 source: SavedSource::Wms {
                     wms_url: "http://w".into(),
@@ -798,6 +835,7 @@ pub(super) mod tests {
             SavedLayer {
                 name: "sat".into(),
                 visible: true,
+                hidden_by_group: false,
                 opacity: 0.8,
                 source: SavedSource::Apple {
                     sat: true,
@@ -807,6 +845,7 @@ pub(super) mod tests {
             SavedLayer {
                 name: "mb".into(),
                 visible: true,
+                hidden_by_group: false,
                 opacity: 1.0,
                 source: SavedSource::MbTiles {
                     path: "/t.mbtiles".into(),

@@ -17,6 +17,7 @@ use tokio::sync::{oneshot, watch};
 use tower_http::cors::CorsLayer;
 use turnout_core::tile_cover::TileId;
 
+use crate::activity::Outcome;
 use crate::basemap_tiles::BaseMapTiles;
 use crate::error::{CommandError, CommandResult};
 use crate::orm_watchdog::{RenderWatch, WATCHDOG_INTERVAL, WorkerSlot};
@@ -506,6 +507,8 @@ struct OrmShared {
     renderer_built: AtomicBool,
     /// When NIMBY Rails last used each link.
     nimby: NimbyActivity,
+    /// Cache hits do not prove the server can supply fresh tiles.
+    upstream_failing: AtomicBool,
     /// Whether the preview's window has focus. While it has, workers keep
     /// their renderers when idle and build one ahead of the first tile.
     preview_focused: AtomicBool,
@@ -568,15 +571,17 @@ pub struct LinkActivity {
     pub query: Option<String>,
     /// When the link's `TileJSON` was last served.
     pub tilejson_at: Option<SystemTime>,
-    /// When a tile was last served through the link.
+    /// When a tile request through the link last completed, including errors.
     pub tile_at: Option<SystemTime>,
+    pub last_outcome: Option<Outcome>,
+    pub failed_tiles: u32,
 }
 
 /// What NIMBY Rails fetched through a link.
 #[derive(Clone, Copy)]
 enum NimbyRequest {
     TileJson,
-    Tile,
+    Tile(Outcome),
 }
 
 /// When each link was last served to NIMBY Rails, keyed by style key.
@@ -584,6 +589,8 @@ enum NimbyRequest {
 struct LinkUse {
     tilejson_at: Option<SystemTime>,
     tile_at: Option<SystemTime>,
+    last_outcome: Option<Outcome>,
+    failed_tiles: u32,
 }
 
 struct NimbyActivity(Mutex<LruCache<Arc<str>, LinkUse>>);
@@ -598,7 +605,13 @@ impl NimbyActivity {
         let link = links.get_or_insert_mut(Arc::clone(style), LinkUse::default);
         match request {
             NimbyRequest::TileJson => link.tilejson_at = Some(at),
-            NimbyRequest::Tile => link.tile_at = Some(at),
+            NimbyRequest::Tile(outcome) => {
+                link.tile_at = Some(at);
+                link.last_outcome = Some(outcome);
+                if matches!(outcome, Outcome::Failed | Outcome::TimedOut) {
+                    link.failed_tiles = link.failed_tiles.saturating_add(1);
+                }
+            }
         }
     }
 
@@ -614,6 +627,8 @@ impl NimbyActivity {
                     query: query.map(str::to_owned),
                     tilejson_at: used.tilejson_at,
                     tile_at: used.tile_at,
+                    last_outcome: used.last_outcome,
+                    failed_tiles: used.failed_tiles,
                 }
             })
             .collect()
@@ -704,6 +719,7 @@ impl OrmHandle {
         // an in-flight encode either inserts before this clear reaches its stripe
         // (and is then wiped) or observes the new generation and skips.
         self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        self.shared.upstream_failing.store(false, Ordering::Relaxed);
         self.cache.clear();
     }
 
@@ -750,10 +766,19 @@ impl OrmHandle {
         }
     }
 
-    /// When NIMBY Rails last used each ORM link this run, one entry per link.
+    pub(crate) fn upstream_failing(&self) -> bool {
+        self.shared.upstream_failing.load(Ordering::Relaxed)
+    }
+
+    /// Clipboard previews also fetch `TileJSON`. Only a tile request identifies a game link.
     #[must_use]
     pub fn nimby_activity(&self) -> Vec<LinkActivity> {
-        self.shared.nimby.snapshot()
+        self.shared
+            .nimby
+            .snapshot()
+            .into_iter()
+            .filter(|link| link.tile_at.is_some())
+            .collect()
     }
 }
 
@@ -836,6 +861,7 @@ pub fn start_blocking() -> Result<OrmHandle, Box<dyn std::error::Error + Send + 
         renderer_built: AtomicBool::new(false),
         trim_requested_at: Mutex::new(None),
         nimby: NimbyActivity::new(),
+        upstream_failing: AtomicBool::new(false),
         preview_focused: AtomicBool::new(false),
     });
 
@@ -1801,7 +1827,12 @@ async fn serve_tile(
     }
     let (render_z, render_x, render_y) = parent_coords(z, x, y);
     let generation = state.shared.generation.load(Ordering::SeqCst);
-    if state.watch.is_quarantined(&(Arc::clone(&style), render_z, render_x, render_y), generation, Instant::now()) {
+    if state.watch.is_quarantined(
+        &(Arc::clone(&style), render_z, render_x, render_y),
+        generation,
+        Instant::now(),
+    ) {
+        failed_tile(&state, &style, screen, generation, Outcome::Failed);
         return error_tile(StatusCode::INTERNAL_SERVER_ERROR, b"render hung");
     }
 
@@ -1859,6 +1890,14 @@ async fn serve_tile(
     match tokio::time::timeout(std::time::Duration::from_secs(RENDER_TIMEOUT_SECS), rx).await {
         Ok(Ok(TileResult::Png(png, timing))) => {
             crate::telemetry::note_first_tile();
+            if timing.is_some_and(|timing| !timing.parent_reuse)
+                && generation == state.shared.generation.load(Ordering::SeqCst)
+            {
+                state
+                    .shared
+                    .upstream_failing
+                    .store(false, Ordering::Relaxed);
+            }
             trace.finish(TileOutcome::Ok, timing.as_ref());
             served_tile(&state, &style, screen, png)
         }
@@ -1867,10 +1906,12 @@ async fn serve_tile(
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(Ok(TileResult::Failed)) => {
+            failed_tile(&state, &style, screen, generation, Outcome::Failed);
             trace.finish(TileOutcome::Failed, None);
             error_tile(StatusCode::INTERNAL_SERVER_ERROR, b"render failed")
         }
         _ => {
+            failed_tile(&state, &style, screen, generation, Outcome::TimedOut);
             trace.finish(TileOutcome::Timeout, None);
             tracing::warn!("http timeout z={z} x={x} y={y}");
             error_tile(StatusCode::GATEWAY_TIMEOUT, b"render timeout")
@@ -1886,6 +1927,24 @@ async fn serve_basemap(
     crate::basemap_tiles::serve(&state.basemap, &theme, z, y, &x_png).await
 }
 
+fn failed_tile(
+    state: &OrmTileState,
+    style: &Arc<str>,
+    screen: bool,
+    generation: u64,
+    outcome: Outcome,
+) {
+    if generation == state.shared.generation.load(Ordering::SeqCst) {
+        state.shared.upstream_failing.store(true, Ordering::Relaxed);
+    }
+    if !screen {
+        state
+            .shared
+            .nimby
+            .record(style, NimbyRequest::Tile(outcome), SystemTime::now());
+    }
+}
+
 /// A tile response, noted as served to NIMBY Rails unless it is a screen tile.
 fn served_tile(
     state: &OrmTileState,
@@ -1897,7 +1956,7 @@ fn served_tile(
         state
             .shared
             .nimby
-            .record(style, NimbyRequest::Tile, SystemTime::now());
+            .record(style, NimbyRequest::Tile(Outcome::Ok), SystemTime::now());
     }
     ok_tile(png)
 }
@@ -2120,6 +2179,7 @@ mod tests {
             renderer_built: AtomicBool::new(false),
             trim_requested_at: Mutex::new(None),
             nimby: NimbyActivity::new(),
+            upstream_failing: AtomicBool::new(false),
             preview_focused: AtomicBool::new(false),
         }
     }
@@ -2278,6 +2338,68 @@ mod tests {
         assert_eq!(links[0].tilejson_at, None);
     }
 
+    fn complete_tile(state: &Arc<OrmTileState>, x: &str, reply: TileResult) -> StatusCode {
+        block_on(async {
+            let mut request = std::pin::pin!(serve_tile(
+                Path(("orm".into(), 14, 5409, x.into())),
+                RawQuery(None),
+                State(Arc::clone(state)),
+            ));
+            assert!(futures::poll!(&mut request).is_pending());
+            let sender = state
+                .dispatch
+                .waiters
+                .lock()
+                .unpoison()
+                .drain()
+                .flat_map(|(_, senders)| senders)
+                .next()
+                .expect("tile waiter");
+            assert!(sender.send(reply).is_ok());
+            request.await.status()
+        })
+    }
+
+    #[test]
+    fn failed_game_tiles_count_as_activity_but_preview_failures_do_not() {
+        let state = test_state();
+        let failing = || state.shared.upstream_failing.load(Ordering::Relaxed);
+        assert_eq!(
+            complete_tile(&state, "8580@1x.png", TileResult::Failed),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(state.shared.nimby.snapshot(), []);
+        assert!(failing());
+        assert_eq!(
+            complete_tile(&state, "8580.png", TileResult::Failed),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let links = state.shared.nimby.snapshot();
+        assert!(links[0].tile_at.is_some());
+        assert_eq!(links[0].last_outcome, Some(Outcome::Failed));
+        assert_eq!(links[0].failed_tiles, 1);
+        assert_eq!(
+            serve_cached_tile(&state, "8@2x.png", "tracks=usage"),
+            StatusCode::OK
+        );
+        assert!(failing());
+        let timing = RenderTiming {
+            render_start: SystemTime::UNIX_EPOCH,
+            render_end: SystemTime::UNIX_EPOCH,
+            encode_start: SystemTime::UNIX_EPOCH,
+            encode_end: SystemTime::UNIX_EPOCH,
+            parent_reuse: false,
+            fetches: 1,
+            fetch_degraded: false,
+        };
+        let fresh = TileResult::Png(Bytes::from_static(b"png"), Some(timing));
+        assert_eq!(complete_tile(&state, "8581.png", fresh), StatusCode::OK);
+        assert!(!failing());
+        let recovered = state.shared.nimby.snapshot();
+        assert_eq!(recovered[0].last_outcome, Some(Outcome::Ok));
+        assert_eq!(recovered[0].failed_tiles, 1);
+    }
+
     #[test]
     fn a_copied_links_tilejson_and_tiles_share_one_entry() {
         use serde_json::json;
@@ -2307,6 +2429,10 @@ mod tests {
             State(Arc::clone(&state)),
         ));
         assert_eq!(tilejson.into_response().status(), StatusCode::OK);
+        assert!(
+            handle.nimby_activity().is_empty(),
+            "a clipboard preview read only TileJSON"
+        );
         assert_eq!(serve_cached_tile(&state, "8.png", query), StatusCode::OK);
 
         let links = handle.nimby_activity();

@@ -112,7 +112,10 @@ fn build_icon(show_item: &MenuItem) -> Result<TrayIcon, String> {
     .map_err(|error| error.to_string())?;
     let icon = Icon::from_rgba(ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE)
         .map_err(|error| error.to_string())?;
-    TrayIconBuilder::new()
+    let builder = TrayIconBuilder::new().with_id(crate::APP_ID);
+    #[cfg(target_os = "linux")]
+    let builder = builder.with_title(crate::APP_NAME);
+    builder
         .with_icon(icon)
         .with_tooltip(TOOLTIP)
         .with_menu(Box::new(menu))

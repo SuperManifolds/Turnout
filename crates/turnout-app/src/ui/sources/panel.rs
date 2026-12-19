@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::assets::Lucide;
 use gpui_kit::component::button::ButtonVariant;
@@ -14,8 +14,8 @@ use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as
 use gpui_kit::component::{Disableable as _, Icon, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, Hsla, Role, SharedString,
-    TestSupportExt as _, Window, div, px,
+    App, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, Hsla, Role, ScrollHandle,
+    SharedString, Task, TestSupportExt as _, Window, div, px,
 };
 
 use super::add_dialog::AddMapDialog;
@@ -47,6 +47,7 @@ const LAYER_INDENT: f32 = 28.;
 /// The kind tag's column, wide enough for "Shapefile", so tags line up.
 const TAG_WIDTH: f32 = 64.;
 const DIALOG_WIDTH: f32 = 560.;
+const COPY_FEEDBACK: Duration = Duration::from_secs(2);
 const OPACITY_STEP: f32 = 0.05;
 /// The two ends of the opacity slider.
 const OPACITY_RANGE: (f32, f32) = (0.0, 1.0);
@@ -77,7 +78,9 @@ pub struct SourcesPanel {
     /// The opacity shown while the slider is dragged, before it's committed.
     dragged_opacity: Option<f32>,
     /// The source whose link was copied last.
-    copied: Option<u32>,
+    copied: Option<(u32, Task<()>)>,
+    pub(in crate::ui) scroll: ScrollHandle,
+    locate_error: Option<String>,
     /// Sources (and `None` for the section) whose kept-entry details are open.
     open_details: HashSet<Option<u32>>,
     /// The last operation that failed, in words.
@@ -104,6 +107,8 @@ impl SourcesPanel {
             dragged_opacity: None,
             compact: false,
             copied: None,
+            scroll: ScrollHandle::new(),
+            locate_error: None,
             open_details: HashSet::new(),
             error: None,
         }
@@ -151,6 +156,7 @@ impl SourcesPanel {
         window.open_dialog(cx, move |d, _, _| {
             d.title(title.clone())
                 .width(px(DIALOG_WIDTH))
+                .centered()
                 .child(dialog.clone())
         });
     }
@@ -165,6 +171,7 @@ impl SourcesPanel {
             this.update_in(cx, |this, window, cx| match result {
                 Ok(snapshot) => {
                     let created = snapshot.sources.last().map(|s| s.id);
+                    this.scroll.scroll_to_bottom();
                     this.apply(snapshot, cx);
                     if let Some(source) = created.filter(|_| open_add) {
                         this.open_add_dialog(source, window, cx);
@@ -219,7 +226,14 @@ impl SourcesPanel {
             return;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(url));
-        self.copied = Some(source);
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPY_FEEDBACK).await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.copied = None;
+                cx.notify();
+            });
+        });
+        self.copied = Some((source, timer));
         cx.notify();
     }
 
@@ -239,6 +253,7 @@ impl SourcesPanel {
             return;
         };
         self.selected = Some((source, layer));
+        self.locate_error = None;
         self.dragged_opacity = None;
         self.opacity
             .update(cx, |slider, cx| slider.set_value(opacity, window, cx));
@@ -505,7 +520,10 @@ impl SourcesPanel {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let sid = source.id;
-        let copied = self.copied == Some(sid);
+        let copied = self
+            .copied
+            .as_ref()
+            .is_some_and(|(source, _)| *source == sid);
         let icon = if copied {
             IconName::Check
         } else {

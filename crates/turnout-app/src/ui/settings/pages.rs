@@ -34,7 +34,7 @@ const THEME_TITLE: &str = "Map theme";
 const THEME_DESCRIPTION: &str = "The look of Turnout's own map. The rail overlay's colours in the game are set under Rail overlay > Customize.";
 
 const SERVER_TITLE: &str = "Server address";
-const SERVER_DESCRIPTION: &str = "Where Turnout gets OpenRailwayMap's railway data. Leave it empty to use orm.sorlie.io. Change it only if you run your own OpenRailwayMap server.";
+const SERVER_DESCRIPTION: &str = "Where Turnout gets OpenRailwayMap's railway data. Leave it empty to use orm.sorlie.io. A new address is saved only after the server check succeeds.";
 const SERVER_CHECKING: &str = "Checking the server…";
 const SERVER_WORKS: &str = "This server works.";
 
@@ -57,7 +57,7 @@ const APPLE_SATELLITE_VERSION_TITLE: &str = "Satellite version";
 const APPLE_SATELLITE_VERSION_DESCRIPTION: &str = "The v= value of Apple's satellite tiles.";
 
 const CRASH_TITLE: &str = "Send crash reports";
-const CRASH_DESCRIPTION: &str = "Send crash reports to the Turnout developer. They say what Turnout was doing when it went wrong: recent log lines with map positions removed, and your graphics card. Takes effect the next time Turnout starts.";
+const CRASH_DESCRIPTION: &str = "Send crashes, panics and errors to the Turnout developer through Sentry. Reports can include a crash dump, recent log lines, system and graphics card details. Each run also sends session data to measure crash rates by version. Changes take effect on restart.";
 
 const VERSION_TITLE: &str = "Version";
 
@@ -130,7 +130,7 @@ impl Render for SettingsPages {
         };
         div()
             .id("settings-pages")
-            .size_full()
+            .w_full()
             .min_w_0()
             .child(page.child(v_flex().w_full().gap(px(GROUPS_GAP)).children(groups)))
     }
@@ -192,10 +192,11 @@ impl SettingsPages {
         let body = v_flex()
             .gap_2()
             .child(
-                div()
-                    .w_full()
-                    .max_w(px(INPUT_WIDTH))
-                    .child(Input::new(&self.orm_base).id("orm-base-url")),
+                div().w_full().max_w(px(INPUT_WIDTH)).child(
+                    Input::new(&self.orm_base)
+                        .id("orm-base-url")
+                        .aria_label(SERVER_TITLE),
+                ),
             )
             .children(check);
         layout::stacked_row(SERVER_TITLE, SERVER_DESCRIPTION, body, cx).into_any_element()

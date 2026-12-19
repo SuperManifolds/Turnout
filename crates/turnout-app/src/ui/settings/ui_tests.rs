@@ -192,6 +192,24 @@ fn a_typed_setting_is_saved_after_a_pause(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_bad_address_cannot_leak_into_other_saves(cx: &mut TestAppContext) {
+    let fixture = open(cx, AppSettings::default());
+    fixture.show(SettingsCategory::MapData, cx);
+    fixture.retype("orm-base-url", "not a url", cx);
+    fixture.click("apple-auto-refresh", cx);
+    assert_eq!(fixture.last_save().orm_base_url, None);
+    Fixture::pause_typing(cx);
+    assert!(fixture.has("orm-base-problem", cx));
+    fixture.retype("orm-base-url", FakeSettings::WORKING_SERVER, cx);
+    Fixture::pause_typing(cx);
+    assert!(fixture.has("orm-base-works", cx));
+    assert_eq!(
+        fixture.last_save().orm_base_url.as_deref(),
+        Some(FakeSettings::WORKING_SERVER)
+    );
+}
+
+#[gpui_kit::test]
 fn the_server_address_is_checked_after_typing(cx: &mut TestAppContext) {
     let fixture = open(cx, sample_settings());
     fixture.show(SettingsCategory::MapData, cx);
@@ -206,7 +224,7 @@ fn the_server_address_is_checked_after_typing(cx: &mut TestAppContext) {
         "an edit clears the old result"
     );
     Fixture::pause_typing(cx);
-    assert_eq!(fixture.last_save().orm_base_url.as_deref(), Some(OVERPASS));
+    assert!(fixture.backend.saves().is_empty());
     assert!(fixture.has("orm-base-problem", cx));
     let problem = fixture
         .pages
@@ -333,7 +351,7 @@ fn automatic_refresh_shows_errors_and_reloads_the_saved_apple_key(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-fn closing_settings_flushes_an_edit_without_the_typing_pause(cx: &mut TestAppContext) {
+fn closing_settings_does_not_flush_an_unchecked_server(cx: &mut TestAppContext) {
     let fixture = open(cx, sample_settings());
     fixture.show(SettingsCategory::MapData, cx);
     fixture.retype("orm-base-url", OVERPASS, cx);
@@ -349,7 +367,7 @@ fn closing_settings_flushes_an_edit_without_the_typing_pause(cx: &mut TestAppCon
             .pages
             .read_with(cx, |p, _| p.settings().orm_base_url.clone())
             .as_deref(),
-        Some(OVERPASS)
+        sample_settings().orm_base_url.as_deref()
     );
 }
 
@@ -429,6 +447,10 @@ fn editing_clears_the_previous_save_indicator(cx: &mut TestAppContext) {
     fixture.retype("apple-map-version", "10600", cx);
     Fixture::pause_typing(cx);
     assert!(fixture.has("settings-saved", cx));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(3));
+    cx.run_until_parked();
+    assert!(!fixture.has("settings-saved", cx));
     fixture.retype("apple-map-version", "10601", cx);
     cx.run_until_parked();
     assert!(!fixture.has("settings-saved", cx));

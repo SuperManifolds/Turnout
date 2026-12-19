@@ -318,22 +318,9 @@ pub fn init(
     if !minidump.is_crash_reporter_process() {
         sweep_stale_reporter_sockets();
     }
-    let options = sentry::ClientOptions::new()
+    let options = report_options()
         .dsn(dsn)
-        .maybe_release(sentry::release_name!())
-        // Release health: one session per app run, so the dashboard reports
-        // crash-free-session/user rates and per-release adoption.
-        .auto_session_tracking(true)
-        .session_mode(sentry::SessionMode::Application)
-        // Attach a stack trace to messages/logs, not just captured errors.
-        .attach_stacktrace(true)
-        // Crash diagnostics only — no IP addresses or request headers.
-        .send_default_pii(false)
-        .traces_sampler(crate::telemetry::traces_sampler)
-        .before_send_log(|mut log| {
-            scrub_log(&mut log);
-            Some(log)
-        });
+        .maybe_release(sentry::release_name!());
     let options = configure(options).add_integration(minidump);
     // Set by the release/nightly workflows ("production"/"nightly") so nightly
     // crashes don't pollute shipped-version stats.
@@ -369,14 +356,27 @@ fn attach_log_tail_to_panics() {
     }));
 }
 
-/// Scrubs tile x/y and URL credentials from a structured log, as the log tail does.
-fn scrub_log(log: &mut sentry::protocol::Log) {
-    log.body = crate::log_tail::scrub(&log.body);
-    for attribute in log.attributes.values_mut() {
-        if let sentry::protocol::Value::String(text) = &mut attribute.0 {
-            *text = crate::log_tail::scrub(text);
-        }
-    }
+/// Send error reports with context and release-health sessions. Keep tracing
+/// disabled and discard standalone SDK logs and performance measurements.
+fn report_options() -> sentry::ClientOptions {
+    sentry::ClientOptions::new()
+        .auto_session_tracking(true)
+        .session_mode(sentry::SessionMode::Application)
+        .attach_stacktrace(true)
+        .send_default_pii(false)
+        .before_send_metric(|_| None)
+        .before_send_log(|_| None)
+        .before_breadcrumb(|mut crumb| {
+            crumb.message = crumb
+                .message
+                .map(|message| crate::log_tail::scrub(&message));
+            for value in crumb.data.values_mut() {
+                if let sentry::protocol::Value::String(text) = value {
+                    *text = crate::log_tail::scrub(text);
+                }
+            }
+            Some(crumb)
+        })
 }
 
 /// Only leftover reporter socket files older than this are swept, so a live
@@ -420,6 +420,27 @@ fn sweep_stale_reporter_sockets() {
 mod tests {
     use super::{is_reporter_socket_name, reporting_enabled};
     use serde_json::json;
+
+    #[test]
+    fn crash_reporting_keeps_sessions_and_drops_performance_data() {
+        let options = super::report_options();
+        assert!(options.auto_session_tracking);
+        assert!(matches!(
+            options.traces_sampling_strategy,
+            sentry::TracesSamplingStrategy::Disabled
+        ));
+        let log = serde_json::from_value(json!({
+            "timestamp": 1.0, "level": "info", "body": "Opened map window"
+        }))
+        .expect("log");
+        let metric = serde_json::from_value(json!({
+            "timestamp": 1.0, "type": "counter", "name": "orm.render.hung", "value": 1,
+            "trace_id": "941497b0a66243a4bed2ffa188093056"
+        }))
+        .expect("metric");
+        assert!(options.before_send_log.expect("log filter")(log).is_none());
+        assert!(options.before_send_metric.expect("metric filter")(metric).is_none());
+    }
 
     #[test]
     fn reporter_socket_names_are_recognized() {

@@ -174,9 +174,14 @@ fn problem(
             },
         )
     });
-    let label = format!("{}. {}", note.text.trim_end_matches('.'), note.next_step);
+    let next_step = panel
+        .read(cx)
+        .locate_error
+        .as_deref()
+        .unwrap_or(note.next_step);
+    let label = format!("{}. {next_step}", note.text.trim_end_matches('.'));
     let alert = Alert::new(INSPECTOR_PROBLEM_ID, problem_tone(problem), note.text)
-        .body(note.next_step)
+        .body(next_step.to_owned())
         .accessible_label(label);
     let alert = match problem {
         LayerProblem::FileMissing(path) => alert.path(model::path_hint(path)),
@@ -213,7 +218,9 @@ fn opacity(
                 .justify_end()
                 .text_color(cx.theme().foreground)
                 .test_support()
-                .aria_label(SharedString::from(model::percent(shown)))
+                .role(gpui_kit::Role::Status)
+                .aria_label(copy::OPACITY)
+                .aria_value(model::percent(shown))
                 .child(model::percent(shown)),
         )
 }

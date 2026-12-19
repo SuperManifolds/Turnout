@@ -8,8 +8,10 @@ use gpui::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
     Window, div, px,
 };
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName};
+use gpui_kit::prelude::FluentBuilder as _;
 use turnout_core::web_mercator::{LngLat, LngLatBounds};
 
 use super::search::{CREDIT, Geocoder, Place, Query, SearchError, parse_query};
@@ -44,7 +46,7 @@ enum Status {
     Searching,
     NoResults(String),
     Failed(String),
-    Results(Vec<Place>),
+    Results { places: Vec<Place>, open: bool },
 }
 
 pub struct SearchBox {
@@ -60,12 +62,22 @@ impl EventEmitter<SearchBoxEvent> for SearchBox {}
 impl SearchBox {
     pub fn new(geocoder: Arc<dyn Geocoder>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(PLACEHOLDER));
-        let enter = cx.subscribe(&input, |this: &mut Self, input, event: &InputEvent, cx| {
-            if let InputEvent::PressEnter { .. } = event {
-                let text = input.read(cx).value().to_string();
-                this.submit(&text, cx);
-            }
-        });
+        let enter =
+            cx.subscribe(
+                &input,
+                |this: &mut Self, input, event: &InputEvent, cx| match event {
+                    InputEvent::PressEnter { .. } => {
+                        if let Status::Results { places, open: true } = &this.status {
+                            go_to(&places[0], cx);
+                            this.dismiss(cx);
+                        } else {
+                            this.submit(&input.read(cx).value(), cx);
+                        }
+                    }
+                    InputEvent::Change => this.set_status(Status::Idle, cx),
+                    _ => {}
+                },
+            );
         Self {
             input,
             geocoder,
@@ -103,12 +115,18 @@ impl SearchBox {
         result: Result<Vec<Place>, SearchError>,
         cx: &mut Context<Self>,
     ) {
-        self.task = None;
         let status = match result {
             Ok(places) if places.is_empty() => Status::NoResults(query),
             Ok(places) => {
                 go_to(&places[0], cx);
-                Status::Results(places)
+                if places.len() > 1 {
+                    Status::Results {
+                        places,
+                        open: false,
+                    }
+                } else {
+                    Status::Idle
+                }
             }
             Err(SearchError::Unreachable(_)) => Status::Failed(query),
         };
@@ -116,14 +134,26 @@ impl SearchBox {
     }
 
     fn set_status(&mut self, status: Status, cx: &mut Context<Self>) {
+        self.task = None;
         self.status = status;
         cx.notify();
+    }
+
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        match &mut self.status {
+            Status::Idle | Status::Results { open: false, .. } => {}
+            Status::Results { open, .. } => {
+                *open = false;
+                cx.notify();
+            }
+            _ => self.set_status(Status::Idle, cx),
+        }
     }
 
     fn status_line(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let line = |text: SharedString| panel_row().text_color(style::muted_text(cx)).child(text);
         match &self.status {
-            Status::Idle => None,
+            Status::Idle | Status::Results { open: false, .. } => None,
             Status::Searching => Some(line(SEARCHING.into()).into_any_element()),
             Status::NoResults(query) => {
                 Some(line(format!("No places found for “{query}”.").into()).into_any_element())
@@ -150,7 +180,7 @@ impl SearchBox {
                         .into_any_element(),
                 )
             }
-            Status::Results(places) => Some(results(places, cx)),
+            Status::Results { places, open: true } => Some(results(places, cx)),
         }
     }
 }
@@ -172,13 +202,19 @@ fn results(places: &[Place], cx: &mut Context<SearchBox>) -> gpui::AnyElement {
         let place_for_click = place.clone();
         panel_row()
             .id(("search-result", i))
-            .text_color(cx.theme().popover_foreground)
+            .role(gpui::Role::Button)
             .cursor_pointer()
+            .aria_label(place.name.clone())
+            .test_support()
+            .text_color(cx.theme().popover_foreground)
             .hover(move |s| s.bg(hover))
             .child(SharedString::from(place.name.clone()))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |_, _, _, cx| go_to(&place_for_click, cx)),
+                cx.listener(move |this, _, _, cx| {
+                    go_to(&place_for_click, cx);
+                    this.dismiss(cx);
+                }),
             )
     });
     div()
@@ -199,6 +235,12 @@ impl Render for SearchBox {
         let status = self.status_line(cx);
         div()
             .id("map-search")
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.dismiss(cx)))
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.dismiss(cx);
+                }
+            }))
             .occlude()
             .w_full()
             .max_w(px(WIDTH))
@@ -208,6 +250,26 @@ impl Render for SearchBox {
             .text_size(px(style::TEXT_SECONDARY))
             .child(
                 Input::new(&self.input)
+                    .id("map-query")
+                    .aria_label(PLACEHOLDER)
+                    .when(matches!(self.status, Status::Results { .. }), |input| {
+                        input.suffix(
+                            style::icon_button(
+                                "more-places",
+                                IconName::ChevronDown,
+                                "Search results",
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.input.update(cx, |input, cx| input.focus(window, cx));
+                                    if let Status::Results { open, .. } = &mut this.status {
+                                        *open = !*open;
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        )
+                    })
                     .prefix(Icon::new(IconName::Search).text_color(style::muted_text(cx)))
                     .bg(style::raised(cx))
                     .border_color(style::hairline(cx))
@@ -232,11 +294,11 @@ impl SearchBox {
     #[must_use]
     pub fn status_text(&self) -> Option<String> {
         match &self.status {
-            Status::Idle => None,
+            Status::Idle | Status::Results { open: false, .. } => None,
             Status::Searching => Some(SEARCHING.into()),
             Status::NoResults(query) => Some(format!("No places found for “{query}”.")),
             Status::Failed(_) => Some(UNREACHABLE.into()),
-            Status::Results(places) => Some(format!("{} places", places.len())),
+            Status::Results { places, open: true } => Some(format!("{} places", places.len())),
         }
     }
 

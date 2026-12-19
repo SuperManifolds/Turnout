@@ -143,6 +143,8 @@ impl ReportProblem {
             .child(label(MESSAGE_LABEL))
             .child(
                 Textarea::new(&self.message)
+                    .accessibility_id("report-message")
+                    .aria_label(MESSAGE_LABEL)
                     .h(px(MESSAGE_HEIGHT))
                     .disabled(!writing),
             )
@@ -150,6 +152,7 @@ impl ReportProblem {
             .child(
                 Input::new(&self.email)
                     .id("report-email")
+                    .aria_label(EMAIL_LABEL)
                     .disabled(!writing),
             )
             .child(layout::muted(ATTACHED, cx))
@@ -314,7 +317,7 @@ mod tests {
     use gpui_kit::{AppContext, Entity, TestAppContext, WindowHandle, px, size};
 
     use super::fake::{FakeSources, LOG_TAIL};
-    use super::{ReportProblem, ReportState};
+    use super::{EMAIL_LABEL, MESSAGE_LABEL, ReportProblem, ReportState};
     use crate::ui::help::feedback::{LOG_TAIL_NAME, MAP_PICTURE_NAME, parse};
 
     const MESSAGE: &str = "Speed labels are missing on the Bergen line since this morning.";
@@ -366,6 +369,11 @@ mod tests {
         assert_eq!(
             cx.update_window(window.into(), |_, window, cx| {
                 window.render_frame(cx);
+                assert_eq!(window.find("report-email").label(), Some(EMAIL_LABEL));
+                assert!(window.find_all("input-state").iter().any(|field| {
+                    field.role() == Some(gpui_kit::Role::MultilineTextInput)
+                        && field.label() == Some(MESSAGE_LABEL)
+                }));
                 window.find("report-send").disabled()
             })
             .expect("the window is open"),

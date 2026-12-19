@@ -81,6 +81,7 @@ impl ServerHandle {
             name,
             bbox: file.bbox,
             visible: true,
+            hidden_by_group: false,
             opacity: 1.0,
             source: file.source,
         });

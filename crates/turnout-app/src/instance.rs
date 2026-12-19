@@ -8,7 +8,7 @@
 //! never serve NIMBY Rails anyway.
 //!
 //! A Tauri build of Turnout (v0.8.x and older) has no such listener but holds
-//! the ORM port. When that port answers and the handshake doesn't, the old app
+//! the ORM port. When it serves Turnout’s ORM `TileJSON` without a handshake, it
 //! is still running and this one stops with [`LEGACY_MESSAGE`].
 
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -30,6 +30,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 /// Long enough for a first instance that is busy starting up.
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_LINE_BYTES: u64 = 64;
+const MAX_TILEJSON_REPLY: u64 = 4096;
 const LISTENER_THREAD: &str = "turnout-instance";
 
 /// Shown when a Tauri build of Turnout still holds the ORM port.
@@ -70,7 +71,7 @@ pub fn claim_at(instance: SocketAddr, legacy_orm: SocketAddr) -> Claim {
     if forward_show(instance).is_ok() {
         return Claim::Forwarded;
     }
-    if accepts_connections(legacy_orm) {
+    if serves_turnout_tiles(legacy_orm).unwrap_or(false) {
         return Claim::Legacy;
     }
     match TcpListener::bind(instance) {
@@ -101,8 +102,34 @@ fn loopback(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
 
-fn accepts_connections(addr: SocketAddr) -> bool {
-    TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).is_ok()
+/// v0.8.0 serves a small JSON document. HTTP/1.0 closes the connection after
+/// the response. Bound the whole probe even if the port belongs to a slow peer.
+fn serves_turnout_tiles(addr: SocketAddr) -> io::Result<bool> {
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+    stream.set_write_timeout(Some(remaining(deadline)?))?;
+    write!(
+        stream,
+        "GET /orm/tilejson.json HTTP/1.0\r\nHost: {addr}\r\n\r\n"
+    )?;
+    let mut response = String::new();
+    Handshake {
+        stream: &stream,
+        deadline,
+    }
+    .take(MAX_TILEJSON_REPLY)
+    .read_to_string(&mut response)?;
+    let Some((headers, body)) = response.split_once("\r\n\r\n") else {
+        return Ok(false);
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Ok(false);
+    };
+    Ok(headers.lines().next().is_some_and(|status| {
+        status.starts_with("HTTP/") && status.split_whitespace().nth(1) == Some("200")
+    }) && json["tilejson"] == "3.0.0"
+        && json["name"] == "OpenRailwayMap orm"
+        && json["tiles"][0] == format!("http://{addr}/orm/{{z}}/{{y}}/{{x}}.png"))
 }
 
 /// Asks the instance at `addr` to show its window. Fails when nothing listens
@@ -248,10 +275,38 @@ mod tests {
     }
 
     #[test]
-    fn a_held_orm_port_without_a_handshake_is_an_old_turnout() {
+    fn a_silent_orm_port_does_not_prevent_startup() {
+        let foreign = TcpListener::bind(loopback(0)).expect("bind port");
+        assert!(matches!(
+            claim_at(loopback(0), foreign.local_addr().expect("foreign address")),
+            Claim::First(_)
+        ));
+    }
+
+    #[test]
+    fn an_old_turnout_answers_with_its_orm_tile_template() {
         let old_turnout = TcpListener::bind(loopback(0)).expect("bind legacy port");
         let legacy = old_turnout.local_addr().expect("local addr");
-        assert!(matches!(claim_at(closed_addr(), legacy), Claim::Legacy));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = old_turnout.accept().expect("accept");
+            let mut request = BufReader::new(&stream);
+            assert_eq!(
+                read_line(&mut request).expect("request line"),
+                "GET /orm/tilejson.json HTTP/1.0"
+            );
+            while !read_line(&mut request).expect("request header").is_empty() {}
+            let body = serde_json::json!({
+                "tilejson":"3.0.0", "name":"OpenRailwayMap orm",
+                "tiles":[format!("http://{legacy}/orm/{{z}}/{{y}}/{{x}}.png")]
+            });
+            write!(
+                stream,
+                "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}"
+            )
+            .expect("reply");
+        });
+        assert!(matches!(claim_at(loopback(0), legacy), Claim::Legacy));
+        server.join().expect("legacy server");
     }
 
     #[test]

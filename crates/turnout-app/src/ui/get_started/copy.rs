@@ -12,7 +12,7 @@ pub const NEXT_LABEL: &str = "Next";
 pub const PICK_TITLE: &str = "Pick what the overlay shows";
 pub const PICK_INTRO: &str = "Choose a view. The map shows what you'll get in the game.";
 pub const PICK_SETTINGS_NOTE: &str =
-    "Two settings only the game sees, because a copied link keeps them:";
+    "Your link keeps these settings. Colours also change the preview:";
 pub const COLOURS_LABEL: &str = "Overlay colours";
 pub const COLOURS_HELP: &str = "Match your NIMBY Rails map.";
 pub const SIZE_LABEL: &str = "Size in NIMBY Rails";
@@ -32,7 +32,6 @@ pub const SKIPPED: &str = "Skipped";
 
 pub const ADD_TITLE: &str = "Add it in NIMBY Rails";
 pub const ADD_DONE: &str = "NIMBY Rails is loading the overlay";
-pub const ADD_NOT_SEEN: &str = "Not seen in NIMBY Rails yet";
 pub const SKIP_CHECK_LABEL: &str = "Skip this check";
 pub const CHECK_WAITING: &str = "Waiting for NIMBY Rails to open the link…";
 pub const CHECK_OPENED: &str = "NIMBY Rails opened the link.";
@@ -68,7 +67,8 @@ pub const REPORT_BODY: &str = "Turnout isn't made by the NIMBY Rails developer. 
 pub const ISSUES_LABEL: &str = "GitHub issues";
 pub const DISCORD_LABEL: &str = "Message on Discord";
 pub const ACKNOWLEDGE: &str = "I understand that problems with Turnout's map overlays go to the Turnout developer, not the NIMBY Rails developer.";
-pub const CRASH_REPORTS: &str = "Send crash reports to the Turnout developer";
+pub const CRASH_REPORTS: &str =
+    "Send crash and error reports and session data to the Turnout developer";
 pub const FINISH_LABEL: &str = "Finish";
 
 /// Where Turnout problems are reported.

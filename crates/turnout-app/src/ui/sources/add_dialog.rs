@@ -3,8 +3,7 @@
 
 use std::rc::Rc;
 
-use crate::ui::alert;
-use crate::ui::style::Tone;
+use crate::ui::alert::Alert;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex,
@@ -292,6 +291,9 @@ impl Render for AddMapDialog {
                     ),
                 )
             })
+            .when_some(self.error.clone(), |el, error| {
+                el.child(Alert::error("add-error", error))
+            })
             .child(body)
             .when(self.busy, |el| {
                 el.child(
@@ -301,10 +303,13 @@ impl Render for AddMapDialog {
                         .child(copy::LOADING),
                 )
             })
-            .when_some(self.error.clone(), |el, error| {
-                el.child(alert::inline("add-error", Tone::Error, error, cx))
-            })
-            .child(style::secondary(copy::ADD_FOOTER, cx))
+            .child(
+                style::secondary(copy::ADD_FOOTER, cx)
+                    .id("add-footer")
+                    .role(Role::Label)
+                    .aria_label(copy::ADD_FOOTER)
+                    .test_support(),
+            )
     }
 }
 
@@ -312,7 +317,7 @@ impl AddMapDialog {
     fn render_choices(&self, cx: &Context<Self>) -> impl IntoElement {
         v_flex()
             .id("add-choices")
-            .gap(px(style::SPACE_LG))
+            .gap(px(style::SPACE_MD))
             .children(ADD_CHOICES.iter().map(|&(title, choices)| {
                 v_flex()
                     .gap(px(LIST_GAP))
@@ -399,6 +404,7 @@ impl AddMapDialog {
                         div().flex_1().child(
                             Input::new(&self.link)
                                 .id("link-input")
+                                .aria_label(choice.title())
                                 .small()
                                 .min_h(px(style::CONTROL_HEIGHT)),
                         ),
@@ -439,12 +445,24 @@ impl AddMapDialog {
 
     fn render_cities(&self, cities: &[CartoMetroCity], cx: &Context<Self>) -> impl IntoElement {
         let query = self.filter.read(cx).value();
+        let matches = model::filter_cities(cities, &query);
         div()
             .flex()
             .flex_col()
             .gap_2()
             .child(div().text_sm().child(copy::PICK_A_CITY))
-            .child(Input::new(&self.filter).id("city-filter"))
+            .child(
+                Input::new(&self.filter)
+                    .id("city-filter")
+                    .aria_label(copy::FILTER_CITIES),
+            )
+            .when(matches.is_empty(), |el| {
+                el.child(crate::ui::settings::layout::status(
+                    "no-cities",
+                    copy::NO_CITIES,
+                    cx,
+                ))
+            })
             .child(
                 div()
                     .id("cities")
@@ -453,19 +471,14 @@ impl AddMapDialog {
                     .gap(px(LIST_GAP))
                     .max_h(px(LIST_MAX_HEIGHT))
                     .overflow_y_scroll()
-                    .children(
-                        model::filter_cities(cities, &query)
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, city)| {
-                                pick_row(
-                                    format!("city-{index}").into(),
-                                    &city.name,
-                                    model::cartometro_layer(city),
-                                    cx,
-                                )
-                            }),
-                    ),
+                    .children(matches.into_iter().enumerate().map(|(index, city)| {
+                        pick_row(
+                            format!("city-{index}").into(),
+                            &city.name,
+                            model::cartometro_layer(city),
+                            cx,
+                        )
+                    })),
             )
     }
 }
@@ -479,6 +492,8 @@ fn pick_row(
 ) -> impl IntoElement {
     style::card(cx)
         .id(element)
+        .role(Role::Button)
+        .aria_label(title.to_owned())
         .test_support()
         .child(style::label(title.to_owned()))
         .cursor_pointer()

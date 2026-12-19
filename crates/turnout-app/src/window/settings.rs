@@ -86,8 +86,16 @@ impl SettingsWindow {
         });
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(settings::SEARCH_PLACEHOLDER));
-        let searching = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+        let searching = cx.subscribe(&search, |_, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                let query = input.read(cx).value();
+                if !selected(cx).matches(&query)
+                    && let Some(category) = SettingsCategory::ALL
+                        .into_iter()
+                        .find(|c| c.matches(&query))
+                {
+                    select(category, cx);
+                }
                 cx.notify();
             }
         });
@@ -137,6 +145,7 @@ impl Render for SettingsWindow {
             selected,
             Input::new(&self.search)
                 .id(settings::SEARCH_ID)
+                .aria_label(settings::SEARCH_PLACEHOLDER)
                 .prefix(Icon::new(IconName::Search).text_color(style::muted_text(cx)))
                 .small(),
             &query,
@@ -186,6 +195,56 @@ mod tests {
 
     use super::*;
     use crate::testing;
+
+    fn map_data_window(cx: &mut TestAppContext) -> gpui_kit::WindowHandle<gpui_kit::base::Root> {
+        use gpui_kit::base::Root;
+        use settings::fake::{FakeSettings, sample_settings};
+        testing::init_app(cx);
+        let handle = cx.open_window(size(px(WIDTH), px(HEIGHT)), |window, cx| {
+            let host = cx.new(|cx| {
+                let mut host = SettingsWindow::new(window, cx);
+                let backend = std::rc::Rc::new(FakeSettings::new(sample_settings()));
+                host.pages = Some(cx.new(|cx| SettingsPages::new(backend, window, cx)));
+                host
+            });
+            Root::new(host, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|cx| select(SettingsCategory::MapData, cx));
+        cx.run_until_parked();
+        handle
+    }
+
+    #[gpui_kit::test]
+    fn manual_keys_scroll_into_view(cx: &mut TestAppContext) {
+        let handle = map_data_window(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.scroll(
+                "orm-base-url",
+                gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-HEIGHT))),
+                cx,
+            );
+            let field = window.find("apple-satellite-version").bounds();
+            assert!(
+                field.bottom() <= px(HEIGHT) && field.top() > px(0.),
+                "{field:?}"
+            );
+        })
+        .expect("window open");
+    }
+
+    #[gpui_kit::test]
+    fn search_opens_the_matching_page(cx: &mut TestAppContext) {
+        let handle = map_data_window(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(settings::SEARCH_ID, cx);
+            window.input("crash", cx);
+        })
+        .expect("window open");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| selected(cx)), SettingsCategory::Privacy);
+    }
 
     #[gpui_kit::test]
     fn minimum_width_keeps_the_general_controls_inside_the_page(cx: &mut TestAppContext) {

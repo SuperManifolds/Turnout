@@ -104,6 +104,7 @@ impl Inner {
                 Some(&self.orm_availability),
                 self.orm.as_ref(),
             ),
+            upstream_failing: self.orm.as_ref().is_some_and(OrmHandle::upstream_failing),
             ..OrmHealth::default()
         }
     }

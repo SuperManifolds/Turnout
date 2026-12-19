@@ -106,6 +106,102 @@ fn adds(fake: &FakeSources) -> Vec<(u32, NewLayer)> {
 }
 
 #[gpui_kit::test]
+fn copied_feedback_expires_after_the_last_copy(cx: &mut TestAppContext) {
+    let (window, _, _) = open(cx, FakeSources::new(two_sources()));
+    let check = |cx: &mut TestAppContext, expected: &str| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("copy-link-1").label(), Some(expected));
+        })
+        .expect("open window");
+    };
+    for _ in 0..2 {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("copy-link-1", cx)
+        })
+        .expect("open window");
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        check(cx, super::copy::COPIED);
+    }
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    check(cx, super::copy::COPY_LINK);
+}
+
+#[gpui_kit::test]
+async fn add_footer_fits_an_840_point_window(cx: &mut TestAppContext) {
+    let height = px(840.);
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+    });
+    let window = cx.open_window(size(px(WINDOW.0), height), |window, cx| {
+        let backend = Rc::new(FakeSources::new(two_sources()));
+        Root::new(cx.new(|cx| SourcesPanel::new(backend, cx)), window, cx)
+    });
+    cx.update_window(window.into(), |_, window, cx| window.click("add-map-1", cx))
+        .expect("open window");
+    wait_for_dialog(cx, window).await;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("add-footer").bounds().bottom() <= height);
+    })
+    .expect("open window");
+}
+
+#[gpui_kit::test]
+async fn invalid_xyz_shows_the_full_error(cx: &mut TestAppContext) {
+    let (window, _, _) = open(cx, FakeSources::new(two_sources()));
+    cx.update_window(window.into(), |_, window, cx| window.click("add-map-1", cx))
+        .expect("open window");
+    wait_for_dialog(cx, window).await;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("choice-xyz", cx);
+        window.click("link-input", cx);
+        window.input("https://basemaps.cartocdn.com/light_all", cx);
+        window.click("link-submit", cx);
+        window.render_frame(cx);
+        assert!(window.find("add-error").bounds().size.height > px(30.));
+        assert_eq!(
+            window.find("link-input").label(),
+            Some(super::copy::CHOICE_XYZ)
+        );
+    })
+    .expect("open window");
+}
+
+#[gpui_kit::test]
+async fn an_empty_city_search_explains_the_empty_list(cx: &mut TestAppContext) {
+    let fake = FakeSources::new(two_sources()).with_cities(vec![CartoMetroCity {
+        name: "Paris".into(),
+        tile_url: CARTOMETRO_PARIS.into(),
+    }]);
+    let (window, _, _) = open(cx, fake);
+    cx.update_window(window.into(), |_, window, cx| window.click("add-map-1", cx))
+        .expect("open window");
+    wait_for_dialog(cx, window).await;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("choice-cartometro", cx);
+    })
+    .expect("open window");
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click("city-filter", cx);
+        window.input("Oslo", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("city-0").is_none());
+        assert!(window.try_find("no-cities").is_some());
+        assert_eq!(
+            window.find("city-filter").label(),
+            Some(super::copy::FILTER_CITIES)
+        );
+    })
+    .expect("open window");
+}
+
+#[gpui_kit::test]
 async fn add_a_map_targets_its_own_card(cx: &mut TestAppContext) {
     let fake = FakeSources::new(two_sources()).with_cities(vec![CartoMetroCity {
         name: "Paris".into(),

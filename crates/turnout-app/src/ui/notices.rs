@@ -63,8 +63,8 @@ const RESTART_LABEL: &str = "Restart Turnout";
 const SLOW_TITLE: &str = "Drawing is slow on this graphics card";
 const SLOW_BODY: &str = "Tiles take seconds each, which usually means a software renderer. If you have another graphics card, pick it in Settings.";
 const GRAPHICS_LABEL: &str = "Choose another graphics card";
-const UPSTREAM_TITLE: &str = "Can't reach the railway data server";
-const UPSTREAM_BODY: &str = "Turnout gets railway data from orm.sorlie.io (or the server in Settings). New areas won't draw until it's reachable.";
+const UPSTREAM_TITLE: &str = "Railway tiles are unavailable";
+const UPSTREAM_BODY: &str = "Turnout couldn't draw new tiles. Check your connection and the railway data server in Settings.";
 const SERVER_SETTINGS_LABEL: &str = "Open Settings";
 const RETRY_LABEL: &str = "Retry";
 const OLD_LINK_TITLE: &str = "An old link shows the rail overlay";
@@ -149,7 +149,9 @@ pub fn init(backend: Rc<dyn NoticesBackend>, cx: &mut App) {
     cx.set_global(Notices(state));
 }
 
-fn state(cx: &App) -> Option<Entity<NoticesState>> {
+/// State the main window observes to keep its status line in sync.
+#[must_use]
+pub fn state(cx: &App) -> Option<Entity<NoticesState>> {
     cx.try_global::<Notices>().map(|notices| notices.0.clone())
 }
 
