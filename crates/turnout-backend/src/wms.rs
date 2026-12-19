@@ -29,6 +29,7 @@ pub async fn layer_crs(base_url: &str, layer_name: &str) -> Result<String, Strin
 /// A layer as the capabilities nest it. Child layers inherit their parents'
 /// projections, as WMS defines.
 struct LayerFrame {
+    index: usize,
     name: Option<String>,
     title: Option<String>,
     crs: Vec<String>,
@@ -82,7 +83,14 @@ fn parse_capabilities(xml: &str) -> Result<Vec<WmsLayerInfo>, String> {
                 let tag = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
                 if tag == "Layer" {
                     let inherited = layer_depth.last().map_or_default(|f| f.crs.clone());
-                    layer_depth.push(LayerFrame { name: None, title: None, crs: inherited });
+                    // Reserve the parent's position before reading its children.
+                    layer_depth.push(LayerFrame {
+                        index: layers.len(),
+                        name: None,
+                        title: None,
+                        crs: inherited,
+                    });
+                    layers.push(None);
                 }
                 path.push(tag);
                 text_buf.clear();
@@ -113,13 +121,21 @@ fn parse_capabilities(xml: &str) -> Result<Vec<WmsLayerInfo>, String> {
                         }
                     }
                     "Layer" => {
-                        if let Some(LayerFrame { name: Some(name), title, crs: offered }) = layer_depth.pop() {
+                        if let Some(LayerFrame {
+                            index,
+                            name: Some(name),
+                            title,
+                            crs: offered,
+                        }) = layer_depth.pop()
+                        {
                             match choose_crs(&offered) {
-                                Some(crs) => layers.push(WmsLayerInfo {
-                                    title: title.unwrap_or_else(|| name.clone()),
-                                    name,
-                                    crs,
-                                }),
+                                Some(crs) => {
+                                    layers[index] = Some(WmsLayerInfo {
+                                        title: title.unwrap_or_else(|| name.clone()),
+                                        name,
+                                        crs,
+                                    });
+                                }
                                 None => unusable_crs.extend(offered),
                             }
                         }
@@ -140,6 +156,7 @@ fn parse_capabilities(xml: &str) -> Result<Vec<WmsLayerInfo>, String> {
         }
     }
 
+    let layers: Vec<_> = layers.into_iter().flatten().collect();
     if layers.is_empty() && !unusable_crs.is_empty() {
         let offered: Vec<_> = unusable_crs.into_iter().collect();
         return Err(format!(
@@ -231,5 +248,13 @@ mod tests {
     fn test_empty_capabilities() {
         let xml = r#"<?xml version="1.0"?><WMS_Capabilities><Capability></Capability></WMS_Capabilities>"#;
         assert!(parse_capabilities(xml).is_err());
+    }
+
+    #[test]
+    fn whole_map_precedes_its_sublayers_in_service_order() {
+        let xml = "<Layer><Name>topo</Name><Layer><Name>roads</Name></Layer>                   <Layer><Name>stations</Name></Layer></Layer>";
+        let layers = parse_capabilities(xml).expect("three layers");
+        let names: Vec<_> = layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["topo", "roads", "stations"]);
     }
 }

@@ -32,19 +32,18 @@ fn closed_window_message(message: &str) -> bool {
         })
 }
 
-#[derive(Default)]
-struct ClosedWindow(bool);
+struct MessageMatches(fn(&str) -> bool, bool);
 
-impl tracing::field::Visit for ClosedWindow {
+impl tracing::field::Visit for MessageMatches {
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         if field.name() == "message" {
-            self.0 = closed_window_message(value);
+            self.1 = (self.0)(value);
         }
     }
 
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         if field.name() == "message" {
-            self.0 = closed_window_message(&format!("{value:?}"));
+            self.1 = (self.0)(&format!("{value:?}"));
         }
     }
 }
@@ -58,6 +57,7 @@ pub fn init() {
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_FILTER));
     tracing_subscriber::registry()
         .with(filter)
+        .with(TileCameraFilter)
         .with(tracing_subscriber::fmt::layer())
         .with(log_tail::LogTailLayer)
         .with(
@@ -75,6 +75,37 @@ pub fn init() {
             noisy_level: Some(Level::INFO),
         }))
         .init();
+}
+
+/// `MapLibre` reports each intentionally cropped tile at high zoom. Drop only
+/// that warning, before stderr, diagnostic attachments and breadcrumbs.
+struct TileCameraFilter;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TileCameraFilter {
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        _: tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        const BRIDGE: &str = "maplibre_native::bridge";
+        let meta = event.metadata();
+        if *meta.level() != Level::WARN || !matches!(meta.target(), "log" | BRIDGE) {
+            return true;
+        }
+        let mut fields = LogTargetVisitor(None);
+        event.record(&mut fields);
+        if fields.0.as_deref().unwrap_or(meta.target()) != BRIDGE {
+            return true;
+        }
+        let mut camera = MessageMatches(tile_camera_message, false);
+        event.record(&mut camera);
+        !camera.1
+    }
+}
+
+fn tile_camera_message(message: &str) -> bool {
+    message.contains("Provided camera options returned ")
+        && message.ends_with(" is taken in Tile mode.")
 }
 
 fn is_noisy_target(target: &str) -> bool {
@@ -135,9 +166,9 @@ impl<S> tracing_subscriber::layer::Filter<S> for SentryFilter {
             .as_deref()
             .unwrap_or_else(|| event.metadata().target());
         if self.noisy_level.is_none() && matches!(target, "" | "gpui::window") {
-            let mut closed = ClosedWindow::default();
+            let mut closed = MessageMatches(closed_window_message, false);
             event.record(&mut closed);
-            return !closed.0;
+            return !closed.1;
         }
         if !is_noisy_target(target) {
             return true;
@@ -250,5 +281,27 @@ mod tests {
         assert!(!is_noisy_target("turnout_core"));
         assert!(!is_noisy_target("log"));
         assert!(!is_noisy_target("reqwest"));
+    }
+
+    #[test]
+    fn tile_camera_noise_is_filtered_before_log_layers() {
+        let events = sentry::test::with_captured_events(|| {
+            let subscriber = tracing_subscriber::registry()
+                .with(TileCameraFilter)
+                .with(BreadcrumbLayer::new());
+            tracing::subscriber::with_default(subscriber, || {
+                const MESSAGE: &str = "General (code=-1) Provided camera options returned 4 tiles, only 19/277804/152512=>19 is taken in Tile mode.";
+                tracing::warn!(target: "log", { log.target = "maplibre_native::bridge" }, "{MESSAGE}");
+                tracing::warn!(target: "maplibre_native::bridge", "{MESSAGE}");
+                tracing::warn!(target: "maplibre_native::bridge", "tile failed");
+                tracing::warn!(target: "turnout", "{MESSAGE}");
+                sentry::capture_message("Report", sentry::Level::Info);
+            });
+        });
+        assert_eq!(events[0].breadcrumbs.values.len(), 2);
+        assert_eq!(
+            events[0].breadcrumbs.values[0].message.as_deref(),
+            Some("tile failed")
+        );
     }
 }

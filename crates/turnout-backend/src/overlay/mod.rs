@@ -18,18 +18,15 @@ use persist::{
 };
 
 pub struct OverlayState {
+    apple_ready: Option<tokio::sync::watch::Receiver<bool>>,
     groups: Mutex<Vec<TileGroup>>,
     saving: Mutex<()>,
     save_error: Mutex<Option<String>>,
-    /// Stored groups this session doesn't serve (entries it can't read, groups
-    /// whose port was taken), written back in place with assigned ids preserved.
+    /// Stored groups this session can't read, written back in place.
     held_groups: Mutex<Vec<HeldEntry>>,
     /// The id the next new group gets. Only ever grows, and is saved with the
     /// groups, so an id (and its port) is never handed out twice.
     next_group_id: Mutex<u32>,
-    /// Stored groups the last restore couldn't serve because their port was
-    /// taken.
-    unserved: Mutex<Vec<UnservedGroup>>,
 }
 
 /// A stored group the restore couldn't serve on its fixed port. It stays saved
@@ -42,10 +39,19 @@ pub struct UnservedGroup {
     pub reason: String,
 }
 
+struct WaitingPort {
+    reason: String,
+    /// Preserve legacy fields when another source is edited while this one waits.
+    raw: serde_json::Value,
+    restored_layers: Vec<serde_json::Value>,
+}
+
 struct TileGroup {
     id: u32,
     name: String,
     handle: tile_server::ServerHandle,
+    /// Bind failure while waiting for the group's fixed port.
+    waiting: Option<WaitingPort>,
     /// Stored layers this build can't read, written back unchanged where they were.
     held_layers: Vec<HeldEntry>,
 }
@@ -83,11 +89,21 @@ pub struct GroupInfo {
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlayStatus {
+    /// Only groups with live listeners, safe for preview and link consumers.
     pub groups: Vec<GroupInfo>,
+    /// Editable groups waiting for a fixed port, with their list positions.
+    pub waiting: Vec<WaitingGroup>,
     /// Stored entries without a served group or a reported port conflict.
     pub held_group_count: usize,
     /// Last failed save. Editing any source retries all pending changes.
     pub save_error: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct WaitingGroup {
+    pub index: usize,
+    pub port: u16,
+    pub group: GroupInfo,
 }
 
 impl OverlayStatus {
@@ -103,12 +119,19 @@ impl OverlayState {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            apple_ready: None,
             groups: Mutex::new(Vec::new()),
             saving: Mutex::new(()),
             save_error: Mutex::new(None),
             held_groups: Mutex::new(Vec::new()),
             next_group_id: Mutex::new(0),
-            unserved: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn with_apple_startup(ready: tokio::sync::watch::Receiver<bool>) -> Self {
+        Self {
+            apple_ready: Some(ready),
+            ..Self::new()
         }
     }
 
@@ -132,7 +155,6 @@ impl OverlayState {
             let _ = g.handle.shutdown_tx.send(true);
         }
         self.held_groups.lock().unpoison().clear();
-        self.unserved.lock().unpoison().clear();
     }
 
     /// Keeps a stored group entry this session doesn't serve, to write it back.
@@ -149,13 +171,23 @@ impl OverlayState {
         id: u32,
         group: persist::SavedGroup,
         handle: tile_server::ServerHandle,
+        waiting: Option<String>,
         apple: &AppleCreds,
     ) {
+        if let Some(ready) = &self.apple_ready {
+            let _ = handle.state.apple_ready.set(ready.clone());
+        }
         restore_layers(&handle, &group, apple);
+        let waiting = waiting.map(|reason| WaitingPort {
+            reason,
+            raw: group.raw,
+            restored_layers: persist::layer_values(&handle),
+        });
         self.groups.lock().unpoison().push(TileGroup {
             id,
             name: group.name,
             handle,
+            waiting,
             held_layers: group.held_layers,
         });
     }
@@ -219,6 +251,7 @@ pub async fn create_group(
         id: group_id,
         name,
         handle,
+        waiting: None,
         held_layers: Vec::new(),
     });
     drop(groups);
@@ -285,24 +318,20 @@ pub async fn add_overlay(
         return add_mbtiles_layer(state, store, path, display_name, group_id).await;
     }
 
-    let mut data = parse_overlay_file(&path, kind)?;
-
-    if data.bbox().is_none() {
-        return Err(CommandError::Invalid("File contains no geometry or overlays".into()));
-    }
-
-    if data.name.is_none() {
-        data.name = std::path::Path::new(&path)
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string());
-    }
-
+    let data = parse_overlay_file(&path, kind)?;
+    let name = data.name.clone().unwrap_or_else(|| {
+        std::path::Path::new(&path).file_stem().map_or_else(
+            || "Overlay".to_owned(),
+            |s| s.to_string_lossy().into_owned(),
+        )
+    });
+    let file = tile_server::FileLayer::geometry(data, Some(path), kind)
+        .ok_or_else(|| CommandError::Invalid("File contains no geometry or overlays".into()))?;
     ensure_group_exists(state, store, group_id).await?;
 
     let groups = state.groups.lock().unpoison();
     let group = find_group(&groups, group_id)?;
-    // bbox was validated above, so the add succeeds; the id isn't needed here.
-    let _ = group.handle.add_kmz_layer(data, Some(path), kind);
+    group.handle.add_file(file, name);
     drop(groups);
     save_groups(state, store).saved()
 }
@@ -568,7 +597,20 @@ pub fn nimby_activity(state: &OverlayState) -> Vec<(u32, tile_server::NimbyActiv
 
 /// The stored groups the last restore couldn't serve because their port was taken.
 pub fn unserved_groups(state: &OverlayState) -> Vec<UnservedGroup> {
-    state.unserved.lock().unpoison().clone()
+    state
+        .groups
+        .lock()
+        .unpoison()
+        .iter()
+        .filter_map(|group| {
+            Some(UnservedGroup {
+                id: group.id,
+                name: group.name.clone(),
+                port: group.handle.port,
+                reason: group.waiting.as_ref()?.reason.clone(),
+            })
+        })
+        .collect()
 }
 
 /// A layer's stored form, to put it back later with [`restore_layer`]. `None`
@@ -619,9 +661,8 @@ pub async fn restore_overlays(
 }
 
 /// Replaces the live groups with the stored ones, starting each group's server
-/// with `start`. A group that can't be served (an entry this build can't read,
-/// an id without a port, a port that stays taken) is held and saved back
-/// with its assigned id, never dropped or moved to another port.
+/// with `start`. Keep unreadable entries and groups without an id in the
+/// store. A group waiting for its fixed port remains editable.
 async fn restore_groups<F, Fut>(
     state: &OverlayState,
     stored: StoredOverlays,
@@ -660,25 +701,31 @@ async fn restore_groups<F, Fut>(
             state.hold_group(index, group.raw);
             continue;
         };
-        match start(port).await {
-            Ok(handle) => state.add_restored(id, group, handle, apple),
-            Err(e) => {
-                tracing::warn!(
-                    "overlay group '{}' (id {id}) isn't served this session ({e}); keeping it saved",
-                    group.name
-                );
-                state.unserved.lock().unpoison().push(UnservedGroup {
-                    id,
-                    name: group.name.clone(),
-                    port,
-                    reason: e.to_string(),
-                });
-                let mut raw = group.raw;
-                raw["id"] = id.into();
-                state.hold_group(index, raw);
+        let (handle, waiting) = match start(port).await {
+            Ok(handle) => (handle, None),
+            Err(error) => {
+                tracing::warn!("{}: {error}, retrying", group.name);
+                (tile_server::detached(port), Some(error.to_string()))
             }
-        }
+        };
+        state.add_restored(id, group, handle, waiting, apple);
     }
+}
+
+/// A group deleted while waiting must never start a listener.
+pub(crate) fn retry_group(state: &OverlayState, id: u32) -> bool {
+    let mut groups = state.groups.lock().unpoison();
+    let Some(group) = groups.iter_mut().find(|g| g.id == id) else {
+        return true;
+    };
+    if group.waiting.is_some() {
+        if group.handle.try_serve().is_err() {
+            return false;
+        }
+        group.waiting = None;
+        tracing::info!(port = group.handle.port, "Map source is serving again");
+    }
+    true
 }
 
 // --- Helpers ---
@@ -706,8 +753,16 @@ async fn ensure_group_exists(
         .await
         .map_err(|e| CommandError::Server(format!("Failed to start tile server: {e}")))?;
     let mut groups = state.groups.lock().unpoison();
-    if group_id.is_none() && groups.is_empty() || group_id.is_some() && !groups.iter().any(|g| g.id == group_id.expect("checked")) {
-        groups.push(TileGroup { id: gid, name: "Default".to_string(), handle, held_layers: Vec::new() });
+    if group_id.is_none() && groups.is_empty()
+        || group_id.is_some() && !groups.iter().any(|g| g.id == group_id.expect("checked"))
+    {
+        groups.push(TileGroup {
+            id: gid,
+            name: "Default".to_string(),
+            handle,
+            waiting: None,
+            held_layers: Vec::new(),
+        });
         drop(groups);
         // Save the new group and the advanced id mark right away, so its id is
         // never handed out again even if the add that needed it fails.
@@ -723,12 +778,35 @@ fn parse_overlay_file(path: &str, kind: LayerKind) -> CommandResult<turnout_core
         LayerKind::Shp => turnout_core::shapefile_reader::parse_shapefile(std::path::Path::new(path))
             .map_err(|e| CommandError::Parse(e.to_string())),
         LayerKind::GeoJson => {
-            let text = std::fs::read_to_string(path).map_err(|e| CommandError::Io(e.to_string()))?;
-            turnout_core::geojson_reader::parse_geojson(&text).map_err(|e| CommandError::Parse(e.to_string()))
+            let text =
+                std::fs::read_to_string(path).map_err(|e| CommandError::Io(e.to_string()))?;
+            turnout_core::geojson_reader::parse_geojson(&text).map_err(|_| {
+                CommandError::Parse(
+                    "This GeoJSON is damaged or incomplete. Export it again.".into(),
+                )
+            })
         }
         _ => {
             let bytes = std::fs::read(path).map_err(|e| CommandError::Io(e.to_string()))?;
-            turnout_core::kml::parse_kmz(&bytes).map_err(|e| CommandError::Parse(e.to_string()))
+            let kmz = std::path::Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("kmz"));
+            let invalid = || {
+                CommandError::Parse(if kmz {
+                    "Invalid KMZ archive. Export the map as KMZ again.".into()
+                } else {
+                    "This KML is damaged or incomplete. Export it again.".into()
+                })
+            };
+            let data = turnout_core::kml::parse_kmz(&bytes).map_err(|_| invalid())?;
+            if kmz
+                && !bytes.starts_with(b"PK")
+                && data.placemarks.is_empty()
+                && data.ground_overlays.is_empty()
+            {
+                return Err(invalid());
+            }
+            Ok(data)
         }
     }
 }
@@ -760,48 +838,68 @@ fn find_group(groups: &[TileGroup], group_id: Option<u32>) -> CommandResult<&Til
 
 fn build_status(state: &OverlayState, groups: &[TileGroup]) -> OverlayStatus {
     let held = state.held_groups.lock().unpoison().len();
-    let blocked = state.unserved.lock().unpoison().len();
-    OverlayStatus {
-        held_group_count: held.saturating_sub(blocked),
+    let mut status = OverlayStatus {
+        held_group_count: held,
         save_error: state.save_error.lock().unpoison().clone(),
-        groups: groups.iter().map(|g| {
-            let layers = g.handle.state.layers.read().unpoison();
-            let health = g.handle.state.health.lock().unpoison();
-            GroupInfo {
-                id: g.id,
-                held_layer_count: g.held_layers.len(),
-                generation: g.handle.generation(),
-                name: g.name.clone(),
-                tile_url: format!("http://127.0.0.1:{}/{{z}}/{{x}}/{{y}}", g.handle.port),
-                tilejson_url: format!("http://127.0.0.1:{}/tilejson.json", g.handle.port),
-                layers: layers.iter().map(|l| {
-                    let source_url = match &l.source {
-                        SourceDef::Xyz { url_template }
-                        | SourceDef::Wmts { url_template }
-                        | SourceDef::Bing { url_template } => Some(url_template.clone()),
-                        // A reprojected layer's raw images don't line up with tiles,
-                        // so only a Web Mercator one has a source URL to download.
-                        SourceDef::Wms { base_url, layer_name, crs } if crate::reproject::is_web_mercator(crs) => {
-                            Some(format!(
-                                "{base_url}?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS={layer_name}\
+        groups: Vec::new(),
+        waiting: Vec::new(),
+    };
+    for (index, g) in groups.iter().enumerate() {
+        let group = group_info(g);
+        if g.waiting.is_some() {
+            status.waiting.push(WaitingGroup {
+                index,
+                port: g.handle.port,
+                group,
+            });
+        } else {
+            status.groups.push(group);
+        }
+    }
+    status
+}
+
+fn group_info(g: &TileGroup) -> GroupInfo {
+    let layers = g.handle.state.layers.read().unpoison();
+    let health = g.handle.state.health.lock().unpoison();
+    GroupInfo {
+        id: g.id,
+        held_layer_count: g.held_layers.len(),
+        generation: g.handle.generation(),
+        name: g.name.clone(),
+        tile_url: format!("http://127.0.0.1:{}/{{z}}/{{x}}/{{y}}", g.handle.port),
+        tilejson_url: format!("http://127.0.0.1:{}/tilejson.json", g.handle.port),
+        layers: layers
+            .iter()
+            .map(|l| {
+                let source_url = match &l.source {
+                    SourceDef::Xyz { url_template }
+                    | SourceDef::Wmts { url_template }
+                    | SourceDef::Bing { url_template } => Some(url_template.clone()),
+                    // A reprojected layer's raw images don't line up with tiles,
+                    // so only a Web Mercator one has a source URL to download.
+                    SourceDef::Wms {
+                        base_url,
+                        layer_name,
+                        crs,
+                    } if crate::reproject::is_web_mercator(crs) => Some(format!(
+                        "{base_url}?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS={layer_name}\
                                  &SRS={crs}&FORMAT=image/png&WIDTH=256&HEIGHT=256&BBOX={{bbox}}"
-                            ))
-                        }
-                        _ => None,
-                    };
-                    LayerInfo {
-                        id: l.id,
-                        name: l.name.clone(),
-                        kind: l.kind(),
-                        visible: l.visible,
-                        opacity: l.opacity,
-                        bbox: [l.bbox.0, l.bbox.1, l.bbox.2, l.bbox.3],
-                        problem: health.get(&l.id).and_then(|h| h.problem.clone()),
-                        source_url,
-                    }
-                }).collect(),
-            }
-        }).collect(),
+                    )),
+                    _ => None,
+                };
+                LayerInfo {
+                    id: l.id,
+                    name: l.name.clone(),
+                    kind: l.kind(),
+                    visible: l.visible,
+                    opacity: l.opacity,
+                    bbox: [l.bbox.0, l.bbox.1, l.bbox.2, l.bbox.3],
+                    problem: health.get(&l.id).and_then(|h| h.problem.clone()),
+                    source_url,
+                }
+            })
+            .collect(),
     }
 }
 
@@ -821,6 +919,7 @@ mod tests {
             .lock()
             .unpoison()
             .iter()
+            .filter(|g| g.waiting.is_none())
             .map(|g| (g.id, g.handle.port))
             .collect()
     }
@@ -831,6 +930,7 @@ mod tests {
             id,
             name: "New".into(),
             handle: tile_server::detached(port),
+            waiting: None,
             held_layers: Vec::new(),
         };
         state.groups.lock().unpoison().push(group);
@@ -944,12 +1044,26 @@ mod tests {
                 Ok(tile_server::detached(port))
             },
         );
+        let status = get_overlay_status(&state);
+        assert_eq!(
+            status.waiting[0].group.name, "Survey",
+            "busy sources stay editable"
+        );
         let dir = tempfile::tempdir().expect("temp dir");
         let db = turnout_settings::Store::open(dir.path().join("settings.json"));
         rename_group(&state, &db, 1, "Plans 2026".into());
         assert_eq!(db.snapshot()["overlay_groups"][0]["notes"], "keep");
         let restarted = restore_detached(load_saved(&turnout_settings::Store::open(db.path())));
         assert_eq!(group_ports(&restarted), [(0, 17853), (1, 18854)]);
+        rename_group(&state, &db, 0, "Oslo survey".into());
+        // Ask the OS for an ephemeral port instead of competing for a real group port.
+        state.groups.lock().unpoison()[0].handle = tile_server::detached(0);
+        block_on(async {
+            assert!(retry_group(&state, 0));
+            let status = get_overlay_status(&state);
+            assert!(status.waiting.is_empty());
+            assert_eq!(status.groups[0].name, "Oslo survey");
+        });
     }
 
     struct FailingStore<'a> {
@@ -1260,5 +1374,21 @@ mod tests {
             saved_store(&state, store.clone())["overlay_groups"],
             store["overlay_groups"]
         );
+    }
+
+    #[test]
+    fn damaged_overlay_files_explain_what_to_replace() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        for (name, contents, reason) in [
+            ("stations.geojson", r#"{"type":"Feature"#, "GeoJSON"),
+            ("plans.kmz", "incomplete download", "KMZ"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, contents).expect("write broken file");
+            let error = parse_overlay_file(path.to_str().expect("path"), kind_for_extension(name))
+                .expect_err("reject damaged file")
+                .to_string();
+            assert!(error.contains(reason) && error.contains("again"), "{error}");
+        }
     }
 }

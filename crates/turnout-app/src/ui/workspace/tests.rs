@@ -114,6 +114,7 @@ fn layer(id: u32, name: &str, problem: Option<LayerProblem>) -> LayerInfo {
         visible: true,
         opacity: 0.8,
         bbox: [10.6, 59.8, 10.9, 60.0],
+        city_view: None,
         problem,
     }
 }

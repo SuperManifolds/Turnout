@@ -11,6 +11,7 @@ use crate::server_core::FetchError;
 
 /// Sentry receives the initial warning. Follow-up info lines stay in the local log.
 pub const LAYER_HEALTH_TARGET: &str = module_path!();
+const RETRY_AFTER: Duration = Duration::from_secs(10);
 const SUMMARY_INTERVAL: Duration = Duration::from_mins(5);
 
 /// Longest server error message kept, in characters. Enough for a sentence,
@@ -104,6 +105,7 @@ pub struct LayerHealth {
     /// Cumulative for the current problem, including the initial warning.
     failures: u64,
     last_report: Option<Instant>,
+    retry_at: Option<Instant>,
 }
 
 impl LayerHealth {
@@ -116,12 +118,29 @@ impl LayerHealth {
         }
     }
 
+    /// A single probe per interval, even if many tiles arrive together. The
+    /// next deadline also releases the circuit if that probe is cancelled.
+    pub(super) fn allow_fetch(&mut self, now: Instant) -> Result<(), LayerProblem> {
+        if let Some(retry_at) = self.retry_at {
+            if now < retry_at {
+                return Err(self.problem.clone().unwrap_or(LayerProblem::Network));
+            }
+            self.retry_at = Some(now + RETRY_AFTER);
+        }
+        Ok(())
+    }
+
     /// Records one fetch: a success clears the problem, a failure sets it. A
     /// missing tile counts only while the layer has never served one.
     pub(super) fn record<'a>(
         &mut self,
         outcome: Result<(), &'a LayerProblem>,
     ) -> Option<LayerReport<'a>> {
+        self.retry_at = matches!(
+            outcome,
+            Err(LayerProblem::Network | LayerProblem::Throttled)
+        )
+        .then(|| Instant::now() + RETRY_AFTER);
         match outcome {
             Ok(()) => {
                 self.served = true;
@@ -328,5 +347,16 @@ mod tests {
             LayerProblem::for_file(present, "not a KMZ".into()),
             LayerProblem::FileUnreadable("not a KMZ".into())
         );
+    }
+
+    #[test]
+    fn one_probe_after_backoff_reopens_the_layer_on_success() {
+        let mut health = LayerHealth::default();
+        health.record(Err(&LayerProblem::Network));
+        let due = health.retry_at.expect("retry scheduled");
+        assert!(health.allow_fetch(due).is_ok());
+        assert_eq!(health.allow_fetch(due), Err(LayerProblem::Network));
+        health.record(Ok(()));
+        assert!(health.allow_fetch(due).is_ok());
     }
 }

@@ -10,10 +10,11 @@ use crate::apple_token::{AppleEvent, AppleRefresh, AppleRefresher};
 use crate::cartometro::{self, CartoMetroState};
 use crate::orm_tiles::{self, OrmAvailability, OrmHandle};
 use crate::overlay::{self, AppleCreds, OverlayState};
-use crate::server_core::BindError;
+use crate::server_core::{BindError, UnpoisonExt};
 use crate::store::SettingsStore;
 use crate::{crash_reporting, telemetry};
 
+const GROUP_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 /// Names the runtime's worker threads in crash reports and profilers.
 const RUNTIME_THREAD_NAME: &str = "turnout-backend";
 
@@ -37,7 +38,8 @@ impl Backend {
         let settings = turnout_settings::load(&store);
         let (events, receiver) = EventSender::channel();
 
-        let overlays = Arc::new(OverlayState::new());
+        let (ready, pending) = tokio::sync::watch::channel(false);
+        let overlays = Arc::new(OverlayState::with_apple_startup(pending));
         telemetry::app_start_span("overlay.restore", "restore saved overlays", || {
             runtime.block_on(overlay::restore_overlays(
                 &overlays,
@@ -64,9 +66,9 @@ impl Backend {
             events,
             problems: Mutex::new(Vec::new()),
         });
-        report_unserved_groups(&inner);
+        report_unserved_groups(&inner, &runtime);
         inner.report_orm_start(orm_problem);
-        runtime.spawn(apple_refresher(&inner).run());
+        runtime.spawn(apple_refresher(&inner).run(ready));
         if let Err(e) = runtime.block_on(cartometro::autostart(&inner.cartometro)) {
             inner.report(ServerProblem {
                 server: Server::CartoMetro,
@@ -110,12 +112,27 @@ impl Inner {
 }
 
 /// Reports every saved group the restore couldn't serve on its port.
-fn report_unserved_groups(inner: &Inner) {
+fn report_unserved_groups(inner: &Arc<Inner>, runtime: &tokio::runtime::Runtime) {
     for group in overlay::unserved_groups(&inner.overlays) {
         inner.report(ServerProblem {
             server: Server::Group(group.id),
             port: group.port,
-            reason: group.reason,
+            reason: format!("{}: {}. Retrying.", group.name, group.reason),
+        });
+        let inner = Arc::downgrade(inner);
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(GROUP_RETRY_INTERVAL).await;
+                let Some(inner) = inner.upgrade() else { break };
+                if overlay::retry_group(&inner.overlays, group.id) {
+                    inner
+                        .problems
+                        .lock()
+                        .unpoison()
+                        .retain(|p| p.server != Server::Group(group.id));
+                    break;
+                }
+            }
         });
     }
 }

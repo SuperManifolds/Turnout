@@ -183,7 +183,7 @@ async fn get_map(
     let bbox_str = format!("{minx},{miny},{maxx},{maxy}");
     let (width, height) = (width.to_string(), height.to_string());
 
-    let resp = server_core::send_with_retry(|| {
+    let resp = server_core::send_once(|| {
         client.get(base_url).query(&[
             ("service", "WMS"),
             ("version", "1.1.1"),
@@ -249,7 +249,7 @@ pub(super) async fn fetch_xyz_tile(
     client: &reqwest::Client,
     url_template: &str,
     z: u32, x: u32, y: u32,
-) -> Result<Vec<u8>, LayerProblem> {
+) -> Result<Option<Vec<u8>>, LayerProblem> {
     let url = url_template
         .replace("{z}", &z.to_string())
         .replace("{x}", &x.to_string())
@@ -257,16 +257,17 @@ pub(super) async fn fetch_xyz_tile(
         .replace("{q}", &xyz_to_quadkey(z, x, y));
 
     let request = || client.get(&url).header("User-Agent", "Mozilla/5.0");
-    let resp = server_core::send_with_retry(request)
-        .await
-        .inspect_err(|error| {
-            // A stale Apple key needs a refresh even when the warning is suppressed.
-            if *error == server_core::FetchError::Forbidden && url.contains("apple-mapkit") {
-                super::auth_rejected();
-            }
-        })?;
+    let resp = server_core::send_once(request).await.inspect_err(|error| {
+        // A stale Apple key needs a refresh even when the warning is suppressed.
+        if *error == server_core::FetchError::Forbidden && url.contains("apple-mapkit") {
+            super::auth_rejected();
+        }
+    })?;
 
-    read_body(resp).await
+    if resp.status() == reqwest::StatusCode::NO_CONTENT {
+        return Ok(None);
+    }
+    read_body(resp).await.map(Some)
 }
 
 pub(super) async fn fetch_arcgis_tile(
@@ -277,7 +278,7 @@ pub(super) async fn fetch_arcgis_tile(
 ) -> Result<Vec<u8>, LayerProblem> {
     let url = format!("{base_url}/{service_name}/MapServer/tile/{z}/{y}/{x}");
 
-    let resp = server_core::send_with_retry(|| client.get(&url)).await?;
+    let resp = server_core::send_once(|| client.get(&url)).await?;
 
     read_body(resp).await
 }

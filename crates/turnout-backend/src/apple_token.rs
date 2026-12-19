@@ -262,7 +262,7 @@ impl AppleRefresher {
     /// threshold. The loop honors the `apple_auto_refresh` setting and can be woken
     /// early (e.g. when the setting is toggled back on) instead of waiting out its
     /// sleep.
-    pub async fn run(self) {
+    pub async fn run(self, ready: tokio::sync::watch::Sender<bool>) {
         let mut consecutive_failures: u32 = 0;
         loop {
             let wait = if (self.auto_refresh_enabled)() {
@@ -284,6 +284,11 @@ impl AppleRefresher {
                 DISABLED_POLL_INTERVAL
             };
 
+            // Manual mode and a failed first refresh both release the waiters:
+            // the saved key is the only one available in those cases.
+            if !*ready.borrow() {
+                ready.send_replace(true);
+            }
             let _ = tokio::time::timeout(wait, self.refresh.wake.notified()).await;
         }
     }
