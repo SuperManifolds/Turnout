@@ -1,17 +1,18 @@
-//! Decoded tiles, bounded by bytes. The store holds the only long-lived
-//! `Arc<RenderImage>` of each tile, so dropping one here is the whole eviction:
-//! GPUI frees the atlas copy at the next effect flush once no frame paints it.
+//! Each tile owns a GPUI atlas identity and its encoded source for recovery.
+//! The LRU charges full BGRA size even after the CPU upload buffer is gone.
+//! Dropping a tile also cancels any recovery and lets GPUI reap the upload.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::RenderImage;
+use gpui::{RenderImage, Task, UploadedImage};
+use tokio::sync::OwnedSemaphorePermit;
 use turnout_core::tile_budget::ByteLru;
 use turnout_core::tile_cover::TileId;
 
 use super::layer::LayerKey;
-use super::source::{TileError, image_bytes};
+use super::source::{MIN_TILE_CHARGE, TileError, image_bytes};
 
 /// Wait before asking again for a tile the ORM queue dropped (204). It doubles
 /// with each drop in a row, up to [`EVICTED_RETRY_MAX`], so a busy server isn't
@@ -35,16 +36,25 @@ pub struct TileKey {
     pub id: TileId,
 }
 
+/// The permit follows the pixels from the worker through the last sprite of
+/// their first frame, including repeated draws of a shared ancestor.
+pub(super) type Upload = (Arc<RenderImage>, OwnedSemaphorePermit);
+
+pub(super) struct Tile {
+    pub image: Arc<UploadedImage>,
+    pub encoded: Arc<[u8]>,
+    pub upload: Option<Arc<Upload>>,
+    pub restoring: Option<Task<()>>,
+}
+
 /// How a fetch ended.
-#[derive(Debug, Clone)]
-pub enum Outcome {
-    Ready(Arc<RenderImage>),
+pub(super) enum Outcome {
+    Ready(Arc<[u8]>, Upload),
     Empty,
     Evicted,
     Failed(TileError),
 }
 
-#[derive(Debug, Clone)]
 enum Slot {
     /// A request is in flight, after `failures` failed ones and `evictions`
     /// dropped ones in a row.
@@ -52,7 +62,7 @@ enum Slot {
         failures: u8,
         evictions: u8,
     },
-    Ready(Arc<RenderImage>),
+    Ready(Tile),
     Empty,
     Retry {
         at: Instant,
@@ -76,11 +86,16 @@ impl TileStore {
         }
     }
 
-    /// The decoded image of `key`.
-    #[must_use]
-    pub fn image(&self, key: &TileKey) -> Option<&Arc<RenderImage>> {
+    pub(super) fn image(&self, key: &TileKey) -> Option<&Tile> {
         match self.slots.get(key) {
-            Some(Slot::Ready(image)) => Some(image),
+            Some(Slot::Ready(tile)) => Some(tile),
+            _ => None,
+        }
+    }
+
+    pub(super) fn image_mut(&mut self, key: &TileKey) -> Option<&mut Tile> {
+        match self.slots.get_mut(key) {
+            Some(Slot::Ready(tile)) => Some(tile),
             _ => None,
         }
     }
@@ -131,7 +146,7 @@ impl TileStore {
 
     /// Records how a fetch of `key` ended. Ignored if the key is no longer
     /// pending (it left the view and was cancelled).
-    pub fn finish(&mut self, key: TileKey, outcome: Outcome, now: Instant) {
+    pub(super) fn finish(&mut self, key: TileKey, outcome: Outcome, now: Instant) {
         let Some(&Slot::Pending {
             failures,
             evictions,
@@ -140,9 +155,16 @@ impl TileStore {
             return;
         };
         let slot = match outcome {
-            Outcome::Ready(image) => {
-                let bytes = image_bytes(&image);
-                self.slots.insert(key, Slot::Ready(image));
+            Outcome::Ready(encoded, upload) => {
+                let (pixels, _) = &upload;
+                let bytes = image_bytes(pixels).max(MIN_TILE_CHARGE);
+                let tile = Tile {
+                    image: Arc::new(UploadedImage::new(pixels.size(0))),
+                    encoded,
+                    upload: Some(Arc::new(upload)),
+                    restoring: None,
+                };
+                self.slots.insert(key, Slot::Ready(tile));
                 let evicted = self.lru.insert(key, bytes);
                 self.drop_keys(&evicted);
                 return;
@@ -187,7 +209,13 @@ impl TileStore {
     pub fn retain_wanted(&mut self, wanted: &HashSet<TileKey>) -> Vec<TileKey> {
         let mut cancelled = Vec::new();
         self.slots.retain(|key, slot| {
-            if matches!(slot, Slot::Ready(_)) || wanted.contains(key) {
+            if let Slot::Ready(tile) = slot {
+                // The frame plan has taken its references. Unpainted uploads
+                // must also release their permits when a pan hides them.
+                tile.upload = None;
+                return true;
+            }
+            if wanted.contains(key) {
                 return true;
             }
             if matches!(slot, Slot::Pending { .. }) {
@@ -211,18 +239,24 @@ impl TileStore {
         stale
     }
 
+    /// A corrupt recovery should neither spin nor displace a valid fallback.
+    pub(super) fn fail_restore(&mut self, key: TileKey) {
+        self.lru.remove(&key);
+        self.slots.insert(key, Slot::Failed);
+    }
+
     /// Drops one tile.
     pub fn remove(&mut self, key: &TileKey) {
         self.drop_keys(std::slice::from_ref(key));
     }
 
-    /// Decoded bytes held.
+    /// BGRA bytes charged to the atlas budget.
     #[must_use]
     pub fn used(&self) -> usize {
         self.lru.used()
     }
 
-    /// Number of decoded tiles held.
+    /// Number of resident tiles held.
     #[must_use]
     pub fn len(&self) -> usize {
         self.lru.len()
@@ -262,13 +296,18 @@ mod tests {
         }
     }
 
-    fn tile(size: u32) -> Arc<RenderImage> {
+    fn tile(size: u32) -> Outcome {
         let image = image::RgbaImage::from_pixel(size, size, image::Rgba([9, 9, 9, 255]));
         let mut png = std::io::Cursor::new(Vec::new());
         image
             .write_to(&mut png, image::ImageFormat::Png)
             .expect("encode png");
-        decode(&png.into_inner()).expect("decode")
+        let bytes = png.into_inner();
+        let pixels = decode(&bytes, size).expect("decode");
+        let permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("permit");
+        Outcome::Ready(bytes.into(), (pixels, permit))
     }
 
     #[test]
@@ -277,12 +316,32 @@ mod tests {
         let now = Instant::now();
         for x in 0..3 {
             store.mark_pending(key(x));
-            store.finish(key(x), Outcome::Ready(tile(16)), now);
+            store.finish(key(x), tile(16), now);
         }
         assert!(store.image(&key(0)).is_none(), "oldest tile evicted");
         assert!(store.image(&key(2)).is_some());
         assert!(store.used() <= 2 * 16 * 16 * 4);
         assert!(store.needs_fetch(&key(0), now));
+    }
+
+    #[test]
+    fn an_offscreen_arrival_releases_its_buffer_and_keeps_its_source() {
+        let mut store = TileStore::new(256 * 256 * 4);
+        let Outcome::Ready(encoded, upload) = tile(256) else {
+            panic!("decoded fixture");
+        };
+        let pixels = Arc::downgrade(&upload.0);
+        store.mark_pending(key(0));
+        store.finish(
+            key(0),
+            Outcome::Ready(encoded.clone(), upload),
+            Instant::now(),
+        );
+        store.retain_wanted(&HashSet::new());
+        assert_eq!(pixels.strong_count(), 0);
+        let entry = store.image(&key(0)).expect("still cached");
+        assert!(Arc::ptr_eq(&entry.encoded, &encoded));
+        assert_eq!(store.used(), 256 * 256 * 4);
     }
 
     #[test]
@@ -293,7 +352,7 @@ mod tests {
         let (exact, fallback, offscreen, arrival) = (key(0), key(1), key(2), key(3));
         for k in [exact, fallback, offscreen] {
             store.mark_pending(k);
-            store.finish(k, Outcome::Ready(tile(16)), now);
+            store.finish(k, tile(16), now);
         }
         store.pin_frame(
             &[exact, fallback],
@@ -303,7 +362,7 @@ mod tests {
         assert!(store.image(&offscreen).is_none());
         assert!(store.image(&fallback).is_some());
         store.mark_pending(arrival);
-        store.finish(arrival, Outcome::Ready(tile(16)), now);
+        store.finish(arrival, tile(16), now);
         assert!(store.image(&fallback).is_none());
         assert!(store.image(&arrival).is_some());
         assert!(store.image(&exact).is_some());
@@ -315,11 +374,11 @@ mod tests {
         let mut store = TileStore::new(16 * 16 * 4);
         let now = Instant::now();
         let first = tile(16);
-        let weak = Arc::downgrade(&first);
         store.mark_pending(key(0));
-        store.finish(key(0), Outcome::Ready(first), now);
+        store.finish(key(0), first, now);
+        let weak = Arc::downgrade(&store.image(&key(0)).expect("first tile").image);
         store.mark_pending(key(1));
-        store.finish(key(1), Outcome::Ready(tile(16)), now);
+        store.finish(key(1), tile(16), now);
         assert_eq!(weak.strong_count(), 0);
     }
 
@@ -349,7 +408,7 @@ mod tests {
         let ms: Vec<u128> = waits.iter().map(Duration::as_millis).collect();
         assert_eq!(ms, [250, 500, 1000, 2000, 4000, 4000, 4000]);
         store.mark_pending(key(0));
-        store.finish(key(0), Outcome::Ready(tile(4)), now);
+        store.finish(key(0), tile(4), now);
         store.remove(&key(0));
         store.mark_pending(key(0));
         store.finish(key(0), Outcome::Evicted, now);
@@ -400,7 +459,7 @@ mod tests {
         store.mark_pending(key(1));
         let cancelled = store.retain_wanted(&HashSet::from([key(1)]));
         assert_eq!(cancelled, vec![key(0)]);
-        store.finish(key(0), Outcome::Ready(tile(4)), now);
+        store.finish(key(0), tile(4), now);
         assert!(store.image(&key(0)).is_none());
         assert!(store.is_pending(&key(1)));
     }
@@ -413,7 +472,7 @@ mod tests {
         let new = TileKey { revision: 1, ..old };
         for k in [old, new] {
             store.mark_pending(k);
-            store.finish(k, Outcome::Ready(tile(4)), now);
+            store.finish(k, tile(4), now);
         }
         assert_eq!(store.drop_revisions(LayerKey::Orm, &[1]), vec![old]);
         assert!(store.image(&new).is_some());

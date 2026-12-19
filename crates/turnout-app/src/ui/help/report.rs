@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use crate::map::MapPicture;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{ActiveTheme, Disableable, IconName, h_flex, v_flex};
@@ -11,7 +12,6 @@ use gpui_kit::{
     IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Task,
     TestSupportExt, Window, div, px, size,
 };
-use image::RgbaImage;
 
 use super::feedback::{self, FeedbackError};
 use crate::theme;
@@ -49,8 +49,8 @@ pub trait ReportSources {
     /// Turnout's recent log lines, already scrubbed of map positions.
     fn log_tail(&self) -> String;
 
-    /// The map as the user sees it, or `None` when no map is open.
-    fn map_picture(&self, cx: &App) -> Option<RgbaImage>;
+    /// A snapshot to compose on the worker, or `None` when no map is open.
+    fn map_picture(&self, cx: &App) -> Option<MapPicture>;
 }
 
 /// Where the report stands.
@@ -128,7 +128,7 @@ impl ReportProblem {
         self.state = ReportState::Sending;
         let delivery = cx
             .background_executor()
-            .spawn(async move { outgoing.send(log_tail, map.as_ref()) });
+            .spawn(async move { outgoing.send(log_tail, map.map(|compose| compose()).as_ref()) });
         self.sending = Some(cx.spawn(async move |this, cx| {
             delivery.await;
             let _ = this.update(cx, |this, cx| {
@@ -299,7 +299,7 @@ pub mod fake {
     use gpui_kit::App;
     use image::{Rgba, RgbaImage};
 
-    use super::ReportSources;
+    use super::{MapPicture, ReportSources};
 
     pub const LOG_TAIL: &str = "[    3.512s  INFO turnout_backend::orm_tiles] ORM renderer ready\n[   41.208s  WARN turnout_backend::orm_net] slow fetch z=14 took 6.1s\n";
     const MAP_SIDE: u32 = 256;
@@ -314,13 +314,15 @@ pub mod fake {
             LOG_TAIL.to_owned()
         }
 
-        fn map_picture(&self, _: &App) -> Option<RgbaImage> {
-            Some(RgbaImage::from_fn(MAP_SIDE, MAP_SIDE, |x, y| {
-                if (x + y) % RAIL_EVERY == 0 {
-                    RAIL
-                } else {
-                    LAND
-                }
+        fn map_picture(&self, _: &App) -> Option<MapPicture> {
+            Some(Box::new(|| {
+                RgbaImage::from_fn(MAP_SIDE, MAP_SIDE, |x, y| {
+                    if (x + y) % RAIL_EVERY == 0 {
+                        RAIL
+                    } else {
+                        LAND
+                    }
+                })
             }))
         }
     }

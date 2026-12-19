@@ -357,7 +357,7 @@ fn source(id: u32) -> GroupTiles {
 }
 
 #[gpui::test]
-fn two_sources_and_rail_cover_both_reference_views(cx: &mut TestAppContext) {
+fn two_sources_and_rail_cover_reference_views(cx: &mut TestAppContext) {
     let mut h = open(cx, centre_view(12.0), keyed_base()).with_orm();
     h.map
         .update(h.cx, |map, cx| map.set_groups(&[source(1), source(2)], cx));
@@ -385,6 +385,19 @@ fn two_sources_and_rail_cover_both_reference_views(cx: &mut TestAppContext) {
             (13, 5, 3),
             (13, 5, 3),
         ),
+        (
+            3008.0,
+            1692.0,
+            2.0,
+            Rung::Floor {
+                rail: Density::Sharp,
+                sources: Density::Half,
+                base: Density::Half,
+            },
+            (13, 6, 4),
+            (12, 3, 2),
+            (12, 3, 2),
+        ),
     ] {
         h.cx.simulate_scale_factor_change(scale);
         h.cx.simulate_resize(size(px(width), px(height)));
@@ -394,7 +407,7 @@ fn two_sources_and_rail_cover_both_reference_views(cx: &mut TestAppContext) {
             assert!(map.decoded_bytes() <= DECODED_BUDGET);
             assert_eq!(map.backlog, Vec::<TileKey>::new());
         });
-        // Both covers straddle the world centre. The rail tiles draw at
+        // All covers straddle the world centre. The rail tiles draw at
         // 256 logical px on Retina, 512 logical px on a 1x display.
         let expected = |level: u8, cols, rows| {
             let mid = 1u32 << (level - 1);
@@ -410,6 +423,136 @@ fn two_sources_and_rail_cover_both_reference_views(cx: &mut TestAppContext) {
     }
 }
 
+/// Replace an uploaded identity with a cold one. The real headless atlas must
+/// miss even though the tile is still in the map's LRU.
+fn cold_tile(map: &mut TileMap, key: TileKey) -> gpui::ImageId {
+    let tile = map.store.image_mut(&key).expect("cached tile");
+    assert!(tile.upload.is_none(), "paint released the CPU pixels");
+    tile.image = Arc::new(gpui::UploadedImage::new(tile.image.size()));
+    tile.image.id()
+}
+
+#[gpui::test]
+fn repeated_atlas_misses_recover_once_without_fetching(cx: &mut TestAppContext) {
+    let h = open(cx, centre_view(3.0), keyed_base());
+    let requests = h.tiles.requests();
+    let (key, id, permit, charged) = h.map.update(h.cx, |map, cx| {
+        let key = map.painted()[0];
+        let id = cold_tile(map, key);
+        let permit = map
+            .upload_slots
+            .clone()
+            .try_acquire_many_owned(super::MAX_UPLOADS as u32)
+            .expect("all uploads complete");
+        cx.notify();
+        (key, id, permit, map.decoded_bytes())
+    });
+    for _ in 0..3 {
+        h.cx.run_until_parked();
+        h.map.update(h.cx, |map, cx| {
+            let tile = map.store.image(&key).expect("still resident");
+            assert!(tile.restoring.is_some());
+            assert_eq!(Arc::strong_count(&tile.encoded), 2, "one queued decode");
+            cx.notify();
+        });
+    }
+    drop(permit);
+    h.cx.run_until_parked();
+    h.cx.update(|window, _| assert!(window.has_image_frame_atlas_entry(id, 0)));
+    h.map.read_with(h.cx, |map, _| {
+        let tile = map.store.image(&key).expect("still resident");
+        assert!(tile.upload.is_none() && tile.restoring.is_none());
+        assert_eq!(map.upload_slots.available_permits(), super::MAX_UPLOADS);
+        assert_eq!(map.decoded_bytes(), charged);
+    });
+    assert_eq!(h.tiles.requests(), requests);
+}
+
+#[gpui::test]
+fn a_fallback_can_restore_until_its_revision_is_dropped(cx: &mut TestAppContext) {
+    let h = open(cx, centre_view(3.0), BaseMap::None).with_orm();
+    let (key, id) = h.map.update(h.cx, |map, cx| {
+        let key = map.painted()[0];
+        let id = cold_tile(map, key);
+        map.services.tiles = Arc::new(FixtureTiles::default());
+        let newer = OrmPreview {
+            query: "tracks=speed".into(),
+            ..orm()
+        };
+        map.set_orm(Some(newer), cx);
+        (key, id)
+    });
+    h.cx.run_until_parked();
+    h.cx.update(|window, _| assert!(window.has_image_frame_atlas_entry(id, 0)));
+    let (permit, encoded) = h.map.update(h.cx, |map, cx| {
+        assert!(map.painted().contains(&key));
+        let permit = map
+            .upload_slots
+            .clone()
+            .try_acquire_many_owned(super::MAX_UPLOADS as u32)
+            .expect("uploads idle");
+        cold_tile(map, key);
+        let encoded = Arc::downgrade(&map.store.image(&key).expect("fallback").encoded);
+        cx.notify();
+        (permit, encoded)
+    });
+    h.cx.run_until_parked();
+    assert_eq!(encoded.strong_count(), 2);
+    h.map.update(h.cx, |map, cx| {
+        let newest = OrmPreview {
+            query: "tracks=gauge".into(),
+            ..orm()
+        };
+        map.set_orm(Some(newest), cx);
+    });
+    h.cx.run_until_parked();
+    assert_eq!(encoded.strong_count(), 0, "cancels the waiting restore");
+    drop(permit);
+    h.cx.run_until_parked();
+    h.map
+        .read_with(h.cx, |map, _| assert!(map.store.image(&key).is_none()));
+}
+
+#[gpui::test]
+fn one_upload_slot_can_fill_multiple_layers_without_refetching(cx: &mut TestAppContext) {
+    let h = open(cx, centre_view(5.0), BaseMap::None);
+    h.map.update(h.cx, |map, cx| {
+        map.fetch_slots = Arc::new(tokio::sync::Semaphore::new(2));
+        map.upload_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        map.set_groups(&[source(1), source(2)], cx);
+        map.set_orm(Some(orm()), cx);
+    });
+    h.cx.run_until_parked();
+    h.map.read_with(h.cx, |map, _| {
+        assert!(map.backlog.is_empty() && map.requests.is_empty());
+        assert_eq!(map.fetch_slots.available_permits(), 2);
+        assert_eq!(map.upload_slots.available_permits(), 1);
+        assert_eq!(h.tiles.requests().len(), map.painted().len());
+        for key in map.painted() {
+            assert!(map.store.image(key).expect("painted").upload.is_none());
+        }
+    });
+}
+
+#[gpui::test]
+fn a_bad_recovery_does_not_refetch_or_spin(cx: &mut TestAppContext) {
+    let h = open(cx, centre_view(3.0), keyed_base());
+    let requests = h.tiles.requests();
+    let key = h.map.update(h.cx, |map, cx| {
+        let key = map.painted()[0];
+        cold_tile(map, key);
+        map.store.image_mut(&key).expect("tile").encoded = Arc::from([]);
+        cx.notify();
+        key
+    });
+    h.cx.run_until_parked();
+    h.map.read_with(h.cx, |map, _| {
+        assert!(!map.painted().contains(&key));
+        assert_eq!(map.upload_slots.available_permits(), super::MAX_UPLOADS);
+    });
+    assert_eq!(h.tiles.requests(), requests);
+}
+
 #[gpui::test]
 fn report_picture_composites_visible_tiles_without_fetching(cx: &mut TestAppContext) {
     let h = open(cx, centre_view(12.37), keyed_base()).with_orm();
@@ -419,12 +562,19 @@ fn report_picture_composites_visible_tiles_without_fetching(cx: &mut TestAppCont
         .update(h.cx, |map, cx| map.set_groups(&[source(1), hidden], cx));
     h.cx.run_until_parked();
     let requests = h.tiles.requests().len();
-    let picture = h.map.read_with(h.cx, |_, cx| {
+    let compose = h.map.read_with(h.cx, |_, cx| {
         TileMap::current(cx)
             .expect("open preview")
             .read(cx)
             .snapshot()
     });
+    h.map.update(h.cx, |map, cx| {
+        map.set_base(BaseMap::None, cx);
+        map.set_groups(&[], cx);
+        map.set_orm(None, cx);
+        assert!(map.store.is_empty());
+    });
+    let picture = compose();
     assert_eq!(picture.dimensions(), (512, 512));
     // Fixture blue at 96/255 over beige, then rail red at 128/255 * 0.85.
     for (x, y) in [(0, 0), (133, 331), (511, 511)] {

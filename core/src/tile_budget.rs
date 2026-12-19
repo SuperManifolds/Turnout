@@ -7,15 +7,21 @@ use std::hash::Hash;
 use crate::map_camera::{Camera, Viewport};
 use crate::tile_cover::{LevelPolicy, TileGrid, tile_level, worst_case_count};
 
-/// Each decoded tile also costs a GPU atlas copy.
-pub const DECODED_BUDGET: usize = 106 << 20;
+/// Limit on atlas residency, charged at the decoded size of each tile.
+pub const DECODED_BUDGET: usize = NATIVE_RAIL_BUDGET + PAN_RESERVE;
 /// Keep small views at 24 MiB, growing only to fit larger covers plus room
 /// for fallbacks and recently seen tiles when panning back.
 const MIN_DECODED_BUDGET: usize = 24 << 20;
 const PAN_RESERVE: usize = 6 << 20;
-/// A 5K view needs up to 77 MiB for sharp rail and 24 MiB for a rendered
-/// base and two sources at 4x stretch. Leave at least 5 MiB for panning.
-pub const VISIBLE_BUDGET: usize = DECODED_BUDGET - (5 << 20);
+/// Ordinary visible cover, including the centre-out fallback.
+pub const VISIBLE_BUDGET: usize = 101 << 20;
+/// At the top of the ordinary ladder, leave 5 MiB for panning.
+const STANDARD_BUDGET: usize = VISIBLE_BUDGET + (5 << 20);
+/// Spend extra only to avoid stretching rail. A 6K screen needs up to
+/// 104 MiB for rail, 12 MiB for a rendered base and 8.75 MiB per source.
+pub const NATIVE_RAIL_BUDGET: usize = 134 << 20;
+/// A large stack of sources alone must not trigger the extra allowance.
+const COARSE_LAYERS_BUDGET: usize = 30 << 20;
 /// How many levels up the planner looks for a fallback tile.
 pub const MAX_ANCESTOR_DEPTH: u8 = 4;
 /// Display scale from which a screen counts as high-DPI.
@@ -190,10 +196,30 @@ pub fn choose_rung(camera: &Camera, vp: Viewport, scale: f32, demands: &[LayerDe
             floor(Quarter, Quarter, Quarter),
         ]
     };
+    let last_native = if is_hidpi(scale) {
+        floor(Sharp, Half, Half)
+    } else {
+        floor(Standard, Quarter, Quarter)
+    };
     ladder
         .iter()
         .copied()
-        .find(|rung| rung.visible_bytes(camera, vp, demands) <= VISIBLE_BUDGET)
+        .find(|&rung| {
+            let bytes = rung.visible_bytes(camera, vp, demands);
+            if bytes <= VISIBLE_BUDGET {
+                return true;
+            }
+            if rung != last_native || bytes > NATIVE_RAIL_BUDGET {
+                return false;
+            }
+            demands
+                .iter()
+                .find(|layer| layer.priority == LayerPriority::Rail)
+                .is_some_and(|rail| {
+                    let rail_bytes = rung.visible_bytes(camera, vp, std::slice::from_ref(rail));
+                    bytes - rail_bytes <= COARSE_LAYERS_BUDGET
+                })
+        })
         .unwrap_or(Rung::L4)
 }
 
@@ -201,9 +227,14 @@ pub fn choose_rung(camera: &Camera, vp: Viewport, scale: f32, demands: &[LayerDe
 /// world copies count once and bounded sources only pay for tiles in view.
 #[must_use]
 pub fn decoded_budget(visible_bytes: usize) -> usize {
+    let cap = if visible_bytes <= VISIBLE_BUDGET {
+        STANDARD_BUDGET
+    } else {
+        DECODED_BUDGET
+    };
     visible_bytes
         .saturating_add(PAN_RESERVE)
-        .clamp(MIN_DECODED_BUDGET, DECODED_BUDGET)
+        .clamp(MIN_DECODED_BUDGET, cap)
 }
 
 fn is_hidpi(scale: f32) -> bool {
@@ -579,13 +610,34 @@ mod tests {
     }
 
     #[test]
+    fn reserve_extra_atlas_space_only_to_keep_rail_native() {
+        let camera = camera(14.0);
+        let demands = layers(2);
+        for (scale, width, height, expected) in [
+            (1.0, 6016.0, 3384.0, floor(Standard, Quarter, Quarter)),
+            (2.0, 3008.0, 1692.0, floor(Sharp, Half, Half)),
+        ] {
+            let vp = Viewport { width, height };
+            let rung = choose_rung(&camera, vp, scale, &demands);
+            assert_eq!(rung, expected);
+            let bytes = rung.visible_bytes(&camera, vp, &demands);
+            assert_eq!(mib(bytes), 130.25);
+            assert_eq!(mib(decoded_budget(bytes)), 136.25);
+            let more = layers(3);
+            let oversize = choose_rung(&camera, vp, scale, &more);
+            assert!(oversize.visible_bytes(&camera, vp, &more) <= VISIBLE_BUDGET);
+        }
+    }
+
+    #[test]
     fn decoded_budget_grows_only_with_the_cover_and_is_capped() {
         assert_eq!(decoded_budget(0), 24 * MIB);
         assert_eq!(decoded_budget(30 * MIB), 36 * MIB);
         assert_eq!(decoded_budget(42 * MIB), 48 * MIB);
         assert_eq!(decoded_budget(100 * MIB), 106 * MIB);
-        assert_eq!(decoded_budget(VISIBLE_BUDGET), DECODED_BUDGET);
-        assert_eq!(decoded_budget(120 * MIB), 106 * MIB);
+        assert_eq!(decoded_budget(VISIBLE_BUDGET), 106 * MIB);
+        assert_eq!(decoded_budget(NATIVE_RAIL_BUDGET), DECODED_BUDGET);
+        assert_eq!(decoded_budget(150 * MIB), 140 * MIB);
     }
 
     #[test]

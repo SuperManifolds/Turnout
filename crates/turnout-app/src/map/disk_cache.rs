@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::basemap::is_watermark;
+use super::source::MAX_TILE_BYTES;
 
 /// Bytes of tile bodies the cache keeps.
 pub const BASEMAP_CACHE_BYTES: u64 = 128 << 20;
@@ -90,8 +91,8 @@ impl DiskTileCache {
         let conn = self.lock();
         let row = conn
             .query_row(
-                "SELECT body, etag, expires FROM tiles WHERE url = ?1",
-                params![url],
+                "SELECT body, etag, expires FROM tiles WHERE url = ?1 AND LENGTH(body) <= ?2",
+                params![url, MAX_TILE_BYTES],
                 |r| {
                     Ok((
                         r.get::<_, Vec<u8>>(0)?,
@@ -115,7 +116,7 @@ impl DiskTileCache {
         }))
     }
 
-    /// Stores `response` for `url` unless it is a non-200 or a watermark.
+    /// Stores successful tiles within the size limit, excluding watermarks.
     /// Returns whether it was stored.
     pub fn put(
         &self,
@@ -123,7 +124,10 @@ impl DiskTileCache {
         response: Response<'_>,
         now: SystemTime,
     ) -> rusqlite::Result<bool> {
-        if response.status != HTTP_OK || is_watermark(response.body, response.etag) {
+        if response.status != HTTP_OK
+            || response.body.len() > MAX_TILE_BYTES
+            || is_watermark(response.body, response.etag)
+        {
             return Ok(false);
         }
         let expires = seconds(now) + expiry(response.max_age).as_secs() as i64;
@@ -273,6 +277,21 @@ mod tests {
         assert!(!cache.put(URL, tagged, now).expect("put"));
         assert_eq!(cache.get(URL, now).expect("get"), None);
         assert_eq!(cache.used_bytes(), 0);
+    }
+
+    #[test]
+    fn oversized_tiles_are_ignored_even_when_already_on_disk() {
+        let (_dir, cache) = cache(BASEMAP_CACHE_BYTES);
+        let body = vec![0; MAX_TILE_BYTES + 1];
+        assert!(!cache.put(URL, ok(&body), UNIX_EPOCH).expect("put"));
+        cache
+            .lock()
+            .execute(
+                "INSERT INTO tiles (url, body, expires, used) VALUES (?1, ?2, 1, 0)",
+                params![URL, body],
+            )
+            .expect("insert pre-existing body");
+        assert!(cache.get(URL, UNIX_EPOCH).expect("read").is_none());
     }
 
     #[test]

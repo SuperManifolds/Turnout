@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use super::basemap::is_watermark;
 use super::disk_cache::{DiskTileCache, Response, max_age};
 use super::layer::Origin;
-use super::source::{Fetched, TileError, TileRequest, TileSource};
+use super::source::{Fetched, MAX_TILE_BYTES, TileError, TileRequest, TileSource};
 
 /// Marks the map's requests so Turnout's servers can tell them from NIMBY's.
 pub const PREVIEW_HEADER: &str = "X-Turnout-Preview";
@@ -135,9 +135,10 @@ async fn fetch_base(
         }
         None => None,
     };
-    if let Some(hit) = cached.as_ref().filter(|c| c.fresh) {
-        return Ok(Fetched::Bytes(hit.body.clone()));
-    }
+    let cached = match cached {
+        Some(hit) if hit.fresh => return Ok(Fetched::Bytes(hit.body)),
+        stale => stale,
+    };
     let mut request = client.get(&url);
     if let Some(etag) = cached.as_ref().and_then(|c| c.etag.as_deref()) {
         request = request.header(IF_NONE_MATCH, etag);
@@ -202,12 +203,20 @@ fn header(response: &reqwest::Response, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-async fn body(response: reqwest::Response) -> Result<Vec<u8>, TileError> {
-    response
-        .bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| network(&e))
+async fn body(mut response: reqwest::Response) -> Result<Vec<u8>, TileError> {
+    let too_large = || TileError::Decode("tile body exceeds size limit".into());
+    let length = response.content_length().unwrap_or_default();
+    if length > MAX_TILE_BYTES as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    while let Some(chunk) = response.chunk().await.map_err(|e| network(&e))? {
+        if chunk.len() > MAX_TILE_BYTES - bytes.len() {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn network(e: &reqwest::Error) -> TileError {
@@ -349,6 +358,19 @@ mod tests {
             seen.iter().all(|s| s.header(PREVIEW_HEADER) == Some("1")),
             "{seen:?}"
         );
+    }
+
+    #[test]
+    fn an_oversized_response_is_a_permanent_decode_error() {
+        let rt = runtime();
+        let (port, _) = serve(Box::new(|_| Reply {
+            status: 200,
+            headers: Vec::new(),
+            body: vec![0; MAX_TILE_BYTES + 1],
+        }));
+        let source = HttpTileSource::new(rt.handle().clone(), None).expect("client");
+        let answer = rt.block_on(source.fetch(request(port, "/5/16/10.png", Origin::Loopback)));
+        assert!(matches!(answer, Err(TileError::Decode(_))));
     }
 
     #[test]

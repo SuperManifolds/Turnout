@@ -6,10 +6,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, BorderStyle, Bounds, ContentMask, Context, Corners, DispatchPhase, Hsla,
+    App, BorderStyle, Bounds, ContentMask, Context, Corners, DispatchPhase, Entity, Hsla,
     InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Pixels, Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
-    div, outline, px, rgba,
+    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, UploadedImage, Window,
+    canvas, div, outline, px, rgba,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _};
@@ -20,6 +20,7 @@ use turnout_core::web_mercator::Rect;
 use super::basemap::UNAVAILABLE_TEXT;
 use super::input::BUTTON_ZOOM;
 use super::layer::{RASTER_TILE_SIZE, attribution_line, grid};
+use super::store::{TileKey, Upload};
 use super::{LayerPaint, TileMap, to_bounds, viewport_of};
 use crate::ui::style;
 
@@ -40,11 +41,12 @@ const BASE_FAILED_TEXT: &str =
 const L4_HINT: &str = "Hide a layer or zoom in to see the whole map.";
 
 /// One tile image drawn into a clip rectangle, in map-local logical pixels.
-#[derive(Clone)]
-pub(crate) struct Sprite {
+pub(super) struct Sprite {
     pub clip: Rect,
     pub image: Rect,
-    pub tile: Arc<RenderImage>,
+    pub key: TileKey,
+    pub tile: Arc<UploadedImage>,
+    pub upload: Option<Arc<Upload>>,
 }
 
 pub(super) fn background(dark: bool) -> u32 {
@@ -86,12 +88,10 @@ impl Render for TileMap {
         if placeholder {
             root = root.child(placeholder_grid(self, dark));
         }
-        root = root.children(
-            layers
-                .iter()
-                .enumerate()
-                .map(|(index, layer)| layer_canvas(frame.clone(), index, layer.opacity)),
-        );
+        root =
+            root.children(layers.iter().enumerate().map(|(index, layer)| {
+                layer_canvas(frame.clone(), index, layer.opacity, cx.entity())
+            }));
         if placeholder {
             root = root.child(centered_text(UNAVAILABLE_TEXT, cx));
         }
@@ -156,11 +156,16 @@ impl TileMap {
 
 /// Draws layer `index` of the frame's plan, inside a div that carries the
 /// layer's opacity.
-fn layer_canvas(frame: Frame, index: usize, opacity: f32) -> impl IntoElement {
+fn layer_canvas(
+    frame: Frame,
+    index: usize,
+    opacity: f32,
+    map: Entity<TileMap>,
+) -> impl IntoElement {
     div().absolute().size_full().opacity(opacity).child(
         canvas(
             |_, _, _| (),
-            move |bounds: Bounds<Pixels>, (), window, _| {
+            move |bounds: Bounds<Pixels>, (), window, cx| {
                 let ops = frame
                     .borrow_mut()
                     .get_mut(index)
@@ -171,8 +176,9 @@ fn layer_canvas(frame: Frame, index: usize, opacity: f32) -> impl IntoElement {
                     let b = to_bounds(rect, bounds.origin);
                     Bounds::from_corners(b.origin.map(snap), b.bottom_right().map(snap))
                 };
+                let mut missing = Vec::new();
                 for sprite in ops {
-                    // paint_image rounds a source crop to whole atlas texels.
+                    // GPUI rounds a source crop to whole atlas texels.
                     // Clip the full image with a device-aligned mask instead.
                     let image = snapped(sprite.image);
                     let mask = (sprite.clip != sprite.image).then(|| ContentMask {
@@ -180,16 +186,30 @@ fn layer_canvas(frame: Frame, index: usize, opacity: f32) -> impl IntoElement {
                         // the first and last pixels, even at fractional scales.
                         bounds: snapped(sprite.clip).inset(px(0.5 / scale)),
                     });
-                    window.with_content_mask(mask, |window| {
-                        // A failed paint leaves the cell empty for this frame only.
-                        let _ = window.paint_image(
+                    let painted = window.with_content_mask(mask, |window| {
+                        window.paint_uploaded_image(
                             image,
                             image,
                             Corners::default(),
                             sprite.tile,
-                            0,
+                            sprite
+                                .upload
+                                .as_ref()
+                                .and_then(|upload| upload.0.as_bytes(0)),
                             false,
-                        );
+                        )
+                    });
+                    match painted {
+                        Ok(false) => missing.push(sprite.key),
+                        Ok(true) => {}
+                        Err(error) => tracing::warn!(%error, "map tile upload failed"),
+                    }
+                }
+                if !missing.is_empty() {
+                    map.update(cx, |map, cx| {
+                        for key in missing {
+                            map.restore_tile(key, cx);
+                        }
                     });
                 }
             },

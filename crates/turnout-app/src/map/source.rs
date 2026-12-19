@@ -12,6 +12,16 @@ use turnout_core::tile_cover::TileId;
 
 use super::layer::{LayerKey, Origin};
 
+/// Same encoded ceiling as the backend's remote raster fetcher. The map gets
+/// already rendered tiles (512 px at most), not arbitrary upstream images.
+pub(super) const MAX_TILE_BYTES: usize = 2 << 20;
+const MAX_DECODE_ALLOC: u64 = 8 << 20;
+/// Even incompressible tiles get 10% PNG or JPEG container overhead. Bound
+/// retained source bytes to 1.1 times the atlas charge without a second LRU
+/// evicting visible tiles. Tiny images need a minimum charge for their headers.
+const ENCODED_OVERHEAD_DIVISOR: usize = 10;
+pub(super) const MIN_TILE_CHARGE: usize = 1024;
+
 /// One tile to fetch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TileRequest {
@@ -76,10 +86,26 @@ pub trait TileSource: Send + Sync + 'static {
 }
 
 /// Decodes PNG or JPEG bytes into a BGRA image, as GPUI's own decoder does.
-pub fn decode(bytes: &[u8]) -> Result<Arc<RenderImage>, TileError> {
-    let mut pixels = image::load_from_memory(bytes)
+pub(super) fn decode(bytes: &[u8], edge: u32) -> Result<Arc<RenderImage>, TileError> {
+    if bytes.len() > MAX_TILE_BYTES {
+        return Err(TileError::Decode("tile body exceeds size limit".into()));
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| TileError::Decode(e.to_string()))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(edge);
+    limits.max_image_height = Some(edge);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    reader.limits(limits);
+    let mut pixels = reader
+        .decode()
         .map_err(|e| TileError::Decode(e.to_string()))?
         .into_rgba8();
+    let charge = pixels.as_raw().len().max(MIN_TILE_CHARGE);
+    if bytes.len() > charge + charge / ENCODED_OVERHEAD_DIVISOR {
+        return Err(TileError::Decode("tile exceeds encoded budget".into()));
+    }
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
@@ -110,7 +136,7 @@ mod tests {
 
     #[test]
     fn decode_swaps_to_bgra_and_keeps_alpha() {
-        let image = decode(&png([255, 0, 0, 128], 2)).expect("decodes");
+        let image = decode(&png([255, 0, 0, 128], 2), 2).expect("decodes");
         assert_eq!(
             image.as_bytes(0).map(|b| b[..4].to_vec()),
             Some(vec![0, 0, 255, 128])
@@ -122,7 +148,34 @@ mod tests {
     fn a_corrupt_png_is_a_decode_error() {
         let mut bytes = png([1, 2, 3, 255], 4);
         bytes.truncate(20);
-        assert!(matches!(decode(&bytes), Err(TileError::Decode(_))));
+        assert!(matches!(decode(&bytes, 4), Err(TileError::Decode(_))));
+    }
+
+    #[test]
+    fn a_tile_cannot_outgrow_its_priced_dimensions() {
+        let bytes = png([14, 21, 80, 255], 512);
+        assert!(matches!(decode(&bytes, 256), Err(TileError::Decode(_))));
+        let oversized = vec![0; MAX_TILE_BYTES + 1];
+        assert!(matches!(decode(&oversized, 512), Err(TileError::Decode(_))));
+    }
+
+    #[test]
+    fn an_inflated_tile_body_cannot_pin_excess_encoded_bytes() {
+        let mut bytes = png([50, 100, 160, 175], 256);
+        bytes.resize(2 * 256 * 256 * 4, 0);
+        assert!(matches!(decode(&bytes, 256), Err(TileError::Decode(_))));
+    }
+
+    #[test]
+    fn jpeg_tiles_decode_to_opaque_bgra() {
+        let rgb = image::RgbImage::from_pixel(256, 256, image::Rgb([213, 166, 79]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        rgb.write_to(&mut out, image::ImageFormat::Jpeg)
+            .expect("encode");
+        let image = decode(&out.into_inner(), 256).expect("decode");
+        let pixel = &image.as_bytes(0).expect("bgra")[..4];
+        assert!(pixel[0] < pixel[1] && pixel[1] < pixel[2]);
+        assert_eq!(pixel[3], 255);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! The map: raster tiles from Turnout's own servers (the rail overlay and the
-//! map sources) over a CARTO base map, painted with `Window::paint_image` from
+//! map sources) over a CARTO base map, painted with `Window::paint_uploaded_image` from
 //! one canvas per layer. Camera, tile cover, fallback planning and the decoded
 //! byte budget live in `turnout_core`; this module fetches, decodes, paints and
 //! handles input.
@@ -22,6 +22,8 @@ pub mod view;
 mod paint;
 mod snapshot;
 
+pub use snapshot::MapPicture;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,6 +33,7 @@ use gpui::{
     KeyDownEvent, MouseDownEvent, PinchEvent, Pixels, Point, ScrollEvent, Subscription, Task,
     Window,
 };
+use tokio::sync::Semaphore;
 use turnout_core::map_camera::{Camera, CameraAnimation, Viewport};
 use turnout_core::tile_budget::{
     MAX_ANCESTOR_DEPTH, Rung, Sampling, VISIBLE_BUDGET, choose_rung, decoded_budget,
@@ -45,7 +48,7 @@ use self::layer::{GroupTiles, Layer, LayerKey, ORM_OPACITY, OrmPreview};
 use self::search::Geocoder;
 use self::search_box::{Destination, SearchBox, SearchBoxEvent};
 use self::source::{Fetched, TileError, TileRequest, TileSource, decode};
-use self::store::{Outcome, TileKey, TileStore};
+use self::store::{Outcome, TileKey, TileStore, Upload};
 use self::view::{DEFAULT_VIEW, MapView, ViewStore};
 
 /// The camera counts as idle, and is saved, this long after it last moved.
@@ -56,6 +59,11 @@ const FLY_DURATION: Duration = Duration::from_millis(400);
 const FIT_PADDING: f64 = 40.0;
 /// Images up to this width share atlas pages and need a sampling margin.
 const PACKED_MAX_PX: u32 = 512;
+/// A base, two sources and rail can all fill their normal request limits.
+/// Further layers share this FIFO instead of each buffering six more bodies.
+const MAX_FETCHES: usize = 26;
+/// At most eight 512 px BGRA tiles (8 MiB) decoding or awaiting paint.
+const MAX_UPLOADS: usize = 8;
 /// Zoom used for a search result without bounds.
 const PLACE_ZOOM: f64 = 14.0;
 /// Viewport assumed for fitting before the first layout.
@@ -80,7 +88,7 @@ pub enum TileMapEvent {
 }
 
 /// One layer's draw list for a frame.
-pub(crate) type LayerPaint = Vec<paint::Sprite>;
+type LayerPaint = Vec<paint::Sprite>;
 
 struct FramePlan {
     rung: Rung,
@@ -110,6 +118,8 @@ pub struct TileMap {
     groups: Vec<Layer>,
     store: TileStore,
     requests: HashMap<TileKey, Task<()>>,
+    fetch_slots: Arc<Semaphore>,
+    upload_slots: Arc<Semaphore>,
     drag: Option<Point<Pixels>>,
     pinch: Pinch,
     animation: Option<CameraAnimation>,
@@ -159,6 +169,8 @@ impl TileMap {
             groups: Vec::new(),
             store: TileStore::new(decoded_budget(0)),
             requests: HashMap::new(),
+            fetch_slots: Arc::new(Semaphore::new(MAX_FETCHES)),
+            upload_slots: Arc::new(Semaphore::new(MAX_UPLOADS)),
             drag: None,
             pinch: Pinch::native(),
             animation: None,
@@ -289,7 +301,7 @@ impl TileMap {
         self.rung
     }
 
-    /// Decoded tile bytes held.
+    /// Full BGRA cost of resident tiles, including those only on the GPU.
     #[must_use]
     pub fn decoded_bytes(&self) -> usize {
         self.store.used()
@@ -437,16 +449,16 @@ impl TileMap {
                         ratio,
                         id,
                     };
-                    self.store.image(&key).map(|image| (key, Arc::clone(image)))
+                    self.store.image(&key).map(|tile| (key, tile))
                 })
             };
             let ops = plan(&cells, |id| lookup(id).is_some(), MAX_ANCESTOR_DEPTH);
             let sprites = ops
                 .iter()
                 .filter_map(|op| {
-                    let (key, image) = lookup(op.tile)?;
+                    let (key, tile) = lookup(op.tile)?;
                     painted.push(key);
-                    let width = u32::try_from(image.size(0).width.0).unwrap_or(0);
+                    let width = u32::try_from(tile.image.size().width.0).unwrap_or(0);
                     let image_rect = if width <= PACKED_MAX_PX {
                         bleed(op, width, self.scale)
                     } else {
@@ -455,7 +467,9 @@ impl TileMap {
                     Some(paint::Sprite {
                         clip: op.clip,
                         image: image_rect,
-                        tile: image,
+                        key,
+                        tile: tile.image.clone(),
+                        upload: tile.upload.clone(),
                     })
                 })
                 .collect();
@@ -538,21 +552,33 @@ impl TileMap {
             url: layer.url.url(key.id, key.ratio),
             origin: layer.origin,
         };
-        let fetch = self.services.tiles.fetch(request);
+        let edge = if key.ratio == 2 {
+            layer.sharp_px.unwrap_or(layer.standard_px)
+        } else {
+            layer.standard_px
+        };
+        let source = self.services.tiles.clone();
+        let fetch_slots = self.fetch_slots.clone();
+        let upload_slots = self.upload_slots.clone();
         self.store.mark_pending(key);
         let task = cx.spawn(async move |this, cx| {
-            let outcome = match fetch.await {
+            let permit = fetch_slots
+                .acquire_owned()
+                .await
+                .expect("fetch queue stays open");
+            let outcome = match source.fetch(request).await {
                 Ok(Fetched::Bytes(bytes)) => {
-                    let decoded = cx
-                        .background_executor()
-                        .spawn(async move { decode(&bytes) })
-                        .await;
-                    decoded.map_or_else(Outcome::Failed, Outcome::Ready)
+                    stage(bytes, edge, upload_slots, cx.background_executor())
+                        .await
+                        .map_or_else(Outcome::Failed, |(bytes, upload)| {
+                            Outcome::Ready(bytes, upload)
+                        })
                 }
                 Ok(Fetched::Empty) => Outcome::Empty,
                 Ok(Fetched::Evicted) => Outcome::Evicted,
                 Err(error) => Outcome::Failed(error),
             };
+            drop(permit);
             this.update(cx, |map, cx| map.tile_finished(key, outcome, cx))
                 .ok();
         });
@@ -570,7 +596,7 @@ impl TileMap {
             }
             cx.emit(TileMapEvent::LayerError(key.layer, error.clone()));
         }
-        let ready = matches!(outcome, Outcome::Ready(_));
+        let ready = matches!(outcome, Outcome::Ready(..));
         self.store
             .finish(key, outcome, cx.background_executor().now());
         if ready {
@@ -579,6 +605,45 @@ impl TileMap {
         } else {
             self.fetch_backlog(cx);
         }
+    }
+
+    /// A miss can be shared by several clips of one fallback or repeated
+    /// across frames. The slot owns one recovery until eviction or completion.
+    fn restore_tile(&mut self, key: TileKey, cx: &mut Context<Self>) {
+        let Some(tile) = self.store.image_mut(&key) else {
+            return;
+        };
+        if tile.restoring.is_some() || tile.upload.is_some() {
+            return;
+        }
+        let encoded = tile.encoded.clone();
+        let upload_slots = self.upload_slots.clone();
+        tile.restoring = Some(cx.spawn(async move |this, cx| {
+            let result = stage(
+                encoded,
+                PACKED_MAX_PX,
+                upload_slots,
+                cx.background_executor(),
+            )
+            .await;
+            this.update(cx, |map, cx| {
+                let Some(tile) = map.store.image_mut(&key) else {
+                    return;
+                };
+                match result {
+                    Ok((_, upload)) => {
+                        tile.restoring = None;
+                        tile.upload = Some(Arc::new(upload));
+                    }
+                    Err(error) => {
+                        map.store.fail_restore(key);
+                        cx.emit(TileMapEvent::LayerError(key.layer, error));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Frees the previous revision's copies of a tile that just arrived.
@@ -736,6 +801,27 @@ impl TileMap {
         }
         cx.stop_propagation();
     }
+}
+
+/// Initial downloads and atlas misses share a FIFO. Keep the permit inside the
+/// worker so even a cancelled decode counts until its allocations are gone.
+async fn stage(
+    bytes: impl Into<Arc<[u8]>> + Send + 'static,
+    edge: u32,
+    slots: Arc<Semaphore>,
+    executor: &gpui::BackgroundExecutor,
+) -> Result<(Arc<[u8]>, Upload), TileError> {
+    let permit = slots
+        .acquire_owned()
+        .await
+        .expect("upload queue stays open");
+    executor
+        .spawn(async move {
+            let bytes = bytes.into();
+            let pixels = decode(&bytes, edge)?;
+            Ok((bytes, (pixels, permit)))
+        })
+        .await
 }
 
 /// The viewport of map bounds, `None` before the first layout.

@@ -366,7 +366,7 @@ mod tests {
         use crate::map::basemap::BaseMap;
         use crate::map::view::DEFAULT_VIEW;
         use turnout_core::map_camera::Viewport;
-        use turnout_core::tile_budget::{Rung, VISIBLE_BUDGET, choose_rung};
+        use turnout_core::tile_budget::{Density, NATIVE_RAIL_BUDGET, Rung, choose_rung};
 
         let bases = [
             BaseMap::Carto {
@@ -395,7 +395,16 @@ mod tests {
                 (1512.0, 982.0, 2.0, Rung::L0),
                 (1920.0, 1080.0, 1.0, Rung::L2),
                 (2560.0, 1440.0, 1.0, Rung::L2),
-                (3008.0, 1692.0, 2.0, Rung::L2),
+                (
+                    3008.0,
+                    1692.0,
+                    2.0,
+                    Rung::Floor {
+                        rail: Density::Sharp,
+                        sources: Density::Half,
+                        base: Density::Half,
+                    },
+                ),
             ] {
                 let vp = Viewport { width, height };
                 assert_eq!(choose_rung(&camera, vp, scale, &single), one);
@@ -410,14 +419,15 @@ mod tests {
                 (1920.0, 1080.0, 2.0, [2.0, 1.0, 1.0]),
                 (2560.0, 1440.0, 1.5, [2.0, 0.5, 0.5]),
                 (2560.0, 1440.0, 2.0, [2.0, 0.5, 0.5]),
-                (3008.0, 1692.0, 2.0, [1.0, 1.0, 0.5]),
+                (3008.0, 1692.0, 2.0, [2.0, 0.5, 0.5]),
+                (6016.0, 3384.0, 1.0, [1.0, 0.25, 0.25]),
                 (3840.0, 2160.0, 1.5, [1.0, 0.5, 0.5]),
                 (3840.0, 2160.0, 2.0, [1.0, 0.5, 0.5]),
             ] {
                 let vp = Viewport { width, height };
                 let rung = choose_rung(&camera, vp, scale, &double);
                 assert_ne!(rung, Rung::L4);
-                assert!(rung.visible_bytes(&camera, vp, &double) <= VISIBLE_BUDGET);
+                assert!(rung.visible_bytes(&camera, vp, &double) <= NATIVE_RAIL_BUDGET);
                 let densities = [&orm, &group, &base].map(|layer| {
                     let sample = rung.sampling(layer.demand());
                     f64::from(sample.ratio) * f64::from(layer.standard_px)
