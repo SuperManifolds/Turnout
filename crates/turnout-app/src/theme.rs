@@ -11,8 +11,14 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use gpui_kit::base::input::CursorBlink;
-use gpui_kit::component::{Theme, ThemeRegistry};
-use gpui_kit::{App, Window};
+use gpui_kit::component::{Theme, ThemeRegistry, TitleBar};
+use gpui_kit::{
+    AnyWindowHandle, App, Bounds, Entity, Pixels, Render, Size, Task, Window, WindowBounds,
+    WindowOptions,
+};
+
+/// The Wayland app id matches the installed desktop file.
+const APP_ID: &str = "Turnout";
 
 const THEME_SET: &str = include_str!("../assets/themes/turnout.json");
 const LIGHT_THEME: &str = "Turnout Light";
@@ -26,6 +32,40 @@ const FONTS: [&[u8]; 2] = [
     include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf"),
     include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf"),
 ];
+
+/// The kit root owns the Linux border and resize handles. Its shadow needs
+/// a transparent surface outside the frame when the compositor grants CSD.
+pub fn open_window<V: Render>(
+    title: &'static str,
+    size: Size<Pixels>,
+    min_size: Size<Pixels>,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<V>)>> {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size, cx))),
+        window_min_size: Some(min_size),
+        app_id: Some(APP_ID.to_owned()),
+        #[cfg(target_os = "linux")]
+        window_decorations: Some(gpui_kit::WindowDecorations::Client),
+        #[cfg(target_os = "linux")]
+        window_background: gpui_kit::WindowBackgroundAppearance::Transparent,
+        ..TitleBar::window_options()
+    };
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        window.set_window_title(title);
+        build(window, cx)
+    })
+}
+
+/// Wayland can grant server decorations and X11 can fall back to them
+/// without a compositor. Consult the actual mode on every render.
+#[must_use]
+pub fn title_bar(window: &Window) -> Option<TitleBar> {
+    let server_frame = cfg!(target_os = "linux")
+        && matches!(window.window_decorations(), gpui::Decorations::Server);
+    (!server_frame).then(TitleBar::new)
+}
 
 /// Registers the fonts and the theme set and follows the system appearance.
 /// Call after `gpui_kit::init`.

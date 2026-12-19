@@ -437,12 +437,13 @@ pub fn page_controls(leading: impl IntoElement, actions: impl IntoElement) -> im
 /// hideable, beside `map`.
 #[must_use]
 pub fn body<M: IntoElement>(map: M, window: &Window, cx: &App) -> impl IntoElement + use<M> {
-    let max = px(PANEL_MAX_WIDTH).min(window.viewport_size().width * MAX_PANEL_SHARE);
+    let max = (window.viewport_size().width * MAX_PANEL_SHARE)
+        .clamp(px(PANEL_MIN_WIDTH), px(PANEL_MAX_WIDTH));
     h_resizable(BODY_ID)
         .child(
             resizable_panel()
                 .size(px(PANEL_WIDTH).min(max))
-                .size_range(px(PANEL_MIN_WIDTH).min(max)..max)
+                .size_range(px(PANEL_MIN_WIDTH)..max)
                 .visible(panel_open(cx))
                 .child(PagePanel),
         )

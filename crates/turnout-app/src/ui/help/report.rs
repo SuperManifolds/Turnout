@@ -7,18 +7,20 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{ActiveTheme, Disableable, IconName, h_flex, v_flex};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FontWeight, Global,
-    InteractiveElement, IntoElement, ParentElement, Render, Styled, Subscription, Task,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, size,
+    AnyWindowHandle, App, AppContext, Context, Entity, FontWeight, Global, InteractiveElement,
+    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Task,
+    TestSupportExt, Window, div, px, size,
 };
 use image::RgbaImage;
 
 use super::feedback::{self, FeedbackError};
+use crate::theme;
 use crate::ui::settings::layout;
 
-const WINDOW_TITLE: &str = "Report a problem";
 const WIDTH: f32 = 520.0;
-const HEIGHT: f32 = 520.0;
+const HEIGHT: f32 = 560.0;
+const MIN_WIDTH: f32 = 400.0;
+const MIN_HEIGHT: f32 = 360.0;
 const PADDING: f32 = 20.0;
 const GAP: f32 = 12.0;
 const MESSAGE_HEIGHT: f32 = 160.0;
@@ -34,6 +36,8 @@ const SENDING: &str = "Sending your report…";
 const SENT: &str = "Thanks, your report was sent.";
 const CLOSE: &str = "Close";
 const REPORTING_OFF: &str = "Crash reports are off, so Turnout can't send reports itself. Report the problem on GitHub instead, or turn on crash reports in Settings > Privacy and open this form again.";
+const REPORTING_UNAVAILABLE: &str =
+    "This build of Turnout can't send reports directly. Report the problem on GitHub instead.";
 const OPEN_GITHUB: &str = "Report on GitHub";
 /// Where a problem goes when crash reporting is off.
 pub const NEW_ISSUE_URL: &str = "https://github.com/SuperManifolds/Turnout/issues/new";
@@ -152,7 +156,11 @@ impl ReportProblem {
                     .id("report-email")
                     .disabled(!writing),
             )
-            .child(layout::muted(ATTACHED, cx))
+            .child(
+                layout::muted(ATTACHED, cx)
+                    .id("report-attachments")
+                    .test_support(),
+            )
             .child(
                 h_flex()
                     .justify_end()
@@ -187,9 +195,19 @@ impl ReportProblem {
     }
 
     fn render_reporting_off(cx: &App) -> impl IntoElement {
+        let reason = if option_env!("TURNOUT_SENTRY_DSN").is_none_or(|dsn| dsn.trim().is_empty()) {
+            REPORTING_UNAVAILABLE
+        } else {
+            REPORTING_OFF
+        };
         v_flex()
             .gap(px(GAP))
-            .child(layout::status("report-reporting-off", REPORTING_OFF, cx))
+            .child(
+                layout::muted(reason, cx)
+                    .id("report-reporting-off")
+                    .test_support()
+                    .aria_label(reason),
+            )
             .child(
                 h_flex().justify_end().child(
                     Button::new("report-open-github")
@@ -203,7 +221,7 @@ impl ReportProblem {
 }
 
 impl Render for ReportProblem {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (background, foreground) = (cx.theme().background, cx.theme().foreground);
         let body = if !self.can_send {
             Self::render_reporting_off(cx).into_any_element()
@@ -215,18 +233,27 @@ impl Render for ReportProblem {
         v_flex()
             .id("report-problem")
             .size_full()
-            .p(px(PADDING))
-            .gap(px(GAP))
             .bg(background)
             .text_color(foreground)
+            .children(
+                theme::title_bar(window)
+                    .map(|bar| bar.child(div().font_weight(FontWeight::SEMIBOLD).child(TITLE))),
+            )
             .child(
                 div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(TITLE),
+                    .id("report-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .test_support()
+                    .child(
+                        v_flex()
+                            .p(px(PADDING))
+                            .gap(px(GAP))
+                            .child(layout::muted(INTRO, cx))
+                            .child(body),
+                    ),
             )
-            .child(layout::muted(INTRO, cx))
-            .child(body)
     }
 }
 
@@ -249,21 +276,13 @@ pub fn open_window(sources: Rc<dyn ReportSources>, cx: &mut App) {
     {
         return;
     }
-    let options = WindowOptions {
-        titlebar: Some(TitlebarOptions {
-            title: Some(WINDOW_TITLE.into()),
-            ..Default::default()
-        }),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(WIDTH), px(HEIGHT)),
-            cx,
-        ))),
-        ..Default::default()
-    };
-    let task = gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| ReportProblem::new(sources, window, cx))
-    });
+    let task = theme::open_window(
+        TITLE,
+        size(px(WIDTH), px(HEIGHT)),
+        size(px(MIN_WIDTH), px(MIN_HEIGHT)),
+        cx,
+        move |window, cx| cx.new(|cx| ReportProblem::new(sources, window, cx)),
+    );
     cx.spawn(async move |cx| match task.await {
         Ok((handle, _)) => cx.update(|cx| cx.set_global(OpenReport(Some(handle)))),
         Err(error) => tracing::error!("the report window failed to open: {error:#}"),
@@ -348,6 +367,13 @@ mod tests {
             Root::new(view, window, cx)
         });
         cx.run_until_parked();
+        #[cfg(target_os = "linux")]
+        cx.simulate_window_decorations_change(
+            window.into(),
+            gpui::Decorations::Client {
+                tiling: gpui::Tiling::default(),
+            },
+        );
         (window, report.expect("the window built the form"))
     }
 
@@ -417,12 +443,47 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn small_report_scrolls_to_send(cx: &mut TestAppContext) {
+        let _sentry = CapturedSentry::bind();
+        let (window, _) = open(cx);
+        cx.simulate_window_resize(window.into(), size(px(400.), px(366.)));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.scroll(
+                "report-scroll",
+                gpui::ScrollDelta::Lines(gpui::point(0., -20.)),
+                cx,
+            );
+            window.render_frame(cx);
+            let viewport = window.find("report-scroll").bounds();
+            for id in ["report-attachments", "report-send"] {
+                let control = window.find(id);
+                assert!(control.visible());
+                assert!(control.bounds().bottom() <= viewport.bottom());
+                assert!(control.bounds().top() >= viewport.top());
+            }
+            assert!(window.find("title-bar").visible());
+        })
+        .expect("report window");
+    }
+
+    #[gpui_kit::test]
     fn with_crash_reports_off_the_form_points_to_github(cx: &mut TestAppContext) {
         sentry::Hub::current().bind_client(None);
         let (window, _) = open(cx);
         assert!(has(window, "report-reporting-off", cx));
         assert!(!has(window, "report-send", cx));
         cx.update_window(window.into(), |_, window, cx| {
+            assert!(window.find("title-bar").visible());
+            if option_env!("TURNOUT_SENTRY_DSN").is_none() {
+                let status = window.find("report-reporting-off");
+                assert!(
+                    !status
+                        .label()
+                        .expect("reason")
+                        .contains("Crash reports are off")
+                );
+            }
             window.click("report-open-github", cx);
         })
         .expect("the window is open");

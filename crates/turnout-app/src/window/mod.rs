@@ -14,14 +14,8 @@ pub mod settings;
 
 use std::time::Duration;
 
-use gpui_kit::component::TitleBar;
-use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AsyncApp, Bounds, Entity, Global, IntoElement, Pixels, Size,
-    Task, WindowBounds, WindowOptions,
-};
+use gpui_kit::{AnyWindowHandle, App, AsyncApp, Entity, Global, Task};
 
-/// The Wayland app id: the basename of the installed `Turnout.desktop`.
-const LINUX_APP_ID: &str = "Turnout";
 /// How long after a window's last resize step it keeps its extra drawable.
 const RESIZE_SETTLE: Duration = Duration::from_millis(500);
 
@@ -155,45 +149,4 @@ pub fn resizing(cx: &mut App) -> Task<()> {
         settled.await;
         limit_drawables();
     })
-}
-
-/// Window options shared by Turnout's windows: gpui-kit's `TitleBar` draws
-/// the title bar everywhere, and Linux gets client-side decorations.
-fn options(size: Size<Pixels>, min_size: Size<Pixels>, cx: &App) -> WindowOptions {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size, cx))),
-        window_min_size: Some(min_size),
-        app_id: Some(LINUX_APP_ID.to_owned()),
-        ..TitleBar::window_options()
-    };
-    linux_options(options)
-}
-
-#[cfg(target_os = "linux")]
-fn linux_options(options: WindowOptions) -> WindowOptions {
-    WindowOptions {
-        window_decorations: Some(gpui_kit::WindowDecorations::Client),
-        window_background: gpui_kit::WindowBackgroundAppearance::Opaque,
-        ..options
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn linux_options(options: WindowOptions) -> WindowOptions {
-    options
-}
-
-/// Wraps a window's content in the Linux client-side frame: border, shadow
-/// and resize areas.
-#[cfg(target_os = "linux")]
-fn frame(content: impl IntoElement) -> AnyElement {
-    use gpui_kit::ParentElement as _;
-    gpui_kit::component::window_border()
-        .child(content)
-        .into_any_element()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn frame(content: impl IntoElement) -> AnyElement {
-    content.into_any_element()
 }

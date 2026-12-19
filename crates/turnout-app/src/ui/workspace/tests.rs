@@ -42,6 +42,36 @@ impl Render for Host {
     }
 }
 
+#[gpui_kit::test]
+fn minimum_window_keeps_the_inspector_wide_enough(cx: &mut TestAppContext) {
+    struct Main;
+    impl Render for Main {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            body(div(), window, cx)
+        }
+    }
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::sources::install(tracing_source(), cx);
+        init(no_window, cx);
+        select(Page::MapSources, cx);
+    });
+    let window = cx.open_window(size(px(640.), px(480.)), |window, cx| {
+        let host = cx.new(|_| Main);
+        Root::new(host, window, cx)
+    });
+    cx.run_until_parked();
+    click(cx, window, "layer-name-1-1");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let inspector = window.find(INSPECTOR_ID).bounds();
+        let remove = window.find("inspector-remove").bounds();
+        assert!(inspector.size.width >= px(PANEL_MIN_WIDTH), "{inspector:?}");
+        assert!(remove.right() <= inspector.right(), "{remove:?}");
+    })
+    .expect("open window");
+}
+
 fn no_window(_: &mut App) {}
 
 fn open(

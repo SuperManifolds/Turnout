@@ -6,7 +6,7 @@ use gpui_kit::component::empty::{
     Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle,
 };
 use gpui_kit::component::menu::AppMenuBar;
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, TitleBar, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Render, Styled, Subscription, Task, Window, WindowAppearance, div, px, size,
@@ -40,6 +40,7 @@ const STATUS_DOT_GAP: f32 = style::SPACE_SM;
 const ORM_HOST: &str = "127.0.0.1";
 const STATUS_BAR_HEIGHT: f32 = 26.0;
 const BAR_PADDING: f32 = style::SPACE_LG;
+const MENU_HEIGHT: f32 = 30.0;
 /// Where the update prompt sits over the map, from the window's top right.
 const PROMPT_TOP: f32 = 40.0;
 const PROMPT_RIGHT: f32 = style::SPACE_XL;
@@ -56,14 +57,13 @@ pub fn show(cx: &mut App) {
 fn open(
     cx: &mut App,
 ) -> gpui_kit::Task<gpui_kit::Result<(gpui_kit::AnyWindowHandle, Entity<MainWindow>)>> {
-    let options = super::options(
+    theme::open_window(
+        APP_NAME,
         size(px(WIDTH), px(HEIGHT)),
         size(px(MIN_WIDTH), px(MIN_HEIGHT)),
         cx,
-    );
-    gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| MainWindow::new(window, cx))
-    })
+        |window, cx| cx.new(|cx| MainWindow::new(window, cx)),
+    )
 }
 
 /// Called with the result of every open. A failure leaves the servers and the
@@ -188,47 +188,57 @@ impl MainWindow {
         }
     }
 
-    fn title_bar(&self, cx: &App) -> impl IntoElement {
+    fn title_bar(&self, window: &Window, cx: &App) -> impl IntoElement + use<> {
         let leading = match &self.menu_bar {
+            Some(_) if workspace::compact(window) => div(),
             Some(menu_bar) => div().child(menu_bar.clone()),
             None => div()
                 .text_size(px(style::TEXT_BODY))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(APP_NAME),
         };
-        TitleBar::new()
-            .on_close_window(|_, window, cx| close(window, cx))
-            .child(workspace::page_controls(
-                leading,
-                h_flex()
-                    .min_w_0()
-                    .px(px(BAR_PADDING))
-                    .gap_1()
-                    .items_center()
-                    .child(NimbyChip)
-                    .children(self.update_chip.clone())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(div().flex_none().child(HelpMenu))
-                    .child(
-                        Button::new("open-settings")
-                            .icon(IconName::Settings)
-                            .flex_shrink_0()
-                            .small()
-                            .ghost()
-                            .tooltip("Settings")
-                            .on_click(|_, _, cx| {
-                                super::settings::show(SettingsCategory::General, cx);
-                            }),
-                    )
-                    .text_color(cx.theme().foreground),
-            ))
+        let controls = workspace::page_controls(
+            leading,
+            h_flex()
+                .flex_none()
+                .px(px(BAR_PADDING))
+                .gap_1()
+                .items_center()
+                .child(NimbyChip)
+                .children(self.update_chip.clone())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(div().flex_none().child(HelpMenu))
+                .child(
+                    Button::new("open-settings")
+                        .icon(IconName::Settings)
+                        .flex_shrink_0()
+                        .small()
+                        .ghost()
+                        .tooltip("Settings")
+                        .on_click(|_, _, cx| {
+                            super::settings::show(SettingsCategory::General, cx);
+                        }),
+                )
+                .text_color(cx.theme().foreground),
+        );
+        match theme::title_bar(window) {
+            Some(bar) => bar
+                .on_close_window(|_, window, cx| close(window, cx))
+                .child(controls)
+                .into_any_element(),
+            None => h_flex()
+                .flex_none()
+                .px(px(BAR_PADDING))
+                .child(controls)
+                .into_any_element(),
+        }
     }
 }
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let content = v_flex()
+        v_flex()
             .id("main-window")
             .relative()
             .size_full()
@@ -236,7 +246,19 @@ impl Render for MainWindow {
             .text_color(theme.foreground)
             .font_family(theme.font_family.clone())
             .text_size(px(style::TEXT_BODY))
-            .child(self.title_bar(cx))
+            .child(self.title_bar(window, cx))
+            .children(
+                self.menu_bar
+                    .as_ref()
+                    .filter(|_| workspace::compact(window))
+                    .map(|menu| {
+                        div()
+                            .h(px(MENU_HEIGHT))
+                            .px(px(BAR_PADDING))
+                            .flex_none()
+                            .child(menu.clone())
+                    }),
+            )
             .child(div().flex_1().min_h_0().child(workspace::body(
                 map_area(self.map.as_ref(), cx),
                 window,
@@ -249,8 +271,7 @@ impl Render for MainWindow {
                     .top(px(PROMPT_TOP))
                     .right(px(PROMPT_RIGHT))
                     .child(prompt)
-            }));
-        super::frame(content)
+            }))
     }
 }
 
@@ -408,18 +429,70 @@ mod tests {
     use crate::{lifecycle, testing};
 
     #[gpui_kit::test]
+    fn platform_windows_have_accessible_titles(cx: &mut TestAppContext) {
+        testing::init_app(cx);
+        cx.update(|cx| {
+            show(cx);
+            super::super::settings::show(SettingsCategory::General, cx);
+            super::super::about::show(cx);
+        });
+        cx.run_until_parked();
+        for (kind, title) in [
+            (Kind::Main, "Turnout"),
+            (Kind::Settings, "Settings"),
+            (Kind::About, "About Turnout"),
+        ] {
+            let super::super::Slot::Open(handle) = cx.update(|cx| super::super::slot(kind, cx))
+            else {
+                panic!("missing {kind:?}");
+            };
+            assert_eq!(
+                gpui::VisualTestContext::from_window(handle, cx)
+                    .window_title()
+                    .as_deref(),
+                Some(title)
+            );
+        }
+    }
+
+    #[gpui_kit::test]
     fn narrow_title_bar_keeps_help_and_settings_in_bounds(cx: &mut TestAppContext) {
         use gpui_kit::test::TestWindowExt as _;
         testing::init_app(cx);
-        cx.update(show);
+        cx.update(|cx| {
+            rail::init(rail::seam::fake::FakeRailBackend::new(), cx);
+            get_started::init(
+                get_started::seam::fake::FakeGetStarted::first_run(),
+                show,
+                cx,
+            );
+            show(cx);
+        });
         cx.run_until_parked();
         let main = cx.update(open_handle).expect("main window");
+        #[cfg(target_os = "linux")]
+        cx.simulate_window_decorations_change(
+            main,
+            gpui::Decorations::Client {
+                tiling: gpui::Tiling::default(),
+            },
+        );
         cx.simulate_window_resize(main, size(px(MIN_WIDTH), px(MIN_HEIGHT)));
         cx.update_window(main, |_, window, cx| {
             window.render_frame(cx);
             let help = window.find("open-help").bounds();
             let settings = window.find("open-settings").bounds();
+            let chip = window.find(rail::NIMBY_CHIP_ID).bounds();
+            assert!(chip.right() <= help.left());
+            assert!(chip.size.width > px(0.));
             assert!(help.right() <= settings.left());
+            #[cfg(target_os = "linux")]
+            for id in ["minimize", "maximize", "close"] {
+                let control = window.find(id);
+                assert!(control.visible(), "{id}");
+                assert!(control.bounds().right() <= px(MIN_WIDTH));
+                assert!(control.bounds().left() >= settings.right());
+            }
             assert!(settings.right() <= px(MIN_WIDTH));
             assert!(help.size.width > px(0.) && settings.size.width > px(0.));
         })

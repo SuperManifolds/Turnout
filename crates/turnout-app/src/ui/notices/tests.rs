@@ -238,8 +238,16 @@ fn quitting_asks_only_while_nimby_rails_uses_turnout(cx: &mut TestAppContext) {
     let quit = cx
         .update_window(window.into(), |_, window, cx| confirm_quit(window, cx))
         .expect("the window is open");
-    assert!(cx.has_pending_prompt());
-    cx.simulate_prompt_answer(QUIT_ANSWERS[1]);
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            notice_text(cx, window, "cancel").as_deref(),
+            Some(QUIT_ANSWERS[1])
+        );
+        click(cx, window, "cancel");
+    } else {
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(QUIT_ANSWERS[1]);
+    }
     cx.run_until_parked();
     assert_eq!(
         resolve(cx, quit),
@@ -277,8 +285,16 @@ fn a_fresh_group_tile_alone_requires_confirmation(cx: &mut TestAppContext) {
     let quit = cx
         .update_window(window.into(), |_, window, cx| confirm_quit(window, cx))
         .expect("the window is open");
-    assert!(cx.has_pending_prompt());
-    cx.simulate_prompt_answer(QUIT_ANSWERS[1]);
+    if cfg!(target_os = "linux") {
+        assert_eq!(
+            notice_text(cx, window, "ok").as_deref(),
+            Some(QUIT_ANSWERS[0])
+        );
+        click(cx, window, "ok");
+    } else {
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer(QUIT_ANSWERS[0]);
+    }
     cx.run_until_parked();
-    assert_eq!(resolve(cx, quit), Some(false));
+    assert_eq!(resolve(cx, quit), Some(true));
 }
