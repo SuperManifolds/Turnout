@@ -34,7 +34,8 @@ const CM_BASE: &str = "https://cartometro.com/images-maps";
 const CM_TILE: u32 = 300;
 pub(crate) const PREFERRED_PORT: u16 = 17972;
 const OUT_CACHE_CAPACITY: usize = 512;
-const SRC_CACHE_CAPACITY: usize = 512;
+/// A viewport of 300 px RGBA tiles with panning room, about 11 MiB decoded.
+const SRC_CACHE_CAPACITY: usize = 32;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// `CartoMetro` renders on an opaque white page. Pixels at/above this on every
 /// channel are treated as background and dropped so the map shows through.
@@ -428,6 +429,15 @@ pub fn stop_cartometro(state: &CartoMetroState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_source_cache_fits_a_viewport_within_16_mib() {
+        let tile_bytes = CM_TILE as usize * CM_TILE as usize * 4;
+        let cache = server_core::lru_cache::<SrcKey, Option<Arc<RgbaImage>>>(SRC_CACHE_CAPACITY);
+        let capacity = cache.lock().unpoison().cap().get();
+        assert!(capacity >= 6 * 4);
+        assert!(capacity * tile_bytes <= 16 * 1024 * 1024);
+    }
 
     #[test]
     fn all_bundled_cities_parse() {

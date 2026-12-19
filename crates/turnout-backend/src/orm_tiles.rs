@@ -130,6 +130,9 @@ const TRIM_DELAY: Duration = Duration::from_secs(5);
 /// under GPU memory pressure doesn't spin on rebuilds.
 const RENDERER_RETRY_DELAY: Duration = Duration::from_millis(250);
 const STATS_INTERVAL: u64 = 50;
+/// A few screenfuls can leave tens of MiB of free pages in glibc's arenas.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const TRIM_INTERVAL_TILES: u64 = 50;
 /// A render slower than this (ms) counts toward the sustained-slow signal. Healthy
 /// hardware renders a tile in tens of ms; seconds means a software fallback.
 const SLOW_RENDER_MS: u128 = 2000;
@@ -500,7 +503,7 @@ struct OrmShared {
     /// overlay works, just slowly, so nothing crashes and nothing reaches Sentry.
     slow_render_count: AtomicU64,
     slow_render_reported: AtomicBool,
-    /// When renderers were last dropped, until the watchdog trims the heap.
+    /// First outstanding trim request after a burst, or the last renderer drop.
     trim_requested_at: Mutex<Option<Instant>>,
     /// Set once any renderer has been built. After that a failed build is GPU
     /// memory pressure, not an unusable GPU, so it never disables ORM.
@@ -530,9 +533,16 @@ impl OrmShared {
         !self.render_failure_logged.swap(true, Ordering::SeqCst)
     }
 
-    /// Asks the watchdog to return dropped renderers' memory to the OS.
+    /// Allow the renderer's threads time to finish freeing their allocations,
+    /// even if a burst trim was already pending.
     fn request_trim(&self) {
         *self.trim_requested_at.lock().unpoison() = Some(Instant::now());
+    }
+
+    /// Coalesce bursts without moving the deadline while renders keep arriving.
+    #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+    fn request_burst_trim(&self, now: Instant) {
+        self.trim_requested_at.lock().unpoison().get_or_insert(now);
     }
 
     /// Whether a trim requested at least [`TRIM_DELAY`] before `now` is due, clearing it.
@@ -1457,7 +1467,7 @@ fn drop_renderer(renderer: &mut Option<StyleRenderer>, shared: &OrmShared) {
     }
 }
 
-/// Returns heap that dropped renderers freed to the OS. glibc otherwise keeps it
+/// Returns freed heap pages to the OS. glibc otherwise keeps them
 /// resident: a few renderer rebuilds left 2 to 8 GB of freed heap in RSS.
 fn release_freed_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1696,6 +1706,10 @@ fn render_worker_inner(id: usize, ctx: &WorkerCtx, slot: &WorkerSlot<Key>) {
         let render_end = SystemTime::now();
         let render_ms = start.elapsed().as_millis();
         render_count += 1;
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if render_count.is_multiple_of(TRIM_INTERVAL_TILES) {
+            shared.request_burst_trim(Instant::now());
+        }
         // mbgl downloads a tile's sources inside the render, so a render is only
         // GPU/CPU-bound when no download during it was slow or failed.
         let fetches_after = crate::telemetry::fetch_stats();
@@ -2774,6 +2788,16 @@ mod tests {
         let screen = render_state(&shared, &screen_key(&url));
         assert_eq!(screen.get(NIMBY_SCALE_KEY), Some(&json!(NIMBY_SCALE_SCREEN)));
         assert_eq!(screen.get("tracks"), Some(&json!("usage")), "the URL options still apply");
+    }
+
+    #[test]
+    fn sustained_rendering_does_not_postpone_a_pending_trim() {
+        let shared = test_shared();
+        let start = Instant::now();
+        shared.request_burst_trim(start);
+        shared.request_burst_trim(start + TRIM_DELAY / 2);
+        assert!(shared.take_due_trim(start + TRIM_DELAY));
+        assert!(!shared.take_due_trim(start + TRIM_DELAY));
     }
 
     #[test]

@@ -91,7 +91,11 @@ fn render_ground_overlays(
     opacity: f32,
     ctx: &TileCtx,
 ) {
-    let paint = PixmapPaint { opacity, ..PixmapPaint::default() };
+    let paint = PixmapPaint {
+        opacity,
+        quality: tiny_skia::FilterQuality::Bilinear,
+        ..PixmapPaint::default()
+    };
 
     for ov in images {
         let (west, south, east, north) = ov.footprint;
@@ -352,6 +356,24 @@ mod tests {
             images: HashMap::from([("plan.png".to_owned(), png)]),
             ..OverlayData::default()
         }
+    }
+
+    #[test]
+    fn tracing_cache_leaves_transparent_pixels_zero_and_premultiplies_edges() {
+        let mut plan = depot_plan();
+        let mut image = image::RgbaImage::from_pixel(4096, 2, image::Rgba([255, 255, 255, 0]));
+        image.put_pixel(4095, 1, image::Rgba([200, 100, 50, 128]));
+        let mut png = Vec::new();
+        image
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode test PNG");
+        plan.images.insert("plan.png".to_owned(), png);
+
+        let decoded = super::super::decode_images(&plan);
+        let bytes = decoded[0].pixmap.data();
+        let (blank, edge) = bytes.split_at(bytes.len() - 4);
+        assert!(blank.iter().all(|&byte| byte == 0));
+        assert_eq!(edge, &[100, 50, 25, 128]);
     }
 
     #[test]
